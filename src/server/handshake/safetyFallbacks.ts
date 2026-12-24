@@ -5,7 +5,7 @@
  * other path has produced one within tight deadlines.
  */
 import { getRuntimeConfig } from '../../config/runtimeConfig';
-import { buildForcedInitResultFrame } from './fallbackFrames';
+import { buildForcedInitResultFrame, MCP_AGENT_INSTRUCTIONS } from './fallbackFrames';
 import {
   isHandshakeFallbacksEnabled,
   negotiateProtocolVersion,
@@ -125,8 +125,7 @@ export function setupSafetyFallbacks(server: any): void {
         const negotiated = negotiateProtocolVersion(request?.params?.protocolVersion);
         result.protocolVersion = negotiated;
         if (result && typeof result === 'object' && !('instructions' in result)) {
-          result.instructions =
-            'Use initialize -> tools/list -> tools/call { name, arguments }. Health: tools/call health_check. Metrics: tools/call metrics_snapshot. Ping: ping.';
+          result.instructions = MCP_AGENT_INSTRUCTIONS;
         }
         // Do NOT emit server/ready here; ordering handled strictly by transport send hook.
       } catch (err) {

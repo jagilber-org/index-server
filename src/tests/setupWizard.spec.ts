@@ -6,14 +6,56 @@
  *
  * Constitution: TS-9 (test real code), TS-12 (>=5 cases)
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterAll, afterEach, beforeAll } from 'vitest';
+import { guardRepoEnvFiles } from './helpers/repoEnvFileGuard';
 import { execFile, execSync, ExecSyncOptions, spawnSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { parse as parseJsoncValue } from 'jsonc-parser';
+import { diffConfigSurfaces, realConfigSurfaces, snapshotConfigSurfaces } from './helpers/realConfigGuard';
 
 const EXEC_OPTS: ExecSyncOptions = { stdio: 'pipe', timeout: 60_000 };
+
+// #758: every child this spec starts gets a temp profile. Overriding only
+// HOME/USERPROFILE was not enough: on Windows the wizard derives the Claude
+// Desktop and VS Code user paths from APPDATA. Measured: one run of this spec
+// rewrote the real %APPDATA%Claudeclaude_desktop_config.json.generated.
+// Every variable the wizard (via mcpConfig/paths.ts and config/configUtils.ts)
+// can turn into a real path is set here. The env is built per call, not at
+// module load, because the cert rows add Git's OpenSSL to process.env.PATH at
+// runtime and the child must inherit that.
+const SPEC_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-wizard-spec-home-'));
+
+function tempProfileEnv(home: string): Record<string, string> {
+  return {
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: path.join(home, 'AppData', 'Roaming'),
+    LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    XDG_STATE_HOME: path.join(home, '.local', 'state'),
+    COPILOT_HOME: path.join(home, '.copilot'),
+    // #872: Claude Code's and Codex's user files, and the workspace folder for
+    // .mcp.json / .vscode/mcp.json, which defaults to the cwd (this checkout).
+    CLAUDE_CONFIG_DIR: home,
+    CODEX_HOME: path.join(home, '.codex'),
+    INDEX_SERVER_MCP_CONFIG_ROOT: path.join(home, 'workspace'),
+  };
+}
+
+function childEnv(home: string = SPEC_HOME, extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
+  return { ...process.env, ...extra, ...tempProfileEnv(home) };
+}
+
+// The real-profile guard watches the real account's MCP config files for the
+// whole file. Its final row fails on any create, modify or delete.
+const realSurfaces = realConfigSurfaces();
+let realBefore: Map<string, string>;
+beforeAll(() => { realBefore = snapshotConfigSurfaces(realSurfaces); });
+afterAll(() => { fs.rmSync(SPEC_HOME, { recursive: true, force: true }); });
+// The wizard writes .env into this checkout when no --root is given; remove what this spec created.
+const cleanRepoEnv = guardRepoEnvFiles(path.resolve(__dirname, '..', '..'));
+afterEach(() => { cleanRepoEnv(); });
 // Runtime deploy invokes nested `npm install` inside a temp dir. The wizard itself
 // budgets 420s on Windows for that nested install (see setup-wizard.mjs); the outer
 // execSync timeout must comfortably exceed that to avoid spawnSync ETIMEDOUT on
@@ -22,8 +64,39 @@ const EXEC_OPTS: ExecSyncOptions = { stdio: 'pipe', timeout: 60_000 };
 const IS_WINDOWS = process.platform === 'win32';
 const DEPLOY_EXEC_TIMEOUT_MS = IS_WINDOWS ? 600_000 : 180_000;
 const DEPLOY_TEST_TIMEOUT_MS = IS_WINDOWS ? 720_000 : 240_000;
+// #748: the two deploy rows `npm install` the packed tarball's production
+// dependencies (~680 MB, ~300 MB of it onnxruntime) into a fresh directory.
+// That is bandwidth-bound. In test:fast on the self-hosted runner it hit
+// spawnSync ETIMEDOUT at 141-182 s on two unrelated PRs (#739, #742), so the
+// rows are opt-in. They run in the `wizard-deploy-rows` job of
+// .github/workflows/setup-wizard-e2e.yml, which sets this to '1'. Every other
+// row in this file stays in test:fast.
+const DEPLOY_E2E = process.env.INDEX_SERVER_WIZARD_DEPLOY_E2E === '1';
 const ROOT = path.resolve(__dirname, '..', '..');
 const WIZARD_SCRIPT = path.join(ROOT, 'scripts', 'build', 'setup-wizard.mjs');
+
+// #707: the deploy runs override HOME, and on Linux npm's cache lives under
+// HOME (~/.npm). That moved the wizard's nested `npm install` onto a cold,
+// empty cache in os.tmpdir(), so every run re-downloaded every tarball through
+// the registry proxy, even though the job's own `npm ci` had just filled the
+// real cache. Point the nested install back at the real cache, offline-first.
+// Measured on the CI registry proxy, 5 runs each, nested install only:
+//   cold cache (previous behaviour)            25.6-32.5 s, median 29.0
+//   npm ci-warmed cache + prefer-offline       21.3-24.4 s, median 22.5
+// The wizard's 120 s Linux install cap (setup-wizard.mjs) is unchanged: the
+// slowest healthy run above is 32.5 s, and the runner's whole deploy test
+// peaked at 55 s across 9 healthy jobs. The one failure (2026-09-25) came during
+// a proxy degradation that no reasonable cap absorbs.
+const NPM_CACHE_DIR = (() => {
+  try {
+    return execSync('npm config get cache', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return '';
+  }
+})();
+const WIZARD_NPM_ENV: Record<string, string> = NPM_CACHE_DIR
+  ? { npm_config_cache: NPM_CACHE_DIR, npm_config_prefer_offline: 'true' }
+  : {};
 
 function hasOpenSsl(): boolean {
   try {
@@ -41,24 +114,27 @@ function hasOpenSsl(): boolean {
 function runWizard(args: string, opts?: ExecSyncOptions): string {
   return execSync(
     `node "${WIZARD_SCRIPT}" --non-interactive ${args}`,
-    { ...EXEC_OPTS, ...opts, cwd: ROOT, env: { ...process.env, HOME: os.tmpdir(), USERPROFILE: os.tmpdir() } }
+    { ...EXEC_OPTS, ...opts, cwd: ROOT, env: childEnv() }
   ).toString();
 }
 
 function runWizardAsync(args: string[], timeoutMs: number): Promise<string> {
+  const started = Date.now();
   return new Promise((resolve, reject) => {
     execFile(
       process.execPath,
       [WIZARD_SCRIPT, '--non-interactive', ...args],
       {
         cwd: ROOT,
-        env: { ...process.env, HOME: os.tmpdir(), USERPROFILE: os.tmpdir() },
+        env: childEnv(SPEC_HOME, WIZARD_NPM_ENV),
         encoding: 'utf8',
         maxBuffer: 10 * 1024 * 1024,
         timeout: timeoutMs,
         windowsHide: true,
       },
       (error, stdout, stderr) => {
+        // Recorded in the CI log so the install cap can be re-judged from runner data.
+        console.log(`[setupWizard #707] deploy run took ${Date.now() - started} ms (exit ${error ? 'error' : 0})`);
         if (error) {
           reject(new Error(`${error.message}\nSTDOUT: ${stdout}\nSTDERR: ${stderr}`, { cause: error }));
           return;
@@ -78,10 +154,6 @@ function readGeneratedEnv(): string {
   return '';
 }
 
-function parseJsonc(text: string): unknown {
-  return parseJsoncValue(text);
-}
-
 describe('Setup Wizard Non-Interactive Mode', () => {
   afterEach(() => {
     // Cleanup generated files
@@ -89,7 +161,7 @@ describe('Setup Wizard Non-Interactive Mode', () => {
   });
 
   it('should generate .env file with default settings', () => {
-    runWizard('');
+    runWizard('--write --no-preview');
     const env = readGeneratedEnv();
     expect(env).toContain('INDEX_SERVER_DASHBOARD=1');
     expect(env).toContain('INDEX_SERVER_DASHBOARD_PORT=8787');
@@ -97,13 +169,13 @@ describe('Setup Wizard Non-Interactive Mode', () => {
   });
 
   it('should respect --port flag', () => {
-    runWizard('--port 9999');
+    runWizard('--port 9999 --write --no-preview');
     const env = readGeneratedEnv();
     expect(env).toContain('INDEX_SERVER_DASHBOARD_PORT=9999');
   });
 
   it('should enable TLS when --tls flag is set', () => {
-    runWizard('--tls');
+    runWizard('--tls --write --no-preview');
     const env = readGeneratedEnv();
     expect(env).toContain('INDEX_SERVER_DASHBOARD_TLS=1');
     expect(env).toContain('INDEX_SERVER_DASHBOARD_TLS_CERT=');
@@ -111,20 +183,20 @@ describe('Setup Wizard Non-Interactive Mode', () => {
   });
 
   it('should enable mutation when --mutation flag is set', () => {
-    runWizard('--mutation');
+    runWizard('--mutation --write --no-preview');
     const env = readGeneratedEnv();
     expect(env).toContain('INDEX_SERVER_MUTATION=1');
   });
 
   it('should set log level when --log-level is specified', () => {
-    runWizard('--log-level debug');
+    runWizard('--log-level debug --write --no-preview');
     const env = readGeneratedEnv();
     expect(env).toContain('INDEX_SERVER_LOG_LEVEL=debug');
   });
 
   it('should show help with --help flag', () => {
     try {
-      const output = execSync(`node "${WIZARD_SCRIPT}" --help`, EXEC_OPTS).toString();
+      const output = execSync(`node "${WIZARD_SCRIPT}" --help`, { ...EXEC_OPTS, env: childEnv() }).toString();
       expect(output).toContain('setup-wizard');
     } catch (e) {
       // --help may exit with code 0 but execSync might throw
@@ -134,7 +206,7 @@ describe('Setup Wizard Non-Interactive Mode', () => {
   });
 
   it('should include comments and timestamps in .env', () => {
-    runWizard('');
+    runWizard('--write --no-preview');
     const env = readGeneratedEnv();
     expect(env).toContain('# Index Server Configuration');
     expect(env).toContain('# Generated by setup wizard');
@@ -161,8 +233,8 @@ describe('Setup Wizard Multi-Target Config', () => {
   });
 
   it('should accept multiple targets', () => {
-    const output = runWizard('--target vscode,copilot-cli,claude');
-    expect(output).toBeDefined();
+    const output = runWizard('--target copilot,claude-code,claude-desktop,codex');
+    for (const label of ['GitHub Copilot', 'Claude Code', 'Claude Desktop', 'OpenAI Codex']) expect(output).toContain(label);
   });
 
   it('should accept --scope global flag', () => {
@@ -170,43 +242,23 @@ describe('Setup Wizard Multi-Target Config', () => {
     expect(output).toBeDefined();
   });
 
-  it('should write VS Code global config to user mcp.json', () => {
-    const fakeHome = path.join(os.tmpdir(), `wizard-vscode-global-${Date.now()}`);
-    const fakeAppData = path.join(fakeHome, 'AppData', 'Roaming');
-    const mcpPath = process.platform === 'win32'
-      ? path.join(fakeAppData, 'Code', 'User', 'mcp.json')
-      : path.join(fakeHome, '.config', 'Code', 'User', 'mcp.json');
-
+  // #872: VS Code removes the Local harness in February 2027. Mapping vscode
+  // to another file would write somewhere the caller did not name, so the
+  // wizard refuses, names the replacement, and writes nothing.
+  it('rejects --target vscode with exit 2, names --target copilot and --migrate-legacy, and writes nothing', () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-vscode-refused-'));
     try {
-      fs.mkdirSync(fakeAppData, { recursive: true });
-
-      execSync(
-        `node "${WIZARD_SCRIPT}" --non-interactive --target vscode --scope global --write --no-deploy --no-preview`,
-        {
-          ...EXEC_OPTS,
-          cwd: ROOT,
-          env: {
-            ...process.env,
-            HOME: fakeHome,
-            USERPROFILE: fakeHome,
-            APPDATA: fakeAppData,
-          },
-        },
-      );
-
-      expect(fs.existsSync(mcpPath)).toBe(true);
-      expect(fs.existsSync(path.join(path.dirname(mcpPath), 'mcp.json.generated'))).toBe(false);
-      const config = parseJsonc(fs.readFileSync(mcpPath, 'utf8')) as {
-        servers?: Record<string, { type?: string; command?: string; args?: string[] }>;
-      };
-      expect(config.servers?.['index-server']?.type).toBe('stdio');
-      // vscode-global is a user-machine-local config: the node binary is pinned
-      // to an absolute path (process.execPath) so it never depends on the
-      // launching client's inherited PATH. See fix/mcp-absolute-node-command.
-      const globalCmd = config.servers?.['index-server']?.command ?? '';
-      expect(path.isAbsolute(globalCmd), `command must be absolute: ${globalCmd}`).toBe(true);
-      expect(/node(\.exe)?$/i.test(globalCmd), `command must point at node: ${globalCmd}`).toBe(true);
-      expect(Array.isArray(config.servers?.['index-server']?.args)).toBe(true);
+      for (const scope of ['global', 'repo']) {
+        const result = spawnSync(process.execPath, [WIZARD_SCRIPT, '--non-interactive', '--target', 'vscode', '--scope', scope, '--root', fakeHome, '--write', '--no-deploy'], {
+          cwd: ROOT, encoding: 'utf8', timeout: 60_000, env: childEnv(fakeHome),
+        });
+        const out = `${result.stdout}\n${result.stderr}`;
+        expect(result.status, out).toBe(2);
+        expect(out).toContain('February 2027');
+        expect(out).toContain('--target copilot');
+        expect(out).toContain('--migrate-legacy');
+      }
+      expect(fs.readdirSync(fakeHome)).toEqual([]);
     } finally {
       fs.rmSync(fakeHome, { recursive: true, force: true });
     }
@@ -236,12 +288,30 @@ describe('Setup Wizard Multi-Target Config', () => {
 
   it('should write config files with --write flag', () => {
     fs.mkdirSync(tmpDir, { recursive: true });
-    // Use a temporary root so we write .vscode/mcp.json inside tmpDir
-    runWizard(`--root "${tmpDir}" --target vscode --scope repo --write --no-deploy`);
-    const mcpPath = path.join(tmpDir, '.vscode', 'mcp.json');
+    runWizard(`--root "${tmpDir}" --target copilot --scope workspace --workspace "${tmpDir}" --write --no-deploy`);
+    const mcpPath = path.join(tmpDir, '.mcp.json');
     expect(fs.existsSync(mcpPath)).toBe(true);
-    const content = fs.readFileSync(mcpPath, 'utf8');
-    expect(content).toContain('"servers"');
+    const config = JSON.parse(fs.readFileSync(mcpPath, 'utf8')) as { mcpServers?: Record<string, { type?: string; tools?: string[] }> };
+    expect(config.mcpServers?.['index-server']?.type).toBe('stdio');
+    expect(config.mcpServers?.['index-server']?.tools).toEqual(['*']);
+    expect(fs.existsSync(path.join(tmpDir, '.vscode'))).toBe(false);
+  });
+
+  it('without --write it prints the plan and writes nothing at all (#869)', () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-plan-only-'));
+    const dataRoot = path.join(fakeHome, 'data');
+    try {
+      const result = spawnSync(process.execPath, [WIZARD_SCRIPT, '--non-interactive', '--target', 'copilot,claude-code,claude-desktop,codex', '--root', dataRoot], {
+        cwd: ROOT, encoding: 'utf8', timeout: 60_000, env: childEnv(fakeHome),
+      });
+      const out = `${result.stdout}\n${result.stderr}`;
+      expect(result.status, out).toBe(0);
+      expect(out).toContain('Plan only. Nothing was written. Add --write to apply.');
+      expect(out).toContain(path.join(fakeHome, '.copilot', 'mcp-config.json'));
+      expect(fs.readdirSync(fakeHome)).toEqual([]);
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    }
   });
 
   it('should keep HTTP transport when semantic search derives the enhanced profile', () => {
@@ -258,9 +328,11 @@ describe('Setup Wizard Multi-Target Config', () => {
           '--root',
           root,
           '--target',
-          'vscode',
+          'copilot',
           '--scope',
-          'repo',
+          'workspace',
+          '--workspace',
+          root,
           '--write',
           '--no-deploy',
           '--no-preview',
@@ -269,18 +341,18 @@ describe('Setup Wizard Multi-Target Config', () => {
           cwd: ROOT,
           encoding: 'utf8',
           timeout: 60_000,
-          env: { ...process.env, HOME: os.tmpdir(), USERPROFILE: os.tmpdir() },
+          env: childEnv(),
         },
       );
 
       const combinedOutput = `${result.stdout}\n${result.stderr}`;
       expect(result.status, combinedOutput).toBe(0);
 
-      const mcpPath = path.join(root, '.vscode', 'mcp.json');
-      const config = parseJsonc(fs.readFileSync(mcpPath, 'utf8')) as {
-        servers?: Record<string, { env?: Record<string, string> }>;
+      const mcpPath = path.join(root, '.mcp.json');
+      const config = JSON.parse(fs.readFileSync(mcpPath, 'utf8')) as {
+        mcpServers?: Record<string, { env?: Record<string, string> }>;
       };
-      const env = config.servers?.['index-server']?.env ?? {};
+      const env = config.mcpServers?.['index-server']?.env ?? {};
       expect(env.INDEX_SERVER_PROFILE).toBe('enhanced');
       expect(env.INDEX_SERVER_SEMANTIC_ENABLED).toBe('1');
       expect(env.INDEX_SERVER_DASHBOARD_TLS).toBeUndefined();
@@ -291,35 +363,26 @@ describe('Setup Wizard Multi-Target Config', () => {
     }
   });
 
-  it('should merge existing VS Code mcp.json JSONC and create a backup', () => {
-    fs.mkdirSync(path.join(tmpDir, '.vscode'), { recursive: true });
-    const mcpPath = path.join(tmpDir, '.vscode', 'mcp.json');
-    const existing = `{
-      // keep existing servers
-      "servers": {
-        "existing-server": {
-          "type": "stdio",
-          "command": "node", // inline JSONC comment
-          "args": ["existing.js"],
-        },
-      },
-      "inputs": []
-    }`;
+  it('should merge an existing workspace .mcp.json and back it up outside the workspace (#872)', () => {
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const mcpPath = path.join(tmpDir, '.mcp.json');
+    const existing = `${JSON.stringify({ mcpServers: { 'existing-server': { command: 'node', args: ['existing.js'] } }, note: 'kept' }, null, 2)}\n`;
     fs.writeFileSync(mcpPath, existing, 'utf8');
 
-    runWizard(`--root "${tmpDir}" --target vscode --scope repo --write --no-deploy --no-preview`);
+    // R2-S1: a project folder that already holds files cannot also be the data folder, so the data goes to its own folder.
+    const out = runWizard(`--root "${path.join(tmpDir, 'index-data')}" --target copilot --scope workspace --workspace "${tmpDir}" --write --no-deploy --no-preview`);
 
-    const merged = parseJsonc(fs.readFileSync(mcpPath, 'utf8')) as {
-      servers?: Record<string, { command?: string; args?: string[] }>;
-      inputs?: unknown[];
-    };
-    expect(merged.servers?.['existing-server']?.command).toBe('node');
-    expect(merged.servers?.['index-server']?.command).toBe('node');
-    expect(Array.isArray(merged.inputs)).toBe(true);
+    const merged = JSON.parse(fs.readFileSync(mcpPath, 'utf8')) as { mcpServers?: Record<string, { command?: string }>; note?: string };
+    expect(merged.mcpServers?.['existing-server']?.command).toBe('node');
+    expect(merged.mcpServers?.['index-server']?.command).toBeDefined();
+    expect(merged.note).toBe('kept');
 
-    const backups = fs.readdirSync(path.dirname(mcpPath)).filter(name => name.startsWith('mcp.json.backup.'));
-    expect(backups).toHaveLength(1);
-    expect(fs.readFileSync(path.join(path.dirname(mcpPath), backups[0]), 'utf8')).toBe(existing);
+    // #872: .mcp.json is commonly committed, so no backup lands beside it; the wizard names the backup it made.
+    expect(fs.readdirSync(tmpDir).filter(name => name.includes('backup'))).toEqual([]);
+    const backupPath = /Backed up existing: (.+)/.exec(out)?.[1]?.trim();
+    expect(backupPath, out).toBeDefined();
+    expect(path.resolve(backupPath!).startsWith(path.resolve(tmpDir))).toBe(false);
+    expect(fs.readFileSync(backupPath!, 'utf8')).toBe(existing);
   });
 
   it('should write Copilot CLI config to the .copilot directory', () => {
@@ -331,7 +394,7 @@ describe('Setup Wizard Multi-Target Config', () => {
       {
         ...EXEC_OPTS,
         cwd: ROOT,
-        env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+        env: childEnv(fakeHome),
       },
     );
 
@@ -366,7 +429,7 @@ describe('Setup Wizard Multi-Target Config', () => {
         {
           ...EXEC_OPTS,
           cwd: ROOT,
-          env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+          env: childEnv(fakeHome),
         },
       );
 
@@ -391,7 +454,7 @@ describe('Setup Wizard Multi-Target Config', () => {
 
   it('should include help text for --target flag', () => {
     try {
-      const output = execSync(`node "${WIZARD_SCRIPT}" --help`, EXEC_OPTS).toString();
+      const output = execSync(`node "${WIZARD_SCRIPT}" --help`, { ...EXEC_OPTS, env: childEnv() }).toString();
       expect(output).toContain('--target');
       expect(output).toContain('--scope');
       expect(output).toContain('--write');
@@ -415,7 +478,9 @@ describe('Setup Wizard Next Steps — Build Step Skip', () => {
       console.log('dist not built — skipping (run npm run build first)');
       return;
     }
-    const output = runWizard('');
+    // Round 2 (B2): SPEC_HOME already holds an entry from earlier rows with another
+    // data root; this row is about Next Steps, so it accepts that change with --replace.
+    const output = runWizard('--write --no-preview --replace');
     expect(output).toContain('Next Steps');
     expect(output).not.toContain('Build the server');
     expect(output).not.toContain('npm run build');
@@ -428,7 +493,7 @@ describe('Setup Wizard Next Steps — Build Step Skip', () => {
     // data root. Show the packaged-runtime info banner instead.
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-test-'));
     try {
-      const output = runWizard(`--root "${tmpRoot}" --no-deploy`);
+      const output = runWizard(`--root "${tmpRoot}" --no-deploy --write --replace`); // --replace: an earlier row's entry in the shared test home may point at another catalog
       expect(output).not.toContain('Build the server');
       expect(output).not.toContain('npm run build');
       // Should mention the packaged runtime so the user knows nothing more is needed.
@@ -443,7 +508,7 @@ describe('Setup Wizard Next Steps — Build Step Skip', () => {
       console.log('dist not built — skipping');
       return;
     }
-    const output = runWizard('');
+    const output = runWizard('--write --no-preview --replace');
     // Without build step, first step should be "1. Copy generated config" or "1. Config files"
     // and dashboard should be "2. Open the dashboard"
     expect(output).toMatch(/1\.\s+(Copy generated config|Config files have been written)/);
@@ -455,7 +520,7 @@ describe('Setup Wizard Next Steps — Build Step Skip', () => {
     // copy/config step and step 2 is the dashboard URL.
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-test-'));
     try {
-      const output = runWizard(`--root "${tmpRoot}" --no-deploy`);
+      const output = runWizard(`--root "${tmpRoot}" --no-deploy --write --replace`); // --replace: an earlier row's entry in the shared test home may point at another catalog
       expect(output).toMatch(/1\.\s+(Copy generated config|Config files have been written)/);
       expect(output).toMatch(/2\.\s+Open the dashboard/);
       expect(output).not.toMatch(/Build the server/);
@@ -464,8 +529,8 @@ describe('Setup Wizard Next Steps — Build Step Skip', () => {
     }
   });
 
-  it('should show semantic search step for enhanced profile regardless of dist', () => {
-    const output = runWizard('--profile enhanced');
+  it('should show semantic search step when semantic search is chosen, regardless of dist', () => {
+    const output = runWizard('--semantic --write --no-preview --replace');
     expect(output).toContain('First-time semantic search');
     expect(output).toContain('MiniLM model');
   });
@@ -485,10 +550,13 @@ describe('Setup Wizard TLS Certificate Integration', () => {
           '--root',
           tmpRoot,
           '--target',
-          'vscode',
+          'copilot',
           '--scope',
-          'repo',
+          'workspace',
+          '--workspace',
+          tmpRoot,
           '--write',
+          '--replace', // an earlier row's entry in the shared test home may point at another catalog
           '--no-deploy',
           '--no-preview',
         ],
@@ -496,12 +564,7 @@ describe('Setup Wizard TLS Certificate Integration', () => {
           cwd: ROOT,
           encoding: 'utf8',
           timeout: 60_000,
-          env: {
-            ...process.env,
-            HOME: os.tmpdir(),
-            USERPROFILE: os.tmpdir(),
-            INDEX_SERVER_OPENSSL_BIN: missingOpenSsl,
-          },
+          env: childEnv(SPEC_HOME, { INDEX_SERVER_OPENSSL_BIN: missingOpenSsl }),
         },
       );
 
@@ -510,7 +573,7 @@ describe('Setup Wizard TLS Certificate Integration', () => {
       expect(combinedOutput).toContain('OpenSSL is not installed or not in PATH');
       expect(combinedOutput).toContain('Certificate generation failed; setup was not written');
       expect(fs.existsSync(path.join(tmpRoot, '.env'))).toBe(false);
-      expect(fs.existsSync(path.join(tmpRoot, '.vscode', 'mcp.json'))).toBe(false);
+      expect(fs.existsSync(path.join(tmpRoot, '.mcp.json'))).toBe(false);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -533,6 +596,8 @@ describe('Setup Wizard TLS Certificate Integration', () => {
           'enhanced',
           '--root',
           tmpRoot,
+          '--write',
+          '--replace', // an earlier row's entry in the shared test home may point at another catalog
           '--no-deploy',
           '--no-preview',
         ],
@@ -540,7 +605,7 @@ describe('Setup Wizard TLS Certificate Integration', () => {
           cwd: ROOT,
           encoding: 'utf8',
           timeout: 60_000,
-          env: { ...process.env, HOME: os.tmpdir(), USERPROFILE: os.tmpdir() },
+          env: childEnv(),
         },
       );
 
@@ -564,9 +629,9 @@ describe('Setup Wizard Runtime Deployment', () => {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ok */ }
   });
 
-  it('should deploy runtime when root differs from package root', async () => {
+  it.skipIf(!DEPLOY_E2E)('should deploy runtime when root differs from package root', async () => { // SKIP_OK: opt-in network e2e (#748), ~680 MB npm install; runs in setup-wizard-e2e.yml wizard-deploy-rows with INDEX_SERVER_WIZARD_DEPLOY_E2E=1
     const output = await runWizardAsync(
-      ['--root', tmpDir, '--no-preview'],
+      ['--root', tmpDir, '--no-preview', '--write'],
       DEPLOY_EXEC_TIMEOUT_MS,
     );
     expect(output).toContain('Deploying runtime');
@@ -582,9 +647,9 @@ describe('Setup Wizard Runtime Deployment', () => {
     expect(output).not.toContain('Deploying runtime');
   });
 
-  it('should skip "Build the server" step after successful deploy', async () => {
+  it.skipIf(!DEPLOY_E2E)('should skip "Build the server" step after successful deploy', async () => { // SKIP_OK: opt-in network e2e (#748), ~680 MB npm install; runs in setup-wizard-e2e.yml wizard-deploy-rows with INDEX_SERVER_WIZARD_DEPLOY_E2E=1
     const output = await runWizardAsync(
-      ['--root', tmpDir, '--no-preview'],
+      ['--root', tmpDir, '--no-preview', '--write'],
       DEPLOY_EXEC_TIMEOUT_MS,
     );
     expect(output).toContain('Runtime deployed');
@@ -622,8 +687,8 @@ describe('Setup Wizard Launch Resolution', () => {
 
   it('should use absolute path to dist/ when --root is a data-only directory', () => {
     fs.mkdirSync(dataDir, { recursive: true });
-    runWizard(`--root "${dataDir}" --target vscode --scope repo --write --no-deploy`);
-    const mcpPath = path.join(dataDir, '.vscode', 'mcp.json');
+    runWizard(`--root "${dataDir}" --target copilot --scope workspace --workspace "${dataDir}" --write --no-deploy`);
+    const mcpPath = path.join(dataDir, '.mcp.json');
     expect(fs.existsSync(mcpPath)).toBe(true);
     const content = fs.readFileSync(mcpPath, 'utf8');
     // Should NOT contain bare relative dist path since dataDir has no dist/
@@ -654,10 +719,10 @@ describe('Setup Wizard Launch Resolution', () => {
     }
   });
 
-  it('should use a portable VS Code config for data-only roots', () => {
+  it('should point a workspace .mcp.json at the package runtime for data-only roots', () => {
     fs.mkdirSync(dataDir, { recursive: true });
-    runWizard(`--root "${dataDir}" --target vscode --scope repo --write --no-deploy`);
-    const mcpPath = path.join(dataDir, '.vscode', 'mcp.json');
+    runWizard(`--root "${dataDir}" --target copilot --scope workspace --workspace "${dataDir}" --write --no-deploy`);
+    const mcpPath = path.join(dataDir, '.mcp.json');
     const content = fs.readFileSync(mcpPath, 'utf8');
     expect(content).toContain(ROOT.replace(/\\/g, '/'));
     expect(content).not.toContain(`"args": ["dist/server/index-server.js"]`);
@@ -691,7 +756,7 @@ describe('Certificate Generation', () => {
 
     execSync(
       `node "${CERT_SCRIPT}" --hostname localhost --days 1 --output "${certDir}"`,
-      { ...EXEC_OPTS, timeout: 30_000 }
+      { ...EXEC_OPTS, timeout: 30_000, env: childEnv() }
     );
 
     expect(fs.existsSync(path.join(certDir, 'ca.crt'))).toBe(true);
@@ -715,7 +780,7 @@ describe('Certificate Generation', () => {
 
     execSync(
       `node "${CERT_SCRIPT}" --hostname myhost.local --days 1 --output "${certDir}"`,
-      { ...EXEC_OPTS, timeout: 30_000 }
+      { ...EXEC_OPTS, timeout: 30_000, env: childEnv() }
     );
 
     const certInfo = execSync(
@@ -725,5 +790,14 @@ describe('Certificate Generation', () => {
 
     expect(certInfo).toContain('myhost.local');
     expect(certInfo).toContain('127.0.0.1');
+  });
+});
+
+// #758: runs last in this file. Fails if any child above wrote a real-profile
+// MCP config file (the real ~/.copilot, VS Code / Insiders and Claude Desktop
+// dirs, and the checkout's workspace MCP files).
+describe('#758 real-profile guard', () => {
+  it('left the real ~/.copilot, VS Code, Claude, Claude Code, Codex and workspace MCP configs untouched', () => {
+    expect(diffConfigSurfaces(realBefore, snapshotConfigSurfaces(realSurfaces))).toEqual([]);
   });
 });

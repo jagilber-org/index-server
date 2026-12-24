@@ -81,7 +81,8 @@ if (-not (Test-Path $validation)) {
 
 # ── HTTP Helpers ─────────────────────────────────────────────────────────────
 
-$dashboardArgs = @{}
+# X-Index-Server: CSRF proof the dashboard requires on state-changing requests (#672).
+$dashboardArgs = @{ Headers = @{ 'X-Index-Server' = '1' } }
 if ($SkipCertCheck) { $dashboardArgs['SkipCertificateCheck'] = $true }
 
 function Invoke-SqliteApi {
@@ -94,7 +95,7 @@ function Invoke-SqliteApi {
     $url = "$DashboardUrl$Path"
     $splat = @{ Uri = $url; Method = $Method; TimeoutSec = $TimeoutSec } + $script:dashboardArgs
     if ($AdminKey) {
-        $splat['Headers'] = @{ 'Authorization' = "Bearer $AdminKey" }
+        $splat['Headers'] = @{ 'Authorization' = "Bearer $AdminKey"; 'X-Index-Server' = '1' }
     }
     if ($Body) {
         $splat['Body'] = ($Body | ConvertTo-Json -Depth 10)
@@ -205,9 +206,10 @@ Write-Section "2. Schema Integrity (PRAGMA integrity_check)"
 
 $integrity = Invoke-SqliteApi -Method POST -Path '/api/sqlite/integrity-check'
 $integrityOk = (Get-ObjectProperty $integrity 'ok') -eq $true
-Assert-Check 'PRAGMA integrity_check = ok' $integrityOk (
-    if (-not $integrityOk) { "Results: $(Get-ObjectProperty $integrity 'results' | ConvertTo-Json -Compress)" } else { '' }
-)
+$integrityDetail = if (-not $integrityOk) {
+    "Results: $(Get-ObjectProperty $integrity 'results' | ConvertTo-Json -Compress)"
+} else { '' }
+Assert-Check 'PRAGMA integrity_check = ok' $integrityOk $integrityDetail
 
 # ── 3. Table Existence & Counts ──────────────────────────────────────────────
 
@@ -516,14 +518,16 @@ Write-Section "9. Governance Hash Consistency"
 # Get governance hash from MCP
 $govResult = Invoke-McpClient @{ Action = 'governanceHash' }
 $govErrors = @(Test-ClientResponse -Response $govResult -Operation 'governanceHash')
-$govHashOk = $govErrors.Count -eq 0
-Assert-Check 'Governance hash computable' $govHashOk (if (-not $govHashOk) { $govErrors -join '; ' } else { '' })
+$govResultBody = if ($govErrors.Count -eq 0) { Get-ClientResult $govResult } else { $null }
+$govHash = if ($govResultBody) { Get-ObjectProperty $govResultBody 'governanceHash' } else { $null }
+$govHashOk = $govErrors.Count -eq 0 -and $govHash -match '^[a-f0-9]{64}$'
+$govHashDetail = if (-not $govHashOk) { $govErrors -join '; ' } else { '' }
+if (-not $govHashOk -and -not $govHashDetail) { $govHashDetail = 'response did not contain a valid governanceHash digest' }
+Assert-Check 'Governance hash computable' $govHashOk $govHashDetail
 
 if ($govHashOk) {
-    $result = Get-ClientResult $govResult
-    $hash = Get-ObjectProperty $result 'hash'
-    $count = Get-ObjectProperty $result 'count'
-    Write-Host "       hash: $hash (entries: $count)" -ForegroundColor DarkGray
+    $count = Get-ObjectProperty $govResultBody 'count'
+    Write-Host "       hash: $govHash (entries: $count)" -ForegroundColor DarkGray
 
     # Verify count matches SQLite
     Assert-Check "Governance count matches SQLite ($count == $instrCount)" ($count -eq $instrCount)

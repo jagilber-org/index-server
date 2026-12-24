@@ -70,7 +70,7 @@ describe('instructions search route', () => {
     writeInstruction(tmpDir, {
       id: 'service-mesh-runbook',
       title: 'Mesh Traffic Guide',
-      body: 'Traffic policy guidance for proxies and ingress controllers.',
+      body: 'Traffic policy guidance for proxies and ingress controllers. This is a sample product.',
       semanticSummary: 'Platform traffic operations handbook',
       priority: 10,
       audience: 'all',
@@ -86,7 +86,7 @@ describe('instructions search route', () => {
     writeInstruction(tmpDir, {
       id: 'opaque-cert-guide',
       title: 'Opaque Guide',
-      body: 'Proxy rollout safety checks.',
+      body: 'Proxy rollout safety checks. This is not a sample product.',
       semanticSummary: 'Cluster certificate rotation playbook',
       priority: 10,
       audience: 'all',
@@ -152,6 +152,51 @@ describe('instructions search route', () => {
     expect(json.success).toBe(true);
     expect(json.count).toBeGreaterThan(0);
     expect(json.results[0]?.name).toBe('opaque-cert-guide');
+  });
+
+  it.each(['this is not a sample product', '"this is not a sample product"'])(
+    'returns only the literal body match for %s',
+    async (query) => {
+      const res = await httpGet(`http://127.0.0.1:${port}/api/instructions_search?q=${encodeURIComponent(query)}`);
+
+      expect(res.status).toBe(200);
+      expect(JSON.parse(res.body)).toMatchObject({
+        success: true,
+        count: 1,
+        results: [{ name: 'opaque-cert-guide', snippet: expect.stringContaining('**This is not a sample product**') }],
+      });
+    }
+  );
+
+  it('accepts a body-only regex match and highlights the matching text', async () => {
+    const query = encodeURIComponent('not\\s+a sample product');
+    const res = await httpGet(`http://127.0.0.1:${port}/api/instructions_search?q=${query}&mode=regex`);
+
+    expect(res.status).toBe(200);
+    expect(JSON.parse(res.body)).toMatchObject({
+      success: true,
+      count: 1,
+      results: [{ name: 'opaque-cert-guide', snippet: expect.stringContaining('**not a sample product**') }],
+    });
+  });
+
+  it('rejects malformed regex but treats metacharacters as literal text by default', async () => {
+    const endpoint = `http://127.0.0.1:${port}/api/instructions_search?q=%5Bab`;
+    const literal = await httpGet(endpoint);
+    const regex = await httpGet(`${endpoint}&mode=regex`);
+
+    expect(literal.status).toBe(200);
+    expect(JSON.parse(literal.body)).toMatchObject({ success: true, count: 0, results: [] });
+    expect(regex.status).toBe(400);
+    expect(JSON.parse(regex.body)).toMatchObject({ success: false, error: expect.stringContaining('Invalid regex') });
+  });
+
+  it('rejects regex features outside the linear-time engine', async () => {
+    const query = encodeURIComponent('(sample)\\1');
+    const res = await httpGet(`http://127.0.0.1:${port}/api/instructions_search?q=${query}&mode=regex`);
+
+    expect(res.status).toBe(400);
+    expect(JSON.parse(res.body)).toMatchObject({ success: false, error: expect.stringContaining('backreferences') });
   });
 
   it('returns verified from the computed read-back result for dashboard instruction create and update routes', async () => {

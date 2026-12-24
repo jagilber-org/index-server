@@ -41,6 +41,11 @@ function vsCodeGlobalMcpPath(appData: string, home: string, flavor = 'Code'): st
   return path.join(home, '.config', flavor, 'User', 'mcp.json');
 }
 
+/** #872: the native Copilot user file; the wizard no longer writes VS Code Local files. */
+function copilotUserPath(home: string): string {
+  return path.join(home, '.copilot', 'mcp-config.json');
+}
+
 function parseMcp(filePath: string): McpServerEntry {
   const text = fs.readFileSync(filePath, 'utf8');
   const config = parseJsoncValue(text) as { servers?: Record<string, McpServerEntry>; mcpServers?: Record<string, McpServerEntry> };
@@ -52,7 +57,7 @@ function parseMcp(filePath: string): McpServerEntry {
 
 describe('Setup wizard launch integration', () => {
   it(
-    'global VS Code config never references the npx ephemeral cache',
+    'user Copilot config never references the npx ephemeral cache',
     () => {
       const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wiz-launch-'));
       const tmpAppData = path.join(tmpHome, 'AppData', 'Roaming');
@@ -62,21 +67,21 @@ describe('Setup wizard launch integration', () => {
         const result = spawnSync(process.execPath, [
           WIZARD_SCRIPT,
           '--non-interactive',
-          '--target', 'vscode',
-          '--scope', 'global',
+          '--target', 'copilot',
+          '--scope', 'user',
           '--root', tmpRoot,
           '--write',
           '--no-preview',
           '--no-deploy', // skip nested npm install — we test launch resolution, not deploy
         ], {
           cwd: ROOT,
-          env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData },
+          env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData, COPILOT_HOME: path.join(tmpHome, '.copilot'), CLAUDE_CONFIG_DIR: tmpHome, CODEX_HOME: path.join(tmpHome, '.codex') },
           encoding: 'utf8',
           timeout: 60_000,
         });
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
 
-        const mcpPath = vsCodeGlobalMcpPath(tmpAppData, tmpHome);
+        const mcpPath = copilotUserPath(tmpHome);
         expect(fs.existsSync(mcpPath)).toBe(true);
         const entry = parseMcp(mcpPath);
 
@@ -90,8 +95,9 @@ describe('Setup wizard launch integration', () => {
           expect(entry.cwd.replace(/\//g, path.sep)).toBe(tmpRoot.replace(/\//g, path.sep));
         }
       } finally {
-        fs.rmSync(tmpHome, { recursive: true, force: true });
-        fs.rmSync(tmpRoot, { recursive: true, force: true });
+        // The server that was just stopped may still be flushing files into its data folder.
+        fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
       }
     },
     DEPLOY_TIMEOUT_MS,
@@ -109,11 +115,11 @@ describe('Setup wizard launch integration', () => {
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wiz-rewrite-root-'));
       try {
         fs.mkdirSync(tmpAppData, { recursive: true });
-        const mcpPath = vsCodeGlobalMcpPath(tmpAppData, tmpHome);
+        const mcpPath = copilotUserPath(tmpHome);
         fs.mkdirSync(path.dirname(mcpPath), { recursive: true });
         // Plant a poisoned mcp.json with an _npx path baked into args[0].
         const poisoned = {
-          servers: {
+          mcpServers: {
             'index-server': {
               type: 'stdio',
               command: 'node',
@@ -128,15 +134,15 @@ describe('Setup wizard launch integration', () => {
         const result = spawnSync(process.execPath, [
           WIZARD_SCRIPT,
           '--non-interactive',
-          '--target', 'vscode',
-          '--scope', 'global',
+          '--target', 'copilot',
+          '--scope', 'user',
           '--root', tmpRoot,
           '--write',
           '--no-preview',
           '--no-deploy',
         ], {
           cwd: ROOT,
-          env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData },
+          env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData, COPILOT_HOME: path.join(tmpHome, '.copilot'), CLAUDE_CONFIG_DIR: tmpHome, CODEX_HOME: path.join(tmpHome, '.codex') },
           encoding: 'utf8',
           timeout: 60_000,
         });
@@ -146,8 +152,8 @@ describe('Setup wizard launch integration', () => {
         // The wizard MUST have rewritten the entry — no _npx anywhere now.
         expect(JSON.stringify(entry)).not.toMatch(/[\\/]_npx[\\/]/i);
       } finally {
-        fs.rmSync(tmpHome, { recursive: true, force: true });
-        fs.rmSync(tmpRoot, { recursive: true, force: true });
+        fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
       }
     },
     60_000,
@@ -164,8 +170,8 @@ describe('Setup wizard launch integration', () => {
         const args = [
           WIZARD_SCRIPT,
           '--non-interactive',
-          '--target', 'vscode',
-          '--scope', 'global',
+          '--target', 'copilot',
+          '--scope', 'user',
           '--root', tmpRoot,
           '--write',
           '--no-preview',
@@ -175,7 +181,7 @@ describe('Setup wizard launch integration', () => {
 
         const first = spawnSync(process.execPath, args, { cwd: ROOT, env, encoding: 'utf8', timeout: 60_000 });
         expect(first.status, `${first.stdout}\n${first.stderr}`).toBe(0);
-        const mcpPath = vsCodeGlobalMcpPath(tmpAppData, tmpHome);
+        const mcpPath = copilotUserPath(tmpHome);
         const firstBytes = fs.readFileSync(mcpPath);
 
         const second = spawnSync(process.execPath, args, { cwd: ROOT, env, encoding: 'utf8', timeout: 60_000 });
@@ -184,8 +190,8 @@ describe('Setup wizard launch integration', () => {
 
         expect(secondBytes.equals(firstBytes)).toBe(true);
       } finally {
-        fs.rmSync(tmpHome, { recursive: true, force: true });
-        fs.rmSync(tmpRoot, { recursive: true, force: true });
+        fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
       }
     },
     120_000,
@@ -203,11 +209,11 @@ describe('Setup wizard launch integration', () => {
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wiz-rewrite-root-'));
       try {
         fs.mkdirSync(tmpAppData, { recursive: true });
-        const mcpPath = vsCodeGlobalMcpPath(tmpAppData, tmpHome);
+        const mcpPath = copilotUserPath(tmpHome);
         fs.mkdirSync(path.dirname(mcpPath), { recursive: true });
         // Plant a poisoned mcp.json with an _npx path baked into args[0].
         const poisoned = {
-          servers: {
+          mcpServers: {
             'index-server': {
               type: 'stdio',
               command: 'node',
@@ -222,15 +228,15 @@ describe('Setup wizard launch integration', () => {
         const result = spawnSync(process.execPath, [
           WIZARD_SCRIPT,
           '--non-interactive',
-          '--target', 'vscode',
-          '--scope', 'global',
+          '--target', 'copilot',
+          '--scope', 'user',
           '--root', tmpRoot,
           '--write',
           '--no-preview',
           '--no-deploy',
         ], {
           cwd: ROOT,
-          env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData },
+          env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData, COPILOT_HOME: path.join(tmpHome, '.copilot'), CLAUDE_CONFIG_DIR: tmpHome, CODEX_HOME: path.join(tmpHome, '.codex') },
           encoding: 'utf8',
           timeout: 60_000,
         });
@@ -240,8 +246,8 @@ describe('Setup wizard launch integration', () => {
         // The wizard MUST have rewritten the entry — no _npx anywhere now.
         expect(JSON.stringify(entry)).not.toMatch(/[\\/]_npx[\\/]/i);
       } finally {
-        fs.rmSync(tmpHome, { recursive: true, force: true });
-        fs.rmSync(tmpRoot, { recursive: true, force: true });
+        fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
       }
     },
     60_000,
@@ -258,8 +264,8 @@ describe('Setup wizard launch integration', () => {
         const args = [
           WIZARD_SCRIPT,
           '--non-interactive',
-          '--target', 'vscode',
-          '--scope', 'global',
+          '--target', 'copilot',
+          '--scope', 'user',
           '--root', tmpRoot,
           '--write',
           '--no-preview',
@@ -269,7 +275,7 @@ describe('Setup wizard launch integration', () => {
 
         const first = spawnSync(process.execPath, args, { cwd: ROOT, env, encoding: 'utf8', timeout: 60_000 });
         expect(first.status, `${first.stdout}\n${first.stderr}`).toBe(0);
-        const mcpPath = vsCodeGlobalMcpPath(tmpAppData, tmpHome);
+        const mcpPath = copilotUserPath(tmpHome);
         const firstBytes = fs.readFileSync(mcpPath);
 
         const second = spawnSync(process.execPath, args, { cwd: ROOT, env, encoding: 'utf8', timeout: 60_000 });
@@ -278,61 +284,50 @@ describe('Setup wizard launch integration', () => {
 
         expect(secondBytes.equals(firstBytes)).toBe(true);
       } finally {
-        fs.rmSync(tmpHome, { recursive: true, force: true });
-        fs.rmSync(tmpRoot, { recursive: true, force: true });
+        fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
       }
     },
     120_000,
   );
 
   it(
-    'detects VS Code Insiders alongside stable and emits an entry for each',
+    'writes no VS Code Local file even with VS Code and Insiders installed (#872)',
     () => {
       const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wiz-flavors-'));
       const tmpAppData = path.join(tmpHome, 'AppData', 'Roaming');
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wiz-flavors-root-'));
       try {
-        // Pre-create both flavor directories so the wizard's detection logic
-        // picks them up.
-        const stableDir = IS_WINDOWS ? path.join(tmpAppData, 'Code')
-          : process.platform === 'darwin' ? path.join(tmpHome, 'Library', 'Application Support', 'Code')
-          : path.join(tmpHome, '.config', 'Code');
-        const insidersDir = IS_WINDOWS ? path.join(tmpAppData, 'Code - Insiders')
-          : process.platform === 'darwin' ? path.join(tmpHome, 'Library', 'Application Support', 'Code - Insiders')
-          : path.join(tmpHome, '.config', 'Code - Insiders');
-        fs.mkdirSync(stableDir, { recursive: true });
-        fs.mkdirSync(insidersDir, { recursive: true });
+        const flavorDir = (flavor: string) => IS_WINDOWS ? path.join(tmpAppData, flavor)
+          : process.platform === 'darwin' ? path.join(tmpHome, 'Library', 'Application Support', flavor)
+          : path.join(tmpHome, '.config', flavor);
+        fs.mkdirSync(flavorDir('Code'), { recursive: true });
+        fs.mkdirSync(flavorDir('Code - Insiders'), { recursive: true });
 
         const result = spawnSync(process.execPath, [
           WIZARD_SCRIPT,
           '--non-interactive',
-          '--target', 'vscode',
-          '--scope', 'global',
+          '--target', 'copilot',
+          '--scope', 'user',
           '--root', tmpRoot,
           '--write',
           '--no-preview',
           '--no-deploy',
         ], {
           cwd: ROOT,
-          env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData },
+          env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData, COPILOT_HOME: path.join(tmpHome, '.copilot'), CLAUDE_CONFIG_DIR: tmpHome, CODEX_HOME: path.join(tmpHome, '.codex') },
           encoding: 'utf8',
           timeout: 60_000,
         });
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
 
-        const stableMcp = vsCodeGlobalMcpPath(tmpAppData, tmpHome, 'Code');
-        const insidersMcp = vsCodeGlobalMcpPath(tmpAppData, tmpHome, 'Code - Insiders');
-        expect(fs.existsSync(stableMcp), `stable mcp.json missing at ${stableMcp}`).toBe(true);
-        expect(fs.existsSync(insidersMcp), `insiders mcp.json missing at ${insidersMcp}`).toBe(true);
-
-        // Both must reference the same launch entry (no _npx).
-        for (const p of [stableMcp, insidersMcp]) {
-          const entry = parseMcp(p);
-          expect(JSON.stringify(entry)).not.toMatch(/[\\/]_npx[\\/]/i);
-        }
+        expect(fs.existsSync(vsCodeGlobalMcpPath(tmpAppData, tmpHome, 'Code'))).toBe(false);
+        expect(fs.existsSync(vsCodeGlobalMcpPath(tmpAppData, tmpHome, 'Code - Insiders'))).toBe(false);
+        const entry = parseMcp(copilotUserPath(tmpHome));
+        expect(JSON.stringify(entry)).not.toMatch(/[\\/]_npx[\\/]/i);
       } finally {
-        fs.rmSync(tmpHome, { recursive: true, force: true });
-        fs.rmSync(tmpRoot, { recursive: true, force: true });
+        fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
       }
     },
     60_000,
@@ -352,21 +347,22 @@ describe('Setup wizard launch integration', () => {
         const result = spawnSync(process.execPath, [
           WIZARD_SCRIPT,
           '--non-interactive',
-          '--target', 'vscode',
-          '--scope', 'repo',
+          '--target', 'copilot',
+          '--scope', 'workspace',
+          '--workspace', tmpRoot,
           '--root', tmpRoot,
           '--write',
           '--no-preview',
           '--no-deploy',
         ], {
           cwd: ROOT,
-          env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData },
+          env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData, COPILOT_HOME: path.join(tmpHome, '.copilot'), CLAUDE_CONFIG_DIR: tmpHome, CODEX_HOME: path.join(tmpHome, '.codex') },
           encoding: 'utf8',
           timeout: 60_000,
         });
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
 
-        const mcpPath = path.join(tmpRoot, '.vscode', 'mcp.json');
+        const mcpPath = path.join(tmpRoot, '.mcp.json');
         const entry = parseMcp(mcpPath);
 
         // Resolve args relative to entry.cwd (or tmpRoot if absent).
@@ -415,11 +411,21 @@ describe('Setup wizard launch integration', () => {
           const text = await responsePromise;
           expect(text).toMatch(/"result"/);
         } finally {
+          // Wait for the server to be gone before the cleanup below: while it is
+          // still stopping it keeps writing into tmpRoot, and on a loaded Linux
+          // runner the removal then fails with ENOTEMPTY.
+          const exited = new Promise<void>(resolve => {
+            if (child.exitCode !== null || child.signalCode !== null) resolve();
+            else child.once('exit', () => resolve());
+          });
           child.kill('SIGTERM');
+          const hardStop = setTimeout(() => child.kill('SIGKILL'), 5_000);
+          await exited;
+          clearTimeout(hardStop);
         }
       } finally {
-        fs.rmSync(tmpHome, { recursive: true, force: true });
-        fs.rmSync(tmpRoot, { recursive: true, force: true });
+        fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
       }
     },
     30_000,
@@ -447,7 +453,7 @@ describe('resolveServerLaunch ephemeral-npx guard', () => {
       const launch = mod.resolveServerLaunch({ root: fakeRoot });
       expect(launch.source === 'packaged' && /[\\/]_npx[\\/]/i.test(launch.args[0] ?? '')).toBe(false);
     } finally {
-      fs.rmSync(fakeRoot, { recursive: true, force: true });
+      fs.rmSync(fakeRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   });
 
@@ -494,10 +500,10 @@ describe('resolveServerLaunch ephemeral-npx guard', () => {
         expect(launch.command).toBe('npx');
         expect(launch.args).toEqual(['-y', '@jagilber-org/index-server']);
       } finally {
-        fs.rmSync(emptyRoot, { recursive: true, force: true });
+        fs.rmSync(emptyRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
       }
     } finally {
-      fs.rmSync(cacheRoot, { recursive: true, force: true });
+      fs.rmSync(cacheRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   });
 });

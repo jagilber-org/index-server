@@ -83,7 +83,14 @@ function runServer(
       for (const line of lines) {
         const t = line.trim();
         if (!t.startsWith('{')) continue;
-        try { responses.push(JSON.parse(t) as RpcResponse); } catch { /* not a frame */ }
+        // Only responses count. Notifications (`server/ready`,
+        // `notifications/tools/list_changed`) carry no id, and since startup
+        // prepares the catalog before answering a tool call they arrive first:
+        // counting them ended the run before index_add had answered.
+        try {
+          const frame = JSON.parse(t) as RpcResponse;
+          if (typeof frame.id === 'number') responses.push(frame);
+        } catch { /* not a frame */ }
       }
       if (responses.length >= calls.length + 1) finish();
     });
@@ -227,18 +234,28 @@ describe('#577: the backup directory is not anchored to the working directory', 
       `require(${JSON.stringify(path.join(distRoot, 'config', 'runtimeConfig.js'))})` +
       `.getRuntimeConfig().dashboard.admin.backupsDir`;
 
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      INDEX_SERVER_STATE_ROOT: stateRoot,
+      INDEX_SERVER_LOG_FILE: '0',
+      INDEX_SERVER_ACTIVITY_LOG: '0',
+    };
+
+    // "Deliberately NOT set" has to be ENFORCED, not assumed. This block used
+    // to rely on these vars simply being absent from the parent environment,
+    // which silently stopped being true once the suite gained a setup file that
+    // defaults INDEX_SERVER_DIR for state isolation: the spread above carried
+    // it into the child and the "default install" case was no longer being
+    // measured. Unset is the default install, and the case that fails the bar.
+    delete childEnv.INDEX_SERVER_DIR;
+    delete childEnv.INDEX_SERVER_BACKUPS_DIR;
+
+    Object.assign(childEnv, extraEnv);
+
     return execFileSync(process.execPath, ['-e', `process.stdout.write(String(${expr}))`], {
       cwd: foreignCwd,
       encoding: 'utf8',
-      env: {
-        ...process.env,
-        INDEX_SERVER_STATE_ROOT: stateRoot,
-        INDEX_SERVER_LOG_FILE: '0',
-        INDEX_SERVER_ACTIVITY_LOG: '0',
-        // Deliberately NOT set: INDEX_SERVER_DIR, INDEX_SERVER_BACKUPS_DIR.
-        // Unset is the default install, and the case that fails the bar.
-        ...extraEnv,
-      },
+      env: childEnv,
     }).trim();
   }
 
@@ -271,4 +288,57 @@ describe('#577: the backup directory is not anchored to the working directory', 
     expect(dir.startsWith(foreignCwd)).toBe(false);
     expect(path.resolve(dir)).toBe(path.resolve(stateRoot, 'rel-backups'));
   });
+});
+
+/**
+ * The "legacy backups found" notice (#867 release check).
+ *
+ * Backups moved from `<cwd>/backups` to STATE_ROOT, and startup says so when
+ * `<cwd>/backups` still holds files. An operator who followed the notice's own
+ * advice — INDEX_SERVER_BACKUPS_DIR pointing at that folder — was still told,
+ * on every start, that the folder is stranded. Driven through the compiled
+ * server so the value the notice compares against is the one startup resolves.
+ */
+describe('legacy <cwd>/backups notice respects the configured backups folder', () => {
+  let cwd: string;
+  let stateRoot: string;
+  let catalog: string;
+
+  beforeAll(() => {
+    expect(fs.existsSync(DIST_SERVER), 'dist/ is missing — run `npm run build` before this suite').toBe(true);
+    cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-backups-cwd-'));
+    stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-backups-state-'));
+    catalog = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-backups-catalog-'));
+    fs.mkdirSync(path.join(cwd, 'backups'));
+    fs.writeFileSync(path.join(cwd, 'backups', 'old-backup.json'), '{}');
+  });
+
+  afterAll(() => {
+    for (const d of [cwd, stateRoot, catalog]) {
+      try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+  });
+
+  const baseEnv = (): Record<string, string> => ({
+    INDEX_SERVER_STATE_ROOT: stateRoot,
+    INDEX_SERVER_DIR: catalog,
+    INDEX_SERVER_DASHBOARD: '0',
+    INDEX_SERVER_SEMANTIC_ENABLED: '0',
+    INDEX_SERVER_AUTO_BACKUP: '0',
+    INDEX_SERVER_LOG_FILE: '0',
+    INDEX_SERVER_ACTIVITY_LOG: '0',
+  });
+  const legacyNotice = (stderr: string): string[] => stderr.split('\n').filter(l => l.includes('Found legacy backups'));
+
+  it('warns when <cwd>/backups holds files and backups go elsewhere (control)', async () => {
+    const { stderr } = await runServer(cwd, baseEnv(), []);
+    expect(stderr, 'the server never reached ensureStateDirectories').toContain('State root');
+    expect(legacyNotice(stderr), stderr.slice(-2000)).toHaveLength(1);
+  }, 90_000);
+
+  it('says nothing when INDEX_SERVER_BACKUPS_DIR already points at that folder', async () => {
+    const { stderr } = await runServer(cwd, { ...baseEnv(), INDEX_SERVER_BACKUPS_DIR: path.join(cwd, 'backups') }, []);
+    expect(stderr, 'the server never reached ensureStateDirectories').toContain('State root');
+    expect(legacyNotice(stderr)).toEqual([]);
+  }, 90_000);
 });

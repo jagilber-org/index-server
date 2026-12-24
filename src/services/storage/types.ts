@@ -3,13 +3,14 @@
  *
  * Implementations:
  * - JsonFileStore: JSON-file-per-instruction (default, current behavior)
- * - SqliteStore: SQLite database (experimental, behind feature flag)
+ * - SqliteStore: SQLite database (opt-in via INDEX_SERVER_STORAGE_BACKEND=sqlite)
  *
  * IndexContext delegates all storage I/O through this interface.
  * Queries, search, and usage tracking are backend-agnostic.
  */
 
 import { InstructionEntry, ArchiveReason, ArchiveSource } from '../../models/instruction.js';
+import type { CaptureMeta, RevisionAccess } from './revisionTypes.js';
 
 // ── Query & Filter Types ─────────────────────────────────────────────────────
 
@@ -151,6 +152,72 @@ export interface ListArchivedOpts {
  */
 export type RestoreMode = 'reject' | 'overwrite';
 
+/** Options for {@link IInstructionStore.restore} (Epic #668 S5). */
+export interface RestoreOptions {
+  /**
+   * With mode 'overwrite' and capture on, the displaced active record is kept
+   * as a revision in the restore's own critical section, when its content
+   * differs from the restored payload (design §8).
+   */
+  capture?: CaptureMeta;
+}
+
+/**
+ * Options for {@link IInstructionStore.remove} (Epic #668 S7, design §8.1). Both
+ * act in the delete's own critical section; the high-water record is raised
+ * either way. Callers pass at most one, and only for an id that passes the
+ * §6.1 path function (revisionPaths.isRevisionId).
+ */
+export interface RemoveOptions {
+  /** The default index_remove: with capture on, the deleted record is kept as a revision. */
+  capture?: CaptureMeta;
+  /** An explicit purge: every revision and event of the id is deleted with the record (journaled on JSON). */
+  eraseHistory?: boolean;
+}
+
+/** Options for {@link IInstructionStore.updateArchived} (Epic #668 S5). */
+export interface ArchivedEditOptions {
+  /** Compare-and-swap against the archived record's contentRevision (design §5.2). */
+  expectedRevision?: number;
+  /** On a material change with capture on, the displaced archived record is kept as a revision. */
+  capture?: CaptureMeta;
+}
+
+// ── Write Types (#682) ───────────────────────────────────────────────────────
+
+/** Options for {@link IInstructionStore.write}. */
+export interface WriteOptions {
+  /** Fail (duplicate) instead of replacing an existing id. */
+  createOnly?: boolean;
+  /**
+   * Compare-and-swap: write only if the persisted row is at this
+   * contentRevision. A missing row never matches.
+   */
+  expectedRevision?: number;
+  /**
+   * Migration only (JSON<->SQLite): persist entry.contentRevision verbatim
+   * instead of computing it, so moving a catalog does not renumber it.
+   */
+  preserveRevision?: boolean;
+  /**
+   * Revision capture (Epic #668 S3/S4): on a material change to an existing
+   * row, the displaced pre-image is stored as a revision in the same critical
+   * section as the write. Ignored unless INDEX_SERVER_REVISION_HISTORY_ENABLED
+   * is on, on a no-op write, on a create, and with preserveRevision.
+   */
+  capture?: CaptureMeta;
+}
+
+/** Result of {@link IInstructionStore.write}. */
+export interface WriteOutcome {
+  /** The contentRevision now persisted for the entry. */
+  contentRevision: number;
+  /** False when the canonical content projection did not change (no bump). */
+  contentChanged: boolean;
+  /** The revision number captured as history by this write, when one was. */
+  captured?: number;
+}
+
 // ── Storage Interface ────────────────────────────────────────────────────────
 
 /**
@@ -192,16 +259,23 @@ export interface IInstructionStore {
   get(id: string): InstructionEntry | null;
 
   /**
-   * Write (create or update) an instruction.
-   * @param entry - The instruction to persist.
+   * Write (create or update) an instruction. The store assigns contentRevision
+   * (see contentRevision.ts) in the same critical section as the write.
+   * @param entry - The instruction to persist. Its contentRevision is ignored
+   *   unless `opts.preserveRevision` is set.
+   * @param opts - See {@link WriteOptions}.
+   * @returns The persisted revision and whether the content changed.
+   * @throws PreconditionFailedError when `opts.expectedRevision` does not match
+   *   the persisted row; nothing is written.
    */
-  write(entry: InstructionEntry, opts?: { createOnly?: boolean }): void;
+  write(entry: InstructionEntry, opts?: WriteOptions): WriteOutcome;
 
   /**
    * Remove an instruction by ID. No-op if not found.
    * @param id - Instruction ID to remove.
+   * @param opts - Keep or erase the id's history (Epic #668 S7); see {@link RemoveOptions}.
    */
-  remove(id: string): void;
+  remove(id: string, opts?: RemoveOptions): void;
 
   // ── Queries ──────────────────────────────────────────────────────────
 
@@ -274,17 +348,18 @@ export interface IInstructionStore {
    * @param id - Archived instruction id to restore.
    * @param mode - Collision behaviour when an active entry with the same id
    *   already exists. Defaults to `'reject'`.
+   * @param opts - See {@link RestoreOptions}.
    * @returns The restored active entry (archive metadata cleared).
    * @throws If no archived entry exists with the given id.
    * @throws If `restoreEligible === false` on the archived entry.
    * @throws If an active entry with the same id already exists and
    *   `mode !== 'overwrite'`.
    */
-  restore(id: string, mode?: RestoreMode): InstructionEntry;
+  restore(id: string, mode?: RestoreMode, opts?: RestoreOptions): InstructionEntry;
 
   /**
-   * Permanently delete an archived entry. Irreversible.
-   * No-op if the id is not present in the archive store.
+   * Delete an archived entry and, on both backends, every revision and event
+   * of its id (design §8.1). No-op if the id is not present in the archive store.
    *
    * @param id - Archived instruction id to purge.
    */
@@ -298,10 +373,12 @@ export interface IInstructionStore {
    * callers are expected to preserve them from the original archived record.
    *
    * @param entry - The full archived entry to persist.
-   * @returns The persisted archived entry.
+   * @param opts - See {@link ArchivedEditOptions}.
+   * @returns The persisted archived entry, with its contentRevision.
    * @throws If no archived entry exists with `entry.id`.
+   * @throws PreconditionFailedError when `opts.expectedRevision` does not match; nothing is written.
    */
-  updateArchived(entry: InstructionEntry): InstructionEntry;
+  updateArchived(entry: InstructionEntry, opts?: ArchivedEditOptions): InstructionEntry;
 
   /**
    * Get a single archived entry by id.
@@ -334,6 +411,15 @@ export interface IInstructionStore {
    * @returns SHA256 hex string.
    */
   computeArchiveHash(): string;
+
+  // ── Revision history (Epic #668) ─────────────────────────────────────
+
+  /**
+   * Revision history with this store's per-id critical section, for the
+   * retention engine (S8, revisionRetention.ts).
+   * @returns The store's {@link RevisionAccess}.
+   */
+  revisionAccess(): RevisionAccess;
 }
 
 // ── Embedding Store Interface ────────────────────────────────────────────────
@@ -344,10 +430,85 @@ export interface IInstructionStore {
 export interface EmbeddingCacheData {
   indexHash: string;
   modelName?: string;
-  /** Per-entry content hashes for incremental invalidation (required for v2+). */
+  /**
+   * Per-entry cache keys: sha256(derivationVersion + the exact text that was
+   * embedded), see embeddingKeyFor (#675). A vector is reused only when its key
+   * matches the current text. Stores written before #675 hold body sourceHash
+   * values here, which never match, so they are re-embedded once.
+   */
   entryHashes?: Record<string, string>;
   embeddings: Record<string, number[]>;
   derivationVersion?: number;
+}
+
+// ── Body chunks (#676, design #750 section 7) ────────────────────────────────
+
+/**
+ * The #716-style key of one chunk's embedded text (design section 7.2):
+ * sha256 over the chunk derivation version, the geometry and the chunk text.
+ * The chunker computes it; the store only stores and compares it.
+ */
+export type ChunkTextKey = string;
+
+/**
+ * Most rows one chunk write transaction inserts or deletes (design section
+ * 7.4): a short write lock never delays a #702 quarantine for long. 100 vec0
+ * inserts take about 5 ms. Here rather than in the SQLite store so the config
+ * layer can bound INDEX_SERVER_SEMANTIC_MAX_CHUNKS without loading the store.
+ */
+export const MAX_CHUNK_ROWS_PER_TX = 100;
+
+/** One body-chunk vector, as written through {@link IEmbeddingStore.replaceChunksForEntry}. */
+export interface EmbeddingChunkRow {
+  instructionId: string;
+  /** 0-based window index within the entry's body. */
+  chunkIx: number;
+  textKey: ChunkTextKey;
+  /** Token window [tokenStart, tokenEnd) of the body the chunk was cut from. */
+  tokenStart: number;
+  tokenEnd: number;
+  vector: ArrayLike<number>;
+}
+
+/** Chunk metadata as loaded: an {@link EmbeddingChunkRow} without its vector. */
+export type EmbeddingChunkMeta = Omit<EmbeddingChunkRow, 'vector'>;
+
+/**
+ * Version stamps of the chunk set (design section 7.2; amendment D: chunks
+ * are versioned on their own key, not DERIVATION_VERSION). A change to any
+ * field discards every chunk row; see {@link IEmbeddingStore.setChunkStamp}.
+ * The chunk text key covers derivation and geometry but not the model, so
+ * the model is stamped here (S2 gate). A later field (S8's model revision)
+ * joins the same comparison.
+ */
+export interface EmbeddingChunkStamp {
+  /** chunkGeometryKey(geometry) from embeddingChunker. */
+  geometry: string;
+  /** String(CHUNK_DERIVATION_VERSION) from embeddingChunker. */
+  derivation: string;
+  /** The embedding model the chunk vectors were computed with. */
+  model: string;
+}
+
+/**
+ * Every chunk row from one read transaction, packed: row `i`'s vector is
+ * `vectors.subarray(i * dims, (i + 1) * dims)`. `generation` is read in the
+ * same transaction, so it names exactly the commit these rows came from.
+ */
+export interface EmbeddingChunkSnapshot {
+  generation: string;
+  dims: number;
+  /** Absent keys read as undefined: no chunk set has been stamped yet. */
+  stamp: Partial<EmbeddingChunkStamp>;
+  /** Sorted by instructionId, then chunkIx. */
+  rows: EmbeddingChunkMeta[];
+  vectors: Float32Array;
+}
+
+/** What a chunk write changed. Both zero is a no-op: nothing written, generation unchanged. */
+export interface ChunkWriteResult {
+  written: number;
+  deleted: number;
 }
 
 /** A single embedding search result with distance score. */
@@ -377,6 +538,17 @@ export interface IEmbeddingStore {
   save(data: EmbeddingCacheData): void;
 
   /**
+   * Cheap change token for the persisted vectors (issue #743), read on every
+   * search so a process that holds vectors in memory calls {@link load} again
+   * only when the token moved. SqliteEmbeddingStore moves it on every save, by
+   * any process, in the same transaction as the vectors; for other stores it
+   * is best-effort and can miss a change. A miss costs re-embeds, never a
+   * stale vector: reuse is gated by the #716 text key, not by this token.
+   * Optional: a store without it is re-loaded on every call.
+   */
+  generation?(): string;
+
+  /**
    * Search for the nearest vectors to a query vector (KNN).
    * @param queryVector - The query embedding vector.
    * @param limit - Maximum number of results to return.
@@ -384,24 +556,46 @@ export interface IEmbeddingStore {
    */
   search(queryVector: Float32Array, limit: number): EmbeddingSearchResult[];
 
-  /**
-   * Evict the cached vector and source hash for a single instruction id.
-   * Used when an entry is archived or permanently purged so its embedding
-   * does not surface in semantic search results. No-op if the id is not
-   * present in the cache.
-   *
-   * @param id - Instruction id to evict.
-   */
-  evict(id: string): void;
+  // ── Body chunks (#676). Optional: a store without them is summary-only
+  // (JsonEmbeddingStore, design section 3). Every write below moves
+  // generation() in the same transaction as its rows, and only when a row
+  // changed.
 
   /**
-   * Mark a single id stale so the next embedding refresh recomputes it.
-   * Clears only the per-entry `entryHashes[id]` mapping; the cached vector
-   * remains intact. No-op if the id is not present.
-   *
-   * @param id - Instruction id to mark stale.
+   * True when the chunk tables exist. A read-only open never creates them
+   * (#705); it re-checks, so tables a writer creates later are noticed.
    */
-  markStale(id: string): void;
+  chunksAvailable?(): boolean;
+
+  /**
+   * Every chunk row, in one read transaction. Null when the chunk tables do
+   * not exist (a read-only open of a DB no writer has migrated).
+   */
+  loadChunks?(): EmbeddingChunkSnapshot | null;
+
+  /**
+   * Make `rows` the complete chunk set of `instructionId`, atomically: stored
+   * rows whose chunkIx is absent from `rows` are deleted, and rows identical
+   * to the stored ones are left untouched. At most MAX_CHUNK_ROWS_PER_TX rows.
+   * @throws On a read-only store, invalid rows, or too many rows; nothing is written.
+   */
+  replaceChunksForEntry?(instructionId: string, rows: EmbeddingChunkRow[]): ChunkWriteResult;
+
+  /**
+   * Delete every chunk of each id (prune by entry), in transactions of at most
+   * MAX_CHUNK_ROWS_PER_TX deleted rows; one entry's rows are never split.
+   * @throws On a read-only store.
+   */
+  deleteChunksForEntries?(instructionIds: string[]): ChunkWriteResult;
+
+  /**
+   * Record the chunk stamp. When it differs from the stored one, every chunk
+   * row is deleted in the same transaction, so rows of an old geometry,
+   * derivation or model are never served under a new stamp. An equal stamp is
+   * a no-op.
+   * @throws On a read-only store.
+   */
+  setChunkStamp?(stamp: EmbeddingChunkStamp): ChunkWriteResult;
 
   /**
    * Close the store and release resources.

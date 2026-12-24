@@ -72,8 +72,9 @@ function runWizard(tmpRoot: string, tmpHome: string): void {
     [
       WIZARD_SCRIPT,
       '--non-interactive',
-      '--target', 'vscode',
-      '--scope', 'repo',
+      '--target', 'copilot',
+      '--scope', 'workspace',
+      '--workspace', tmpRoot,
       '--root', tmpRoot,
       '--write',
       '--no-preview',
@@ -81,7 +82,7 @@ function runWizard(tmpRoot: string, tmpHome: string): void {
     ],
     {
       cwd: ROOT,
-      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData },
+      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData, COPILOT_HOME: path.join(tmpHome, '.copilot'), CLAUDE_CONFIG_DIR: tmpHome, CODEX_HOME: path.join(tmpHome, '.codex') },
       encoding: 'utf8',
       timeout: 60_000,
     },
@@ -150,13 +151,20 @@ async function connectFromEntry(entry: McpServerEntry, fallbackCwd: string): Pro
   };
 }
 
-async function callHealthCheck(client: { callTool: (opts: { name: string; arguments: Record<string, unknown> }) => Promise<unknown> }): Promise<Record<string, unknown>> {
+async function callHealthCheck(client: { callTool: (opts: { name: string; arguments: Record<string, unknown> }) => Promise<unknown> }, tries?: number): Promise<Record<string, unknown>> {
   const resp = await client.callTool({ name: 'health_check', arguments: {} }) as {
     content?: Array<{ text?: string }>;
   };
   const text = resp?.content?.[0]?.text;
   if (!text) throw new Error(`health_check returned no text content: ${JSON.stringify(resp)}`);
-  return JSON.parse(text) as Record<string, unknown>;
+  const health = JSON.parse(text) as Record<string, unknown> & { catalog?: { reason?: string } };
+  // #867 round 3: 'degraded' with catalog.reason 'catalog_preparing' while a fresh catalog is prepared
+  // in the background, right after start; the server is healthy once that finishes (a few hundred ms).
+  if (health.status === 'degraded' && health.catalog?.reason === 'catalog_preparing' && (tries ?? 0) < 60) {
+    await new Promise(r => setTimeout(r, 250));
+    return callHealthCheck(client, (tries ?? 0) + 1);
+  }
+  return health;
 }
 
 describe('Setup wizard → health_check E2E (issue #389)', () => {
@@ -172,19 +180,18 @@ describe('Setup wizard → health_check E2E (issue #389)', () => {
         stageLocalDist(tmpRoot);
         runWizard(tmpRoot, tmpHome);
 
-        const mcpPath = path.join(tmpRoot, '.vscode', 'mcp.json');
+        const mcpPath = path.join(tmpRoot, '.mcp.json');
         expect(fs.existsSync(mcpPath), `mcp.json missing at ${mcpPath}`).toBe(true);
         const entry = parseMcp(mcpPath);
 
-        // Contract assertions for the 'local' mode the wizard should have chosen.
-        expect(entry.command).toBe('node');
-        expect(entry.args[0]).toBeDefined();
-        // 'local' mode emits a relative entry path anchored to entry.cwd.
-        expect(path.isAbsolute(entry.args[0]!)).toBe(false);
-        expect(entry.cwd, 'local mode must set cwd to <root>').toBeDefined();
-        // Resolved entry file must exist on disk.
-        const resolved = path.resolve(entry.cwd!, entry.args[0]!);
-        expect(fs.existsSync(resolved), `entry file missing: ${resolved}`).toBe(true);
+        // Contract for the 'local' mode in a native Copilot file (#872): the
+        // workspace .mcp.json has no cwd (VS Code ignores it there), so the node
+        // binary and the entry under <root>/dist are both absolute.
+        expect(path.isAbsolute(entry.command), `absolute node expected, got ${entry.command}`).toBe(true);
+        expect(entry.cwd).toBeUndefined();
+        expect(path.isAbsolute(entry.args[0]!)).toBe(true);
+        expect(path.resolve(entry.args[0]!).toLowerCase().startsWith(path.resolve(tmpRoot).toLowerCase())).toBe(true);
+        expect(fs.existsSync(entry.args[0]!), `entry file missing: ${entry.args[0]}`).toBe(true);
 
         connection = await connectFromEntry(entry, tmpRoot);
         const health = await callHealthCheck(connection.client);
@@ -219,12 +226,12 @@ describe('Setup wizard → health_check E2E (issue #389)', () => {
         // caused #355.
         runWizard(tmpRoot, tmpHome);
 
-        const mcpPath = path.join(tmpRoot, '.vscode', 'mcp.json');
+        const mcpPath = path.join(tmpRoot, '.mcp.json');
         expect(fs.existsSync(mcpPath), `mcp.json missing at ${mcpPath}`).toBe(true);
         const entry = parseMcp(mcpPath);
 
         // Contract assertions for the 'packaged' mode the wizard should have chosen.
-        expect(entry.command).toBe('node');
+        expect(path.isAbsolute(entry.command), `absolute node expected, got ${entry.command}`).toBe(true);
         expect(entry.args[0]).toBeDefined();
         // 'packaged' mode emits an absolute entry path with no cwd.
         expect(path.isAbsolute(entry.args[0]!), `expected absolute args[0], got: ${entry.args[0]}`).toBe(true);

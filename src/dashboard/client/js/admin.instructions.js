@@ -183,9 +183,15 @@
     } catch { return text; }
   }
 
-  function buildInstructionPaginationControls(totalFiltered) {
+  function buildInstructionPaginationControls(totalFiltered, opts) {
     const container = document.getElementById('instruction-pagination');
     if (!container) return;
+    if (opts && opts.unpaged) {
+      // The tree view shows every match; page buttons and "Filtered: 0 total" were misleading.
+      const all = (globals.allInstructions || []).length;
+      container.innerHTML = `<div style="display:flex; align-items:center;"><span style="margin-left:auto; font-size:12px; opacity:0.8;" data-instr-count>Showing ${totalFiltered} of ${all}</span></div>`;
+      return;
+    }
     const total = totalFiltered;
     const pageSize = globals.instructionPageSize === 'All' ? total : globals.instructionPageSize;
     const totalPages = pageSize === 0 ? 1 : Math.max(1, Math.ceil(total / pageSize));
@@ -199,14 +205,17 @@
           <select id="instruction-page-size" class="form-input" style="width:auto; padding:4px;">${sizeOptions}</select>
         </label>
         <div style="display:flex; align-items:center; gap:4px;">
-          <button class="action-btn" onclick="changeInstructionPage('first')" ${disablePrev?'disabled':''}>⏮ First</button>
-          <button class="action-btn" onclick="changeInstructionPage('prev')" ${disablePrev?'disabled':''}>◀ Prev</button>
+          <button class="action-btn" data-instr-page="first" ${disablePrev?'disabled':''}>⏮ First</button>
+          <button class="action-btn" data-instr-page="prev" ${disablePrev?'disabled':''}>◀ Prev</button>
           <span style="font-size:12px;">Page ${globals.instructionPage} / ${totalPages}</span>
-          <button class="action-btn" onclick="changeInstructionPage('next')" ${disableNext?'disabled':''}>Next ▶</button>
-          <button class="action-btn" onclick="changeInstructionPage('last')" ${disableNext?'disabled':''}>Last ⏭</button>
+          <button class="action-btn" data-instr-page="next" ${disableNext?'disabled':''}>Next ▶</button>
+          <button class="action-btn" data-instr-page="last" ${disableNext?'disabled':''}>Last ⏭</button>
         </div>
         <span style="margin-left:auto; font-size:12px; opacity:0.8;">Filtered: ${total} total</span>
       </div>`;
+    container.querySelectorAll('[data-instr-page]').forEach((b) => {
+      b.addEventListener('click', () => changeInstructionPage(b.getAttribute('data-instr-page')));
+    });
     const sizeSelect = document.getElementById('instruction-page-size');
     if(sizeSelect) sizeSelect.onchange = () => {
       globals.instructionPageSize = sizeSelect.value === 'All' ? 'All' : parseInt(sizeSelect.value,10);
@@ -245,8 +254,7 @@
   // when the panel opens; "Raw" is an in-session toggle only, so a previously
   // persisted raw preference can never make the panel open in JSON view.
   let instructionDetailRaw = false;
-  function getInstructionDetailRaw() { return instructionDetailRaw; }
-  function setInstructionDetailRaw(value) { instructionDetailRaw = !!value; }
+  function getInstructionDetailRaw() { return instructionDetailRaw; } function setInstructionDetailRaw(value) { instructionDetailRaw = !!value; }
   try { localStorage.removeItem(INSTR_PREVIEW_RAW_KEY); } catch { /* ignore */ }
 
   function getInstructionViewMode() {
@@ -341,13 +349,14 @@
               <button type="button" id="instruction-detail-raw-btn" class="action-btn" data-detail-mode="raw">{} Raw</button>
               <button type="button" id="instruction-detail-copy-btn" class="action-btn" title="Copy instruction body to clipboard" data-detail-copy>📋 Copy</button>
               <button type="button" id="instruction-detail-edit-btn" class="action-btn btn-info" data-detail-edit>✏ Edit</button>
+              <button type="button" id="instruction-detail-history-btn" class="action-btn" title="Revision history" aria-pressed="false" data-detail-history>🕘 History</button>
             </div>
           </div>
           <div id="instruction-detail-body" class="instr-detail-body instr-preview-content"><div class="instr-detail-hint">Pick an instruction from the tree to preview its content.</div></div>
         </div>
       </div>`;
     wireInstructionTree(host);
-    buildInstructionPaginationControls(0); // tree view is not paginated
+    buildInstructionPaginationControls(filtered.length, { unpaged: true }); // tree view is not paginated
     if (globals.instructionPreviewSelected && filtered.some((i) => i.name === globals.instructionPreviewSelected)) {
       selectInstructionPreview(globals.instructionPreviewSelected);
     } else if (globals.instructionPreviewSelected) {
@@ -470,7 +479,7 @@
     const titleEl = document.getElementById('instruction-detail-title');
     const bodyEl = document.getElementById('instruction-detail-body');
     if (titleEl) titleEl.textContent = name;
-    if (!bodyEl) return;
+    if (!bodyEl || (globals.adminRevisions && globals.adminRevisions.claim(name, bodyEl))) return; // #668 S10: History mode owns the pane
     const raw = getInstructionDetailRaw();
     syncDetailModeButtons(raw);
     bodyEl.innerHTML = '<div class="instr-detail-hint">Loading…</div>';
@@ -648,6 +657,7 @@
     globals.instructionEditing = null;
     globals.instructionEditingArchived = false;
     const title = document.getElementById('instruction-editor-title'); if(title) title.textContent = 'New Instruction';
+    showEditSummary(false);
     const filename = document.getElementById('instruction-filename'); if(filename){ filename.value=''; filename.disabled=false; }
     const content = document.getElementById('instruction-content'); if(content) content.value = '';
     applyInstructionTemplate();
@@ -677,6 +687,7 @@
         if(!data.content) throw new Error('missing content');
         globals.instructionEditing = name;
         const title = document.getElementById('instruction-editor-title'); if(title) title.textContent = 'Edit Instruction: ' + name;
+        showEditSummary(true);
         if(filenameEl){ filenameEl.value = name; filenameEl.disabled = true; }
         const pretty = JSON.stringify(data.content, null, 2);
         if(contentEl) contentEl.value = pretty;
@@ -717,6 +728,7 @@
       globals.instructionEditing = name;
       globals.instructionEditingArchived = true;
       const title = document.getElementById('instruction-editor-title'); if(title) title.textContent = 'Edit Archived Instruction: ' + name;
+      showEditSummary(false);
       if(filenameEl){ filenameEl.value = name; filenameEl.disabled = true; }
       const pretty = JSON.stringify(entry, null, 2);
       if(contentEl) contentEl.value = pretty;
@@ -732,6 +744,16 @@
   }
 
   function safeParseInstruction(raw){ try { return JSON.parse(raw); } catch { return null; } }
+
+  // "What changed?" (#867): an optional summary for the changeLog and the
+  // captured revision. Only PUT /api/instructions/:name accepts it, so the field
+  // shows only while an active entry is edited, and starts empty each time.
+  function showEditSummary(show){
+    const g = document.getElementById('instruction-summary-group');
+    const f = document.getElementById('instruction-summary');
+    if(f) f.value = '';
+    if(g) g.classList.toggle('hidden', !show);
+  }
 
   function updateInstructionEditorDiagnostics(){
     const ta = document.getElementById('instruction-content');
@@ -827,6 +849,9 @@
         method = 'PUT';
       } else {
         url += '/' + encodeURIComponent(globals.instructionEditing); method = 'PUT';
+        const summaryEl = document.getElementById('instruction-summary');
+        const summary = summaryEl ? summaryEl.value.trim() : '';
+        if(summary) body.summary = summary;
       }
     }
     else { body.name = nameEl.value.trim(); if(!body.name){ globals.showError && globals.showError('Provide file name'); return; } }
@@ -838,6 +863,7 @@
         ? 'Archived instruction updated'
         : (globals.instructionEditing ? 'Instruction updated' : 'Instruction created');
       globals.showSuccess && globals.showSuccess(successMsg);
+      if(body.summary){ const summaryEl = document.getElementById('instruction-summary'); if(summaryEl) summaryEl.value = ''; }
       globals.instructionOriginalContent = JSON.stringify(parsed, null, 2);
       ta.value = globals.instructionOriginalContent;
       if(!globals.instructionEditing) globals.instructionEditing = body.name;
@@ -926,46 +952,22 @@
     const trimmed = (query||'').trim();
     const isRegex = document.getElementById('instruction-global-regex-toggle')?.checked || false;
     if(!trimmed || trimmed.length < 2){ outEl.textContent = 'Enter 2+ chars for global search.'; return; }
-    let re = null;
-    if (isRegex) {
-      try { re = new RegExp(trimmed, 'i'); } catch (e) { outEl.textContent = 'Invalid regex: ' + (e.message||e); return; }
-    }
     const started = performance.now();
     outEl.textContent = 'Searching…';
     try {
-      let results;
-      if (re) {
-        // Regex mode: fetch all instructions and filter client-side
-        const res = await adminAuth.adminFetch('/api/instructions');
-        const data = await res.json();
-        if(!res.ok) throw new Error('http ' + res.status);
-        const allInstrs = data.instructions || data.data?.instructions || [];
-        // Load full content for each matching instruction
-        const matched = [];
-        for (const instr of allInstrs) {
-          const nameMatch = re.test(instr.name || '');
-          const catMatch = Array.isArray(instr.categories) && instr.categories.some(c => re.test(c));
-          const summaryMatch = re.test(instr.semanticSummary || '');
-          if (nameMatch || catMatch || summaryMatch) {
-            matched.push({ name: instr.name, snippet: instr.semanticSummary || '', categories: instr.categories || [instr.category].filter(Boolean), score: nameMatch ? 1 : 0.5 });
-          }
-        }
-        results = { results: matched, count: matched.length };
-      } else {
-        const res = await adminAuth.adminFetch('/api/instructions_search?q=' + encodeURIComponent(trimmed));
-        results = await res.json();
-        if(!res.ok || results.success === false){ throw new Error(results.error||'Search failed'); }
-      }
+      const params = new URLSearchParams({ q: trimmed });
+      if (isRegex) params.set('mode', 'regex');
+      const res = await adminAuth.adminFetch('/api/instructions_search?' + params);
+      const results = await res.json();
+      if(!res.ok || results.success === false){ throw new Error(results.error||'Search failed'); }
       const elapsed = Math.round(performance.now() - started);
       if(!Array.isArray(results.results) || !results.results.length){
         outEl.textContent = `No global matches (${isRegex ? 'regex' : 'q'}='${trimmed}', ${elapsed}ms).`; // lgtm[js/xss-through-exception]
         return;
       }
       const rows = results.results.map(r=>{
-        let safeName = escapeHtml(r.name || '');
-        let safeSnippet = escapeHtml(r.snippet || '').replace(/\*\*(.+?)\*\*/g,'<mark>$1</mark>');
-        safeName = highlightMatch(safeName, trimmed, isRegex);
-        safeSnippet = highlightMatch(safeSnippet, trimmed, isRegex);
+        const safeName = escapeHtml(r.name || '');
+        const safeSnippet = escapeHtml(r.snippet || '').replace(/\*\*(.+?)\*\*/g,'<mark>$1</mark>');
         const cats = Array.isArray(r.categories) && r.categories.length ? r.categories.slice(0,6).map(c => escapeHtml(c)).join(', ') : '—';
         return `<div class="instruction-global-result" style="background:#1f2228; border:1px solid #2c3038; border-radius:4px; padding:6px 8px; margin-bottom:6px;">
           <div style="font-weight:600; font-size:12px;">${safeName} <span style="opacity:.55; font-weight:400;">(${cats})</span></div>

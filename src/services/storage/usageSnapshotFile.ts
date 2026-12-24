@@ -21,6 +21,8 @@ export interface UsageSnapshotRecord {
   usageCount?: number;
   retrievedCount?: number;
   appliedCount?: number;
+  /** #679: search/query top-k appearances; not usage. Absent = unknown (legacy). */
+  impressionCount?: number;
   firstSeenTs?: string;
   lastUsedAt?: string;
   lastRetrievedAt?: string;
@@ -72,6 +74,16 @@ export function writeUsageSnapshotFile(
   } catch {
     fs.writeFileSync(snapshotPath, payload);
   }
+}
+
+/**
+ * Raise `target.impressionCount` to `src.impressionCount` (#679). Separate from
+ * mergeUsageRecord on purpose: that one also merges onto InstructionEntry
+ * objects, and impressions live only in usage records, never on an entry.
+ */
+export function mergeImpressionCount(target: UsageSnapshotRecord, src: UsageSnapshotRecord | undefined): void {
+  if (src?.impressionCount == null) return;
+  target.impressionCount = Math.max(target.impressionCount ?? 0, src.impressionCount);
 }
 
 /**

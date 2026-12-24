@@ -3,6 +3,7 @@ name: "Index Server CodeQL config"
 paths:
   - src
   - scripts
+  - tests
 
 paths-ignore:
   # Compiled output and vendored deps
@@ -16,11 +17,9 @@ paths-ignore:
   # Self-hosted runner npm install captured by autobuild (not our code)
   - usr/local/lib
   - "**/usr/local/lib"
-  # Test files: TLS validation disabling and string-sanitization helpers are
-  # intentional in test fixtures; real production code is scanned separately.
-  - src/tests
-  - "**/*.spec.ts"
-  - "**/*.test.ts"
+  # Test files ARE scanned (#872): GitHub code scanning on the public mirror
+  # does not read this file and reports findings in tests on a pull request,
+  # so ignoring them here only hid what the mirror would raise.
   # Dev / build / publish scripts: many use intentional cert/url patterns and
   # are not exposed to end users.
   - scripts/validate-security-headers.mjs
@@ -41,13 +40,8 @@ paths-ignore:
   - "**/*.bundle.js"
   - "**/*.map"
 
-# False positives on trusted/controlled inputs (documented in the source):
-#   - adminHtmlTransforms.stripGraphTab uses targeted regex on the v2 admin
-#     HTML loaded from src/dashboard/client/admin.html, not on user input.
-#   - graph.routes mermaid edge-token regex (`-->|===|~~>|\|-`) detects
-#     mermaid syntax in server-generated graph source, not HTML.
-query-filters:
-  - exclude:
-      id: js/incomplete-multi-character-sanitization
-  - exclude:
-      id: js/bad-tag-filter
+# No query-filters (#872). js/incomplete-multi-character-sanitization and
+# js/bad-tag-filter used to be excluded here for two reviewed false positives
+# (adminHtmlTransforms.stripGraphTab and the graph.routes mermaid edge regex).
+# The mirror's code scanning runs both rules, so they run here too; the two
+# reviewed cases are counted in .github/codeql/baseline.json.

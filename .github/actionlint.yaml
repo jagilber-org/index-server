@@ -1,0 +1,15 @@
+# actionlint configuration (#654).
+#
+# `container` is a custom label on this repository's self-hosted runner, added
+# by scripts/Start-Runner.ps1 in the git-self-hosted-runner repo alongside the
+# built-in self-hosted/linux/X64 set. actionlint only knows GitHub's hosted
+# labels, so without this it reports `runs-on: [self-hosted, linux, container]`
+# as an unknown label on all three self-hosted jobs.
+#
+# Declaring the label here rather than ignoring the rule keeps the check live:
+# a genuine typo in a runner label (`containr`) still fails, which is the whole
+# reason for wiring actionlint in the first place. Suppressing [runner-label]
+# wholesale would have turned a working check into a decorative one.
+self-hosted-runner:
+  labels:
+    - container

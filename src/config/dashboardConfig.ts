@@ -9,6 +9,28 @@ import { DIR } from './dirConstants';
 import { resolveStateDir } from './serviceEnv';
 import { DEFAULT_TIMEOUTS_MS, DEFAULT_LIMITS, DEFAULT_PORTS } from './defaultValues';
 
+/**
+ * Parse INDEX_SERVER_DASHBOARD_ALLOWED_HOSTS: comma-separated hostnames. A
+ * `:port` suffix is tolerated and dropped (the Host check compares hostnames),
+ * and IPv6 brackets are stripped so `[fe80::1]` and `fe80::1` are equivalent.
+ */
+export function parseAllowedHosts(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  for (const part of raw.split(',')) {
+    let host = part.trim().toLowerCase();
+    if (!host) continue;
+    if (host.startsWith('[')) {
+      const end = host.indexOf(']');
+      host = end > 0 ? host.slice(1, end) : host.slice(1);
+    } else if (host.split(':').length === 2) {
+      host = host.split(':')[0];
+    }
+    if (host && !out.includes(host)) out.push(host);
+  }
+  return out;
+}
+
 function isDevMode(): boolean {
   return process.env.NODE_ENV === 'development' || process.argv.some(a => a === '--watch' || a.includes('--watch'));
 }
@@ -42,6 +64,14 @@ interface DashboardHttpConfig {
    * Configured via the `INDEX_SERVER_RATE_LIMIT` environment variable.
    */
   rateLimitPerMinute: number;
+  /**
+   * Extra hostnames (lower-cased, no port) the dashboard accepts in the HTTP
+   * `Host` header, on top of loopback names, IP literals and the bind host.
+   * Anything else is refused as a DNS-rebinding attempt (#672).
+   *
+   * Configured via `INDEX_SERVER_DASHBOARD_ALLOWED_HOSTS` (comma-separated).
+   */
+  allowedHosts: string[];
   tls: DashboardTlsConfig;
 }
 
@@ -122,6 +152,7 @@ export function parseDashboardConfig(mutationEnabled: boolean, instructionsBaseD
       mutationEnabled,
       adminApiKey: process.env.INDEX_SERVER_ADMIN_API_KEY || undefined,
       rateLimitPerMinute: Math.max(0, numberFromEnv('INDEX_SERVER_RATE_LIMIT', 0)),
+      allowedHosts: parseAllowedHosts(process.env.INDEX_SERVER_DASHBOARD_ALLOWED_HOSTS),
       tls: {
         enabled: getBooleanEnv('INDEX_SERVER_DASHBOARD_TLS'),
         certPath: process.env.INDEX_SERVER_DASHBOARD_TLS_CERT || undefined,

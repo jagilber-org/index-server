@@ -1,0 +1,12 @@
+{
+  "rationale": "Floors for `npm run eval:search` on the committed fixture and query set. Each sits just below the measured baseline, so losing more than one query at rank 1 fails the run, and an improvement never does. `floors` gate each mode's headline summary, which covers the #678 classes only (43 queries); `classFloors` gate one class at a time. Keyword was re-baselined by #677 (any-term retry) on 2026-11-04: hit@1 38/43 = 0.884, MRR 0.899; before #677 it was hit@1 23/43 = 0.535, MRR 0.535. Keyword was re-baselined again by #676 S0 on 2026-11-21: hit@1 35/43 = 0.814, MRR 0.853. No ranking code changed; the 20 long-body entries raise the BM25 average body length from 42.7 to 133.7 words, which re-weights every short entry (the same 20 entries with short bodies measure 38/43, MRR 0.899). This is a known characteristic of keyword search, documented in docs/testing.md (eval section, Known characteristic). Semantic was measured on 2026-10-09: hit@1 26/43 = 0.605, MRR 0.647, and is unchanged by S0. hitAt1Rate / hitAt3Rate are hit@k / queries. A ranking change that moves a baseline (#658) updates these floors in the same PR, next to its before/after table.",
+  "floors": {
+    "keyword": { "hitAt1Rate": 0.79, "mrr": 0.83 },
+    "semantic": { "hitAt1Rate": 0.58, "mrr": 0.62 }
+  },
+  "classFloorsRationale": "long-body (#676 S0, measured 2026-11-21 on main ae4ff565): keyword hit@3 9/20 = 0.45, MRR 0.380; semantic hit@3 0/20, MRR 0.000, with no wanted entry in the top 10 for any query, because only title + semanticSummary are embedded today. The semantic floors are 0 so S0 does not block main; they still go red if the class disappears from the report. #676 S7 ratchets them once body chunks land.",
+  "classFloors": {
+    "keyword": { "long-body": { "hitAt3Rate": 0.4, "mrr": 0.35 } },
+    "semantic": { "long-body": { "hitAt3Rate": 0, "mrr": 0 } }
+  }
+}

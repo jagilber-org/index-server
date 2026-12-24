@@ -13,5 +13,9 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $codeqlHook = Join-Path $repoRoot 'scripts/hooks/run-codeql-pre-push.ps1'
 
-& $codeqlHook @Arguments
+if ($null -eq $Arguments) {
+    & $codeqlHook
+} else {
+    & $codeqlHook @Arguments
+}
 exit $LASTEXITCODE

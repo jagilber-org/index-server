@@ -247,6 +247,11 @@ export class SessionPersistenceManager {
     };
   }
 
+  /** #673: true under INDEX_SERVER_MUTATION=0 — no session file may change. */
+  private isReadOnly(): boolean {
+    return getRuntimeConfig().mutation?.enabled === false;
+  }
+
   private async archiveCorruptFile(filePath: string): Promise<void> {
     const corruptPath = `${filePath}.corrupt-${Date.now()}`;
     try {
@@ -271,6 +276,12 @@ export class SessionPersistenceManager {
       throw new Error(`Unexpected ${label} shape`);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return fallback;
+      }
+      // #673: a read-only load serves the fallback from memory. Renaming or
+      // overwriting the file would destroy the only copy of the original bytes.
+      if (this.isReadOnly()) {
+        logWarn(`[SessionPersistenceManager] Invalid ${label} in ${filePath}; read-only runtime, leaving it in place and using fallback.`, err);
         return fallback;
       }
       logWarn(`[SessionPersistenceManager] Invalid ${label} in ${filePath}; archiving corrupt file and using fallback.`, err);
@@ -358,7 +369,9 @@ export class SessionPersistenceManager {
    * Persist session data to disk
    */
   async persistData(data: SessionPersistenceData): Promise<void> {
-    if (!this.config.enabled) {
+    // #673: a read-only runtime (INDEX_SERVER_MUTATION=0) writes no session
+    // files or backups; WebSocket connects would otherwise persist on every open.
+    if (!this.config.enabled || this.isReadOnly()) {
       return;
     }
 

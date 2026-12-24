@@ -84,12 +84,12 @@ function extractToolNames(payload) {
 
 async function runGeneratedMcpToolsSmoke(configPath, env) {
   const config = parseJsonc(fs.readFileSync(configPath, 'utf8'));
-  const server = config.servers?.['index-server'];
+  const server = config.mcpServers?.['index-server'];
   if (!server) {
-    throw new Error(`Generated VS Code config has no index-server entry: ${configPath}`);
+    throw new Error(`Generated MCP config has no mcpServers.index-server entry: ${configPath}`);
   }
   if (!Array.isArray(server.args)) {
-    throw new Error(`Generated VS Code config has invalid args: ${configPath}`);
+    throw new Error(`Generated MCP config has invalid args: ${configPath}`);
   }
 
   const childEnv = {
@@ -251,7 +251,15 @@ try {
     HOME: homeDir,
     USERPROFILE: homeDir,
     APPDATA: appDataDir,
+    // #872: the wizard's native client files. Never the real profile's.
+    COPILOT_HOME: path.join(homeDir, '.copilot'),
+    CLAUDE_CONFIG_DIR: homeDir,
+    CODEX_HOME: path.join(homeDir, '.codex'),
     npm_config_cache: path.join(tmpRoot, 'npm-cache'),
+    // A --global --prefix install never reads the repo .npmrc, so its CUDA skip
+    // has to travel by env. Without it onnxruntime-node's linux-x64 postinstall
+    // fetches a GPU release asset that 404s and fails the install.
+    ONNXRUNTIME_NODE_INSTALL_CUDA: process.env.ONNXRUNTIME_NODE_INSTALL_CUDA || 'skip',
     INDEX_SERVER_DASHBOARD: '0',
     INDEX_SERVER_SETUP_INSTALL_TIMEOUT_MS: String(runtimeDeployInstallTimeoutMs),
   };
@@ -283,55 +291,64 @@ try {
     '--root',
     deployRoot,
     '--target',
-    'vscode',
+    'copilot',
     '--scope',
-    'repo',
+    'workspace',
+    '--workspace',
+    deployRoot,
     '--no-preview',
     '--write',
   ], cleanEnv, setupTimeoutMs);
 
   const deployedServer = path.join(deployRoot, 'dist', 'server', 'index-server.js');
-  const vscodeConfig = path.join(deployRoot, '.vscode', 'mcp.json');
+  const workspaceConfig = path.join(deployRoot, '.mcp.json');
   if (!fs.existsSync(deployedServer)) {
     throw new Error(`Setup did not deploy runtime from installed package: ${deployedServer}`);
   }
-  if (!fs.existsSync(vscodeConfig)) {
-    throw new Error(`Setup did not write VS Code MCP config: ${vscodeConfig}`);
+  if (!fs.existsSync(workspaceConfig)) {
+    throw new Error(`Setup did not write the workspace Copilot MCP config: ${workspaceConfig}`);
+  }
+  if (fs.existsSync(path.join(deployRoot, '.vscode', 'mcp.json'))) {
+    throw new Error('Setup wrote a VS Code Local .vscode/mcp.json; it must write only native files (#872)');
   }
 
-  logStep('Starting generated repo-scope VS Code MCP config and checking tools/list');
-  await runGeneratedMcpToolsSmoke(vscodeConfig, cleanEnv);
+  logStep('Starting generated workspace Copilot MCP config and checking tools/list');
+  await runGeneratedMcpToolsSmoke(workspaceConfig, cleanEnv);
 
-  logStep('Running installed binary --setup VS Code global config smoke');
+  logStep('Running installed binary --setup Copilot user config smoke');
   runInstalledBin(binPath, [
     '--setup',
     '--non-interactive',
     '--root',
     deployRoot,
     '--target',
-    'vscode',
+    'copilot',
     '--scope',
-    'global',
+    'user',
     '--no-deploy',
     '--no-preview',
     '--write',
   ], cleanEnv, setupTimeoutMs);
 
-  const globalVscodeConfig = process.platform === 'win32'
-    ? path.join(appDataDir, 'Code', 'User', 'mcp.json')
-    : path.join(homeDir, '.config', 'Code', 'User', 'mcp.json');
-  const ignoredGlobalSidecar = path.join(path.dirname(globalVscodeConfig), 'mcp.json.generated');
-  if (!fs.existsSync(globalVscodeConfig)) {
-    throw new Error(`Setup did not write VS Code global MCP config: ${globalVscodeConfig}`);
+  const userCopilotConfig = path.join(homeDir, '.copilot', 'mcp-config.json');
+  if (!fs.existsSync(userCopilotConfig)) {
+    throw new Error(`Setup did not write the Copilot user MCP config: ${userCopilotConfig}`);
   }
-  if (fs.existsSync(ignoredGlobalSidecar)) {
-    throw new Error(`Setup wrote ignored VS Code sidecar instead of mcp.json: ${ignoredGlobalSidecar}`);
+  if (fs.existsSync(`${userCopilotConfig}.generated`)) {
+    throw new Error(`Setup wrote a sidecar instead of the config: ${userCopilotConfig}.generated`);
   }
 
-  logStep('Starting generated global VS Code MCP config and checking tools/list');
-  await runGeneratedMcpToolsSmoke(globalVscodeConfig, cleanEnv);
+  logStep('Starting generated Copilot user MCP config and checking tools/list');
+  await runGeneratedMcpToolsSmoke(userCopilotConfig, cleanEnv);
 
   console.log('Clean install smoke passed.');
 } finally {
-  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  // Cleanup is best effort. On a hosted Windows runner a server child that was
+  // just stopped can still hold a file for a moment, and rmSync then throws
+  // EPERM after "Clean install smoke passed." and fails a passing job.
+  try {
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+  } catch (err) {
+    console.warn(`[clean-install-smoke] could not remove ${tmpRoot}: ${err?.code ?? err}`);
+  }
 }

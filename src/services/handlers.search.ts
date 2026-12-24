@@ -21,16 +21,20 @@
 
 import { getEmbeddingStore } from './storage/factory.js';
 import { registerHandler } from '../server/registry';
-import { logDebug, logInfo, logWarn, logError } from './logger';
+import { logDebug, logInfo, logWarn } from './logger';
 import { InstructionEntry } from '../models/instruction';
 import { ensureLoaded, incrementUsage } from './indexContext';
 import { semanticError } from './errors';
 import { getRuntimeConfig } from '../config/runtimeConfig';
-import { cosineSimilarity, embedText, getInstructionEmbeddings } from './embeddingService';
+import { bestChunkSimilarities, cosineSimilarity, embedText, getInstructionEmbeddings } from './embeddingService';
+import { chunkStampFor } from './embeddingChunker';
+import { logSemanticFailureAndDescribe, SemanticFallbackNotice } from './searchSemanticFallback';
 import { CONTENT_TYPES } from '../models/instruction';
 import { SEARCH_MODES } from './protocolEnums';
-import { applyInstructionFieldFilter, compileInstructionFieldFilter, InstructionSearchFields } from './instructionFieldFilters';
+import { applyInstructionFieldFilter, compileInstructionFieldFilter, copyInstructionSearchFields, InstructionSearchFields } from './instructionFieldFilters';
 import { compileSafeUserRegex, MAX_REGEX_PATTERN_LENGTH } from './searchRegex';
+import { compareByScoreThenId, promoteExactIdMatch, tokenizeAnyTermQuery } from './searchAnyTerm';
+import { rankKeyword } from './searchFtsFilter';
 
 /**
  * Default search result page size when the caller omits `limit`.
@@ -60,7 +64,7 @@ const SEARCH_SCHEMA = {
   properties: {
     keywords: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 100 }, minItems: 1, maxItems: 10, description: 'Array of search keywords (each word separately for best results)' },
     searchString: { type: 'string', minLength: 1, maxLength: 500, description: 'Phrase input for search. Mutually exclusive with keywords.' },
-    mode: { type: 'string', enum: [...SEARCH_MODES], description: 'Search mode: keyword (substring match), regex (treat keywords as regex patterns), or semantic (embedding-based similarity). Default is semantic when INDEX_SERVER_SEMANTIC_ENABLED=1, otherwise keyword.' },
+    mode: { type: 'string', enum: [...SEARCH_MODES], description: 'Search mode: keyword (ranked word-prefix match), regex (treat keywords as regex patterns), or semantic (embedding-based similarity). Default is semantic when INDEX_SERVER_SEMANTIC_ENABLED=1, otherwise keyword.' },
     limit: { type: 'number', minimum: 1, maximum: 100, default: 50 },
     includeCategories: { type: 'boolean', default: false },
     caseSensitive: { type: 'boolean', default: false },
@@ -106,24 +110,19 @@ export interface SearchResponse {
     fields?: InstructionSearchFields;
   };
   executionTimeMs: number;
-  /** Set when the original multi-word keywords yielded 0 results and were auto-tokenized into individual words */
+  /** Set when a multi-word keyword or phrase was split into words (stopwords dropped); `query.keywords` echoes those words */
   autoTokenized?: boolean;
   /** Hints for improving search results when matches are low or zero */
   hints?: string[];
   /** Post-retrieval hints for MCP clients (e.g. call usage_track, feedback_submit) */
   _meta?: { afterRetrieval: string[] };
+  semanticFallback?: SemanticFallbackNotice; // semantic requested, keyword answered (#867)
 }
 
 interface KeywordScoreResult {
   score: number;
   matchedFields: SearchMatchedField[];
   keywordsMatched: number;
-}
-
-interface KeywordSearchContext {
-  normalizedKeywords: string[];
-  keywordWeights: Map<string, number>;
-  totalKeywordWeight: number;
 }
 
 interface CompiledRegexKeyword {
@@ -138,107 +137,6 @@ interface InternalSearchParams extends SearchParams {
   candidates?: InstructionEntry[];
 }
 
-function normalizeSearchText(text: string, caseSensitive: boolean): string {
-  const normalized = text
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[-_/\\.:]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return caseSensitive ? normalized : normalized.toLowerCase();
-}
-
-function countSubstringMatches(text: string, searchTerm: string): number {
-  if (!searchTerm || !text) return 0;
-  let count = 0;
-  let offset = 0;
-  while (offset <= text.length) {
-    const index = text.indexOf(searchTerm, offset);
-    if (index === -1) break;
-    count++;
-    offset = index + Math.max(searchTerm.length, 1);
-  }
-  return count;
-}
-
-function findOrderedKeywordSpan(text: string, keywords: string[]): number | undefined {
-  if (!text || keywords.length < 2) return undefined;
-
-  let searchFrom = 0;
-  let firstIndex: number | undefined;
-  let lastEnd = 0;
-
-  for (const keyword of keywords) {
-    const index = text.indexOf(keyword, searchFrom);
-    if (index === -1) return undefined;
-    if (firstIndex === undefined) firstIndex = index;
-    lastEnd = index + keyword.length;
-    searchFrom = index + keyword.length;
-  }
-
-  return firstIndex === undefined ? undefined : lastEnd - firstIndex;
-}
-
-function calculateOrderedProximityBonus(text: string, keywords: string[], maxBonus: number): number {
-  const span = findOrderedKeywordSpan(text, keywords);
-  if (span === undefined) return 0;
-
-  const minimumSpan = keywords.reduce((total, keyword) => total + keyword.length, 0);
-  const gap = Math.max(0, span - minimumSpan);
-  return Math.max(0, maxBonus - Math.floor(gap / 6));
-}
-
-function buildInstructionSearchText(
-  instruction: InstructionEntry,
-  caseSensitive: boolean,
-  includeCategories: boolean
-): string {
-  const parts = [
-    instruction.id,
-    instruction.title,
-    instruction.semanticSummary || '',
-    instruction.body,
-  ];
-
-  if (includeCategories) {
-    parts.push((instruction.categories || []).join(' '));
-  }
-
-  return normalizeSearchText(parts.join(' '), caseSensitive);
-}
-
-function buildKeywordSearchContext(
-  instructions: InstructionEntry[],
-  keywords: string[],
-  caseSensitive: boolean,
-  includeCategories: boolean
-): KeywordSearchContext {
-  const normalizedKeywords = [...new Set(
-    keywords
-      .map(keyword => normalizeSearchText(keyword, caseSensitive))
-      .filter(keyword => keyword.length > 0)
-  )];
-
-  const keywordWeights = new Map<string, number>();
-  if (normalizedKeywords.length === 0) {
-    return { normalizedKeywords, keywordWeights, totalKeywordWeight: 0 };
-  }
-
-  const searchableDocuments = instructions.map(instruction => buildInstructionSearchText(instruction, caseSensitive, includeCategories));
-  const documentCount = Math.max(searchableDocuments.length, 1);
-
-  for (const keyword of normalizedKeywords) {
-    const documentFrequency = searchableDocuments.reduce((count, documentText) => (
-      documentText.includes(keyword) ? count + 1 : count
-    ), 0);
-    const weight = 1 + (Math.log((documentCount + 1) / (documentFrequency + 1)) * 1.5);
-    keywordWeights.set(keyword, Math.min(4, Math.max(1, weight)));
-  }
-
-  const totalKeywordWeight = normalizedKeywords.reduce((sum, keyword) => sum + (keywordWeights.get(keyword) ?? 1), 0);
-  return { normalizedKeywords, keywordWeights, totalKeywordWeight };
-}
-
 /**
  * Calculate relevance score for an instruction based on keyword matches
  */
@@ -247,8 +145,7 @@ function calculateRelevance(
   keywords: string[],
   caseSensitive: boolean,
   includeCategories: boolean,
-  mode: SearchMode = 'keyword',
-  keywordContext?: KeywordSearchContext,
+  mode: SearchMode = 'regex',
   regexKeywords?: CompiledRegexKeyword[]
 ): KeywordScoreResult {
   let score = 0;
@@ -282,97 +179,6 @@ function calculateRelevance(
     }
     return prepareText(text).includes(prepareText(keyword as string));
   };
-
-  if (mode === 'keyword') {
-    const normalizedId = normalizeSearchText(instruction.id, caseSensitive);
-    const normalizedTitle = normalizeSearchText(instruction.title, caseSensitive);
-    const normalizedSummary = normalizeSearchText(instruction.semanticSummary || '', caseSensitive);
-    const normalizedBody = normalizeSearchText(instruction.body, caseSensitive);
-    const normalizedCategoryValues = (instruction.categories || []).map(category => normalizeSearchText(category, caseSensitive));
-    const normalizedCategoryText = normalizedCategoryValues.join(' ');
-    const normalizedKeywords = keywordContext?.normalizedKeywords ?? keywords
-      .map(keyword => normalizeSearchText(keyword, caseSensitive))
-      .filter(keyword => keyword.length > 0);
-    const keywordWeights = keywordContext?.keywordWeights ?? new Map<string, number>();
-    const uniqueMatches = new Set<string>();
-
-    for (const normalizedKeyword of normalizedKeywords) {
-      if (!normalizedKeyword) continue;
-      const keywordWeight = keywordWeights.get(normalizedKeyword) ?? 1;
-
-      let keywordMatched = false;
-
-      if (normalizedId === normalizedKeyword) {
-        score += 40 * keywordWeight;
-        matchedFieldSet.add('id');
-        keywordMatched = true;
-      } else if (normalizedId.startsWith(normalizedKeyword)) {
-        score += 28 * keywordWeight;
-        matchedFieldSet.add('id');
-        keywordMatched = true;
-      } else if (normalizedId.includes(normalizedKeyword)) {
-        score += 18 * keywordWeight;
-        matchedFieldSet.add('id');
-        keywordMatched = true;
-      }
-
-      const titleMatches = countSubstringMatches(normalizedTitle, normalizedKeyword);
-      if (titleMatches > 0) {
-        score += (normalizedTitle === normalizedKeyword ? 20 : Math.min(titleMatches * 10, 20)) * keywordWeight;
-        matchedFieldSet.add('title');
-        keywordMatched = true;
-      }
-
-      const summaryMatches = countSubstringMatches(normalizedSummary, normalizedKeyword);
-      if (summaryMatches > 0) {
-        score += (normalizedSummary === normalizedKeyword ? 14 : Math.min(summaryMatches * 7, 14)) * keywordWeight;
-        matchedFieldSet.add('semanticSummary');
-        keywordMatched = true;
-      }
-
-      const bodyMatches = countSubstringMatches(normalizedBody, normalizedKeyword);
-      if (bodyMatches > 0) {
-        score += Math.min(bodyMatches * 2, 20) * keywordWeight;
-        matchedFieldSet.add('body');
-        keywordMatched = true;
-      }
-
-      if (includeCategories && normalizedCategoryValues.length > 0) {
-        const exactCategoryMatch = normalizedCategoryValues.some(category => category === normalizedKeyword);
-        const categoryMatches = exactCategoryMatch
-          ? 1
-          : countSubstringMatches(normalizedCategoryText, normalizedKeyword);
-        if (categoryMatches > 0) {
-          score += (exactCategoryMatch ? 8 : Math.min(categoryMatches * 3, 9)) * keywordWeight;
-          matchedFieldSet.add('categories');
-          keywordMatched = true;
-        }
-      }
-
-      if (keywordMatched) uniqueMatches.add(normalizedKeyword);
-    }
-
-    if (uniqueMatches.size > 1) {
-      const matchedWeight = Array.from(uniqueMatches).reduce((sum, keyword) => sum + (keywordWeights.get(keyword) ?? 1), 0);
-      const strongestWeight = Math.max(...Array.from(uniqueMatches).map(keyword => keywordWeights.get(keyword) ?? 1));
-      score += (matchedWeight - strongestWeight) * 5;
-      if (keywordContext && keywordContext.totalKeywordWeight > 0) {
-        score += (matchedWeight / keywordContext.totalKeywordWeight) * 8;
-      }
-    }
-
-    if (normalizedKeywords.length > 1) {
-      score += calculateOrderedProximityBonus(normalizedId, normalizedKeywords, 18);
-      score += calculateOrderedProximityBonus(normalizedTitle, normalizedKeywords, 14);
-      score += calculateOrderedProximityBonus(normalizedSummary, normalizedKeywords, 10);
-      score += calculateOrderedProximityBonus(normalizedBody, normalizedKeywords, 8);
-      if (includeCategories) {
-        score += calculateOrderedProximityBonus(normalizedCategoryText, normalizedKeywords, 4);
-      }
-    }
-
-    return { score, matchedFields: Array.from(matchedFieldSet), keywordsMatched: uniqueMatches.size };
-  }
 
   const countMatches = (text: string, keyword: string | CompiledRegexKeyword): number => {
     if (mode === 'regex') {
@@ -477,9 +283,10 @@ function compileRegexKeywords(keywords: string[], caseSensitive: boolean): Compi
 }
 
 /**
- * Load and search instructions from the index
+ * Load and search instructions from the index. With `anyTermTerms`, this is
+ * the zero-result retry, ranked by searchAnyTerm.ts instead (#677).
  */
-function performSearch(params: InternalSearchParams): SearchResponse {
+function performSearch(params: InternalSearchParams, anyTermTerms?: string[], phrases?: string[]): SearchResponse {
   const startTime = performance.now();
 
   // Load instruction index state
@@ -511,28 +318,24 @@ function performSearch(params: InternalSearchParams): SearchResponse {
     throw new Error('At least one valid keyword is required');
   }
 
-  const results: SearchResult[] = [];
-  const keywordContext = mode === 'keyword'
-    ? buildKeywordSearchContext(candidates, sanitizedKeywords, caseSensitive, includeCategories)
-    : undefined;
+  // Keyword mode (#677): the shared any-term ranker (FTS5 candidate filter on sqlite, searchFtsFilter.ts).
+  const results: SearchResult[] = anyTermTerms
+    ? rankKeyword(state.list, candidates, anyTermTerms, phrases ?? [], caseSensitive, includeCategories)
+      .map(r => ({ instructionId: r.instructionId, relevanceScore: r.relevanceScore, matchedFields: r.matchedFields }))
+    : [];
 
-  // Search through all instructions
-  for (const instruction of candidates) {
-    const { score, matchedFields, keywordsMatched } = calculateRelevance(
+  // Regex mode: score every instruction against the compiled patterns.
+  for (const instruction of anyTermTerms ? [] : candidates) {
+    const { score, matchedFields } = calculateRelevance(
       instruction,
       sanitizedKeywords,
       caseSensitive,
       includeCategories,
       mode,
-      keywordContext,
       params.compiledRegexKeywords
     );
 
     if (score > 0) {
-      // Enforce AND semantics in keyword mode: every normalized keyword must have matched
-      if (mode === 'keyword' && keywordContext && keywordsMatched < keywordContext.normalizedKeywords.length) {
-        continue;
-      }
       results.push({
         instructionId: instruction.id,
         relevanceScore: score,
@@ -541,9 +344,11 @@ function performSearch(params: InternalSearchParams): SearchResponse {
     }
   }
 
-  // Sort by relevance score (descending) and apply limit
-  results.sort((a, b) => b.relevanceScore - a.relevanceScore);
-  const limitedResults = results.slice(0, Math.min(limit, 100));
+  // Sort by relevance score (descending, ties by id), put an exact id match
+  // first in keyword mode (#677), and apply limit
+  results.sort(compareByScoreThenId);
+  const ranked = mode === 'keyword' ? promoteExactIdMatch(results, sanitizedKeywords, caseSensitive) : results;
+  const limitedResults = ranked.slice(0, Math.min(limit, 100));
 
   const executionTime = performance.now() - startTime;
 
@@ -585,37 +390,36 @@ async function performSemanticSearch(params: InternalSearchParams): Promise<Sear
 
   logInfo(`[search] Semantic search starting: query="${queryText}", device=${cfg.device}, model=${cfg.model}, index=${state.list.length} entries`);
 
-  // Get embeddings for query and index
   const embedStart = performance.now();
   const queryVec = await embedText(queryText, cfg.model, cfg.cacheDir, cfg.device, cfg.localOnly);
   logDebug(`[search] Query embedding computed in ${(performance.now() - embedStart).toFixed(1)}ms, dimensions=${queryVec.length}`);
-
   const indexEmbedStart = performance.now();
   const instrEmbeddings = await getInstructionEmbeddings(
     state.list, state.hash, cfg.embeddingPath, cfg.model, cfg.cacheDir, cfg.device, cfg.localOnly,
-    // Issue #572: search must read the SAME store the trigger writes, or a
-    // backend switch silently splits reads from writes.
+    // #572: summaries (here) and chunks (below) must come from the SAME store the trigger
+    // writes, or a backend switch silently splits reads from writes.
     undefined, getEmbeddingStore()
   );
   logDebug(`[search] index embeddings ready in ${(performance.now() - indexEmbedStart).toFixed(1)}ms, entries=${Object.keys(instrEmbeddings).length}`);
 
-  // Score each instruction
+  // #676: score max(summary, best body chunk when INDEX_SERVER_SEMANTIC_BODY_CHUNKS=1) (S5), rank on the float with an id tie-break (S1), report 0-100
+  const chunkBest = cfg.bodyChunks ? bestChunkSimilarities(queryVec, getEmbeddingStore(), chunkStampFor(cfg.model, cfg.chunkGeometry)) : undefined;
   const scored: SearchResult[] = [];
   for (const instruction of candidates) {
     const vec = instrEmbeddings[instruction.id];
     if (!vec) continue;
-    const similarity = cosineSimilarity(queryVec, vec);
+    const similarity = Math.max(cosineSimilarity(queryVec, vec), chunkBest?.get(instruction.id) ?? -Infinity);
     if (similarity > 0) {
       scored.push({
         instructionId: instruction.id,
-        relevanceScore: Math.round(similarity * 100), // normalize to 0-100 scale
+        relevanceScore: similarity, // float until ranked; rounded below
         matchedFields: ['body'], // semantic matches are conceptual, mark as body
       });
     }
   }
 
-  scored.sort((a, b) => b.relevanceScore - a.relevanceScore);
-  const limitedResults = scored.slice(0, limit);
+  scored.sort(compareByScoreThenId);
+  const limitedResults = scored.slice(0, limit).map(r => ({ ...r, relevanceScore: Math.round(r.relevanceScore * 100) }));
   const executionTime = performance.now() - startTime;
 
   logInfo(`[search] Semantic search completed: "${queryText}", ${limitedResults.length}/${scored.length} results, ${executionTime}ms`);
@@ -689,7 +493,7 @@ function normalizeSearchInput(params: SearchParams, mode: SearchMode): { keyword
 }
 
 function mergeContentTypeAlias(params: SearchParams): InstructionSearchFields | undefined {
-  const fields = params.fields ? { ...params.fields } : undefined;
+  const fields = copyInstructionSearchFields(params.fields);
   if (params.contentType === undefined) return fields;
   if (!fields) return { contentType: params.contentType };
   const fieldContentType = fields.contentType;
@@ -877,7 +681,8 @@ export async function handleInstructionsSearch(params: SearchParams): Promise<Se
       return structuralResult;
     }
 
-    // Semantic mode: embedding-based similarity search
+    // Semantic mode; on failure, keyword mode answers and says so (#867).
+    let semanticFallback: SemanticFallbackNotice | undefined;
     if (mode === 'semantic') {
       try {
         const result = await performSemanticSearch(searchParams);
@@ -889,53 +694,36 @@ export async function handleInstructionsSearch(params: SearchParams): Promise<Se
         }
         return result;
       } catch (err) {
-        // Graceful degradation: fall back to keyword mode
-        const errMsg = err instanceof Error ? err.message : String(err);
-        const errStack = err instanceof Error ? err.stack : undefined;
-        logError(`[search] Semantic search failed, falling back to keyword mode: ${errMsg}`);
-        if (errStack) {
-          logDebug(`[search] Semantic fallback stack trace: ${errStack}`);
-        }
+        // Graceful degradation: fall back to keyword mode, logged and reported
+        semanticFallback = logSemanticFailureAndDescribe(err);
         searchParams.mode = 'keyword';
       }
     }
 
-    const result = performSearch(searchParams);
-
-    // Auto-tokenize fallback: if no results and any keyword contains whitespace,
-    // split multi-word keywords into individual tokens and retry.
-    // Skip auto-tokenize for regex mode — patterns should be used as-is.
-    if (result.totalMatches === 0 && mode !== 'regex') {
-      const hasMultiWord = searchParams.keywords.some(k => k.trim().includes(' '));
-      if (hasMultiWord) {
-        const tokenized = searchParams.keywords
-          .flatMap(k => k.split(/\s+/))
-          .map(t => t.trim())
-          .filter(t => t.length > 0);
-        // Deduplicate and enforce limits
-        const unique = [...new Set(tokenized)].slice(0, 10);
-        if (unique.length > 0 && (unique.length !== searchParams.keywords.length || unique.some((t, i) => t !== searchParams.keywords[i]))) {
-          logInfo(`[search] Auto-tokenizing keywords: [${searchParams.keywords.join(', ')}] -> [${unique.join(', ')}]`);
-          const retryParams: InternalSearchParams = { ...searchParams, keywords: unique };
-          const retryResult = performSearch(retryParams);
-          retryResult.autoTokenized = true;
-          if (retryResult.totalMatches === 0) {
-            retryResult.hints = buildSearchHints(retryParams);
-            // NOTE: query field is intentionally preserved here even when
-            // omitZeroResultQuery is enabled — when autoTokenized=true the
-            // client requires the echoed tokens to understand the retry.
-          } else {
-            autoTrackSearchResults(retryResult.results);
-          }
-          return retryResult;
-        }
+    // Keyword mode (#677): one ranking for every query, on the first pass. A
+    // phrase is split into tokens with stopwords dropped, each term matches at
+    // a word-prefix boundary, and entries are ranked by BM25 times the share
+    // of query terms they match (OR with a coverage bonus). Regex patterns are
+    // used as-is.
+    let result: SearchResponse;
+    if (searchParams.mode === 'keyword') {
+      const { tokens, terms, phrases } = tokenizeAnyTermQuery(searchParams.keywords, searchParams.caseSensitive ?? false);
+      const tokenParams: InternalSearchParams = { ...searchParams, keywords: tokens.length > 0 ? tokens : searchParams.keywords };
+      result = performSearch(tokenParams, terms, phrases);
+      if (searchParams.keywords.some(k => k.trim().includes(' '))) {
+        logInfo(`[search] Auto-tokenizing keywords: [${searchParams.keywords.join(', ')}] -> [${tokens.join(', ')}] (any-term ranking)`);
+        result.autoTokenized = true;
       }
+    } else {
+      result = performSearch(searchParams);
     }
 
-    // Attach hints on zero-result responses
+    if (semanticFallback) result.semanticFallback = semanticFallback;
+    // Attach hints on zero-result responses. When a phrase was tokenized the
+    // echoed tokens stay, even with omitZeroResultQuery: the client needs them.
     if (result.totalMatches === 0) {
       result.hints = buildSearchHints(searchParams);
-      if (getRuntimeConfig().index.omitZeroResultQuery) delete (result as Partial<SearchResponse>).query;
+      if (getRuntimeConfig().index.omitZeroResultQuery && !result.autoTokenized) delete (result as Partial<SearchResponse>).query;
     }
 
     // Attach _meta hints on successful (non-empty) responses
@@ -951,7 +739,7 @@ export async function handleInstructionsSearch(params: SearchParams): Promise<Se
     logWarn(`[search] Search error: ${errorMessage}`);
     semanticError(-32602, `Search failed: ${errorMessage}`, {
       reason: 'invalid_params',
-      hint: 'Use q as a single phrase for index_dispatch search, or pass keywords as an array for index_search. Multi-word phrases are auto-tokenized only on retry.',
+      hint: 'Use q as a single phrase for index_dispatch search, or pass keywords as an array for index_search. Phrases are split into words and ranked.',
       schema: SEARCH_SCHEMA,
       example: { keywords: ['build', 'validate'], includeCategories: true }
     });
@@ -960,14 +748,14 @@ export async function handleInstructionsSearch(params: SearchParams): Promise<Se
 
 /**
  * Fire-and-forget usage tracking for search results.
- * Tracks only the top-3 results (issue #418) to keep auto-track scope tight and
- * avoid inflating retrieval counts for low-rank, likely-unused matches.
+ * Tracks only the top-3 results (issue #418) as impressions (#679): appearing
+ * in a result list is not a retrieval, so it never advances retrievedCount.
  */
 function autoTrackSearchResults(results: SearchResult[]): void {
   if (!getRuntimeConfig().index?.autoUsageTrack) return;
   const top = results.slice(0, 3);
   for (const r of top) {
-    try { incrementUsage(r.instructionId, { action: 'search', kind: 'retrieved' }); } catch { /* fire-and-forget */ }
+    try { incrementUsage(r.instructionId, { action: 'search', kind: 'impression' }); } catch { /* fire-and-forget */ }
   }
 }
 

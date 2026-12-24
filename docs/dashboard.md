@@ -1,6 +1,8 @@
 # Admin Dashboard Guide
 
-> Operational UI for monitoring and managing the index. Intended for administrators / maintainers – not general MCP clients. Keep it disabled in production unless actively in use.
+The admin dashboard is the browser UI for monitoring and managing an Index Server catalog.
+
+> Operational UI for monitoring and managing the index. Intended for administrators / maintainers – not general MCP clients. It is on by default and binds to `127.0.0.1`; turn it off with `INDEX_SERVER_DASHBOARD=0` or `--no-dashboard` where nobody uses it.
 
 ## Contents
 
@@ -21,7 +23,7 @@
 
 ## Overview
 
-The dashboard exposes real‑time server metrics, instruction index state, and controlled mutation workflows when explicitly enabled. It is intentionally out-of-band from the MCP protocol to avoid polluting the runtime capability surface used by agents.
+The dashboard exposes real‑time server metrics, instruction index state, and controlled mutation workflows. It is intentionally out-of-band from the MCP protocol to avoid polluting the runtime capability surface used by agents.
 
 ### Dashboard Architecture
 
@@ -84,9 +86,11 @@ graph TD
 
 ## Dashboard Panels
 
-The admin dashboard features a Grafana-dark enterprise theme with up to eleven
-navigation tabs. Feature-gated tabs such as Messaging and SQLite are hidden when
-their subsystem is unavailable.
+The admin dashboard features a Grafana-dark enterprise theme with up to twelve
+navigation tabs: Overview, Configuration, Sessions, Maintenance, Monitoring,
+Instructions, Revisions, Graph, Embeddings, Messaging, Feedback and SQLite.
+Messaging is hidden when `INDEX_SERVER_MESSAGING_ENABLED=0`, and SQLite is shown
+only on the SQLite storage backend.
 
 ### Overview Panel
 
@@ -123,19 +127,41 @@ Real-time performance metrics, request counts, and error rates.
 
 ### Instructions
 
-instruction index browser with metadata, governance status, and search.
+instruction index browser with metadata, governance status, and search. Open an
+entry to see its revision timeline, compare two versions, and restore one.
 
 ![Instructions Panel](screenshots/panel-instructions.png)
 
+![An entry's revision timeline](screenshots/panel-instructions-history.png)
+
+### Revisions
+
+Revision history across the whole catalog: the retention policy and its health,
+a retention preview, the entries that have history, and recent revision activity.
+See [panels/revisions.md](panels/revisions.md) and
+[revision_history.md](revision_history.md).
+
+![Revisions Panel](screenshots/panel-revisions.png)
+
+Comparing two versions shows each changed field side by side, structured
+fields such as `changeLog` as readable lists, and then the body as a line diff:
+
+![Diff of two versions](screenshots/panel-instructions-diff.png)
+
 ### Graph
 
-Mermaid-rendered dependency graph of instruction relationships.
+Mermaid-rendered graph of instruction relationships, with a choice of the
+Mermaid native or ELK hierarchical layout.
 
 ![Graph Panel](screenshots/panel-graph.png)
 
 ### Embeddings
 
-A 2D PCA projection of the instruction embeddings, coloured by category.
+A 2D PCA projection of the instruction embeddings, coloured by category. It
+needs semantic search (`INDEX_SERVER_SEMANTIC_ENABLED=1`).
+
+![Embeddings Panel](screenshots/panel-embeddings.png)
+
 `GET /api/embeddings/projection` returns:
 
 | Field | Meaning |
@@ -174,8 +200,14 @@ is a separate decision from fixing classification.
 
 ### Messaging, Feedback, and SQLite
 
-These panels expose subsystem-specific diagnostics and administration. Messaging
-and SQLite may be hidden when disabled or unavailable.
+- **Messaging** lists agent messaging channels and messages. Hidden when
+  `INDEX_SERVER_MESSAGING_ENABLED=0`. See [messaging.md](messaging.md).
+- **Feedback** lists entries agents submitted with `feedback_submit`, with
+  select-all, bulk delete and sort controls. Bulk delete follows the same
+  safety rules as other bulk deletes (`INDEX_SERVER_MAX_BULK_DELETE`, backup
+  before a forced delete).
+- **SQLite** shows the database status and its backups, and restores one. Shown
+  only on the SQLite backend.
 
 ### Dashboard Data Flow
 
@@ -214,22 +246,22 @@ sequenceDiagram
 
 ## Enabling the Dashboard
 
+The dashboard starts with the server on every profile. To pick a port:
+
 ```bash
 # Development (auto build via prestart)
-INDEX_SERVER_DASHBOARD=1 npm start
-
-# Specific port
-INDEX_SERVER_DASHBOARD=1 INDEX_SERVER_DASHBOARD_PORT=8787 npm start
+INDEX_SERVER_DASHBOARD_PORT=8787 npm start
 
 # Direct node invocation (built output)
-node dist/server/index-server.js --dashboard --dashboard-port=8787
+node dist/server/index-server.js --dashboard-port=8787
 ```
 
-Access at: `http://localhost:<port>` (default 8787).
+Access at: `http://127.0.0.1:<port>` (default 8787; if the port is busy the server
+tries the next ones, `--dashboard-tries`, default 10).
 
 Environment variables / CLI flags:
 
-- `INDEX_SERVER_DASHBOARD=1` or `--dashboard` – enable UI
+- `INDEX_SERVER_DASHBOARD=0` or `--no-dashboard` – turn the UI off (it is on by default)
 - `INDEX_SERVER_DASHBOARD_PORT` or `--dashboard-port` -- override port (default 8787)
 - `INDEX_SERVER_HTTP_METRICS=1` – (optional) exposes per-route counters shown in health panel (if implemented)
 
@@ -256,6 +288,42 @@ Dashboard configuration mutations follow the dashboard admin authorization
 policy. When `INDEX_SERVER_ADMIN_API_KEY` is set, send it as a Bearer token.
 Without a key, mutation access is limited to loopback requests.
 
+### Configuration API
+
+Requests and responses, for scripts that call the API directly (a non-browser
+client also sends `x-index-server: 1` or an `Authorization` header on every
+`POST`):
+
+- **`GET /api/admin/config`** returns `{ success, allFlags: [...], timestamp }`.
+  Each flag has `name`, `value`, `parsed`, `meta` (label, `reloadBehavior`,
+  `editable`, validation) and `overlayShadowsEnv`. Sensitive flags carry only
+  `present: true|false`.
+- **`POST /api/admin/config`** takes `{ "updates": { "INDEX_SERVER_*": value } }`,
+  keyed by the full variable name. It answers `200` when every update applied,
+  `207` when some did, and `400` when none did. Its `results` object has one
+  entry per key with `applied`, and for a rejected key an error code: `READONLY`,
+  `TYPE`, `RANGE`, `ENUM`, `PATTERN` or `FORMAT`. A body in the
+  pre-1.28.22 shape (`serverSettings`, `indexSettings`, ...) is refused with
+  `400 USE_FLAG_KEYS`.
+- **`POST /api/admin/config/reset/<flag>`** removes the flag from the overlay
+  and restores the value the process environment had at boot (or unsets it).
+  The response says which: `shadowedEnvValue` holds that environment value, or
+  `null` for the built-in default. A read-only flag answers `409` with
+  `code: "READONLY"`.
+
+The overlay is `data/runtime-overrides.json` **under the server's working
+directory**, not the state root (override the path with
+`INDEX_SERVER_OVERRIDES_FILE`, or turn the overlay off with
+`INDEX_SERVER_DISABLE_OVERRIDES=1`). It is read once at boot, and the order is
+overlay value, then process environment, then built-in default. The file is
+replaced atomically, but the read-modify-write around it assumes one admin
+writer at a time.
+
+Every flag has a `meta.reloadBehavior`: `dynamic` (picked up on the next read),
+`next-request` (on the next HTTP request) or `restart-required` (captured at
+boot). Most flags are `restart-required`; after saving one, the panel shows a
+**Pending restart** banner until the server restarts or the override is reset.
+
 ### Lifecycle Hook Management
 
 The lifecycle summary reports:
@@ -274,7 +342,7 @@ is never returned or pre-populated. Enter a replacement, or use **Clear** to sta
 an empty command that disables the hook, then save and restart. The process
 environment and MCP launcher remain supported configuration alternatives.
 
-See [Lifecycle Hooks](lifecycle-hooks.md) for command setup, event mapping,
+See [Lifecycle Hooks](lifecycle_hooks.md) for command setup, event mapping,
 delivery semantics, security constraints, and troubleshooting. The concise
 panel reference is [Configuration Panel](panels/config.md).
 
@@ -308,7 +376,7 @@ Paginated (or streaming) list of instruction metadata including derived `semanti
 
 Snapshot (example):
 
-![Instruction List](../tests/playwright/baseline.spec.ts-snapshots/instructions-list-chromium-win32.png)
+![Instruction List](screenshots/panel-instructions.png)
 
 #### Archived Instructions
 
@@ -324,17 +392,11 @@ Archive lifecycle actions available in the dashboard:
 
 Read-only archive APIs are available at `GET /api/instructions_archived` and `GET /api/instructions_archived/:name`. Archive, restore, edit, and purge mutations require dashboard admin authentication.
 
-Archived entries are editable in place from the archived view via `PUT /api/instructions_archived/:name` (issue #390); the dashboard exposes an Edit button on every archived row. Edits write directly to the archive store — no restore/re-archive round trip — and emit a distinct `archive_edit` audit action. Entries marked `restoreEligible: false` are policy-locked: their Edit button is disabled and the endpoint rejects edits with HTTP 409 (`archive_locked`). To change locked content, purge the entry and recreate it.
+Archived entries are editable in place from the archived view via `PUT /api/instructions_archived/:name`; the dashboard exposes an Edit button on every archived row. Edits write directly to the archive store — no restore/re-archive round trip — and emit a distinct `archive_edit` audit action. Entries marked `restoreEligible: false` are policy-locked: their Edit button is disabled and the endpoint rejects edits with HTTP 409 (`archive_locked`). To change locked content, purge the entry and recreate it.
 
 ### Instruction Editor
 
-Appears when selecting an instruction for edit or creating a new one (when mutation enabled). Transient validation / load flicker banner intentionally suppressed to reduce noise.
-
-Enable mutation (example):
-
-```bash
-INDEX_SERVER_DASHBOARD=1 npm start
-```
+Appears when selecting an instruction for edit or creating a new one. Editing needs mutation, which is on by default; `INDEX_SERVER_MUTATION=0` makes the editor read-only. Transient validation / load flicker banner intentionally suppressed to reduce noise.
 
 #### Markdown Preview
 
@@ -365,7 +427,7 @@ Below is (or will be) a consolidated gallery of dashboard visual regression targ
 | View / Card | Current Snapshot | Expected File Name (chromium / default OS) | Capture Status |
 | --- | --- | --- | --- |
 | System Health Card | ![System Health Card](screenshots/panel-overview.png) | `panel-overview.png` | Captured |
-| Instruction List (Index) | ![Instruction List](screenshots/instructions-list-chromium-win32.png) | `instructions-list-<browser>-<platform>.png` | Captured |
+| Instruction List (Index) | ![Instruction List](screenshots/panel-instructions.png) | `panel-instructions.png` | Captured |
 | Instruction Editor (panel open) | (skipped – no rows in seed run) | `instruction-editor-<browser>-<platform>.png` | Optional / Skipped |
 | Log Tail (active streaming) | (skipped – button hidden in headless layout) | `log-tail-<browser>-<platform>.png` | Optional / Skipped |
 | Dashboard Overview (top fold) | (optional) | `dashboard-overview-<browser>-<platform>.png` | Optional |
@@ -499,7 +561,7 @@ git commit -m "test: refresh playwright baseline after <reason>"
 
 | Task | Recommendation |
 | --- | --- |
-| Port conflicts | Set `DASHBOARD_PORT` explicitly |
+| Port conflicts | Set `INDEX_SERVER_DASHBOARD_PORT` (or `--dashboard-port`) explicitly |
 | High CPU spikes | Validate they align with indexing / backup tasks |
 | Memory growth | Check large instruction bodies or leak via profiling |
 | Missing instructions | Confirm on-disk JSON presence & restart with forced reload |
@@ -508,7 +570,7 @@ git commit -m "test: refresh playwright baseline after <reason>"
 
 | Symptom | Likely Cause | Action |
 | --- | --- | --- |
-| Dashboard 404 | Not enabled | Add `INDEX_SERVER_DASHBOARD=1` / `--dashboard` |
+| Dashboard not reachable | Turned off (`INDEX_SERVER_DASHBOARD=0` / `--no-dashboard`) or on another port | Remove the setting; check the server log for the port it bound |
 | Empty instruction list | Read path issue or Index filtering | Check server logs & disk `instructions/` |
 | Semantic summaries blank | All fallback fields empty | Add description or first line in body |
 | Drift job failing | Legit layout change or stale baseline | Inspect artifact, decide to fix or refresh baseline |
@@ -518,7 +580,7 @@ git commit -m "test: refresh playwright baseline after <reason>"
 
 - Do not expose dashboard publicly. When `INDEX_SERVER_ADMIN_API_KEY` is set, the dashboard requires authentication via Bearer token with a login modal and sessionStorage-based session management. Without this variable, localhost access is allowed without auth; remote access is blocked with 403.
 - All mutation endpoints (POST/PUT/DELETE) across instructions, tools, SQLite, knowledge, and messaging routes require admin auth when `INDEX_SERVER_ADMIN_API_KEY` is set. GET (read-only) routes remain open.
-- Disable when not actively used (`INDEX_SERVER_DASHBOARD` unset) to reduce surface.
+- Turn it off where nobody uses it (`INDEX_SERVER_DASHBOARD=0` or `--no-dashboard`) to reduce surface. Leaving the variable unset keeps it on.
 - Snapshot artifacts may include metadata; treat CI artifacts as internal.
 
 ### Authentication Behavior Matrix

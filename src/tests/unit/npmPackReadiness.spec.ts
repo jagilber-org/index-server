@@ -11,10 +11,11 @@
  * 6. engines.node is reasonable
  * 7. Entry point (main) exists in dist/
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
-import { execSync } from 'child_process';
+import { execSync, execFileSync, spawnSync } from 'child_process';
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
@@ -75,10 +76,45 @@ describe('npm publish readiness', () => {
       expect(firstLine).toMatch(/^#!.*node/);
     });
 
-    it('bin setup launcher points to the packed setup wizard path', () => {
-      const bin = fs.readFileSync(binPath, 'utf8');
-      expect(bin).toContain("'scripts', 'build', 'setup-wizard.mjs'");
-      expect(bin).not.toContain("'scripts', 'setup-wizard.mjs'");
+    // #867: the --setup / --uninstall launchers moved from index-server.js to
+    // earlyCli.js, so a source-text check on the bin file no longer says
+    // anything. Check the real thing instead: pack the package, unpack the
+    // tarball as npm would install it, and run the packed bin with --setup
+    // --help and --uninstall --help. Each launcher must find its wizard in the
+    // PACKED layout (a path that only exists in the repo would fail here).
+    // node_modules is linked from the repo: the dependencies are not under
+    // test, the packed files and the launcher paths are.
+    describe('packed bin launches the wizards', () => {
+      let pkgDir = '';
+      let tmp = '';
+      beforeAll(() => {
+        tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-pack-launch-'));
+        const out = execSync(`npm pack --ignore-scripts --json --pack-destination "${tmp}"`, {
+          cwd: REPO_ROOT, encoding: 'utf8', timeout: 120000,
+          env: { ...process.env, npm_config_loglevel: 'notice' }, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        const [{ filename }] = JSON.parse(out.slice(out.indexOf('['), out.lastIndexOf(']') + 1)) as Array<{ filename: string }>;
+        execFileSync('tar', ['-xzf', filename], { cwd: tmp, timeout: 120000 });
+        pkgDir = path.join(tmp, 'package');
+        fs.symlinkSync(path.join(REPO_ROOT, 'node_modules'), path.join(pkgDir, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+      }, 180000);
+      afterAll(() => {
+        if (!tmp) return;
+        // Remove the link first so the repo's node_modules is never traversed.
+        try { fs.unlinkSync(path.join(pkgDir, 'node_modules')); } catch { /* not created */ }
+        fs.rmSync(tmp, { recursive: true, force: true });
+      });
+
+      it.each([
+        ['--setup', /Usage: setup-wizard\.mjs/],
+        ['--uninstall', /Usage: uninstall-wizard\.mjs/],
+      ])('index-server %s --help runs the packed wizard', (flag, usage) => {
+        const packedBin = path.join(pkgDir, pkg.bin['index-server']);
+        expect(fs.existsSync(packedBin), `${pkg.bin['index-server']} is in the tarball`).toBe(true);
+        const r = spawnSync(process.execPath, [packedBin, flag, '--help'], { cwd: tmp, encoding: 'utf8', timeout: 60000, input: '' });
+        expect(r.status, `${r.stdout}\n${r.stderr}`).toBe(0);
+        expect(r.stdout).toMatch(usage);
+      }, 90000);
     });
   });
 
@@ -123,6 +159,10 @@ describe('npm publish readiness', () => {
     // Regression: #239 — generate-certs.mjs must ship so npx --setup TLS works
     it('files array includes scripts/build/generate-certs.mjs (issue #239)', () => {
       expect(pkg.files).toContain('scripts/build/generate-certs.mjs');
+    });
+
+    it('files array includes THIRD-PARTY-LICENSES.md (issue #744)', () => {
+      expect(pkg.files).toContain('THIRD-PARTY-LICENSES.md');
     });
 
     it('files array includes scripts/build/setup-wizard.mjs', () => {
@@ -210,6 +250,12 @@ describe('npm publish readiness', () => {
       expect(packedPaths).toContain('LICENSE');
     });
 
+    // Regression: #744 — the tarball carried no third-party notices, so the
+    // EPL-2.0 Source Code statement for the bundled ELK code never shipped.
+    it('pack includes THIRD-PARTY-LICENSES.md (issue #744)', () => {
+      expect(packedPaths).toContain('THIRD-PARTY-LICENSES.md');
+    });
+
     it('pack does NOT include dist/tests/', () => {
       expect(under('dist/tests/')).toEqual([]);
     });
@@ -249,9 +295,14 @@ describe('npm publish readiness', () => {
       expect(under('scripts/client/tests/')).toEqual([]);
     });
 
-    it('total file count is under 800', () => {
+    // Ceiling raised from 800 for 1.50.0. Measured 806 on a clean build of
+    // 257da1c3: 330 .js + 299 .d.ts + 111 .mjs + 36 .json + 21 .md + 9 other.
+    // The growth is 1.50.0's own modules (storage 96 files, mcpConfig 44); the
+    // last two were wsInboundSchema and secretValues, 2 files each. Kept just
+    // above the measured count so an unintended directory still trips it.
+    it('total file count is under 820', () => {
       expect(packEntryCount).toBeGreaterThan(0);
-      expect(packEntryCount).toBeLessThan(800);
+      expect(packEntryCount).toBeLessThan(820);
     });
 
     it('package size is under 5 MB', () => {

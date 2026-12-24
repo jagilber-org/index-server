@@ -3,12 +3,40 @@
  * Copies static dashboard client assets (HTML/CSS) from src to dist so
  * changes like new admin panel sections appear without manual copying.
  */
-import { mkdirSync, readdirSync, copyFileSync, statSync, readFileSync } from 'fs';
+import { mkdirSync, readdirSync, copyFileSync, statSync, readFileSync, writeFileSync, existsSync } from 'fs';
 import { join, extname } from 'path';
 import { createHash } from 'crypto';
 
 const srcDir = join(process.cwd(), 'src', 'dashboard', 'client');
 const destDir = join(process.cwd(), 'dist', 'dashboard', 'client');
+const nodeModules = join(process.cwd(), 'node_modules');
+
+function pkgVersion(pkgDir) {
+  try {
+    return JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8')).version;
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * Copy a file from a third-party package, prepending a licence pointer (#744).
+ * The layout-elk render chunk inlines ELK (EPL-2.0) with no notice of its own,
+ * so without this the shipped bytes carried no trace of their licence or of
+ * where the Source Code is. THIRD-PARTY-LICENSES.md holds the texts and the
+ * EPL-2.0 section 3.1(a) statement; `generate-third-party-licenses.mjs --check`
+ * fails if an ELK-bearing file under dist/ lacks this banner.
+ */
+function copyThirdParty(srcPath, destPath, component, elkPkgDir) {
+  const content = readFileSync(srcPath, 'utf8');
+  const lines = [`/*! Third-party code: ${component}. Not covered by the MIT licence of @jagilber-org/index-server.`];
+  if (content.includes('org.eclipse.elk')) {
+    const elkVersion = pkgVersion(elkPkgDir);
+    lines.push(` * Contains the Eclipse Layout Kernel (elkjs ${elkVersion}), licensed EPL-2.0. Source Code: https://github.com/kieler/elkjs/tree/${elkVersion}`);
+  }
+  lines.push(' * Licence texts and notices: THIRD-PARTY-LICENSES.md at the root of this package.', ' */', '');
+  writeFileSync(destPath, lines.join('\n') + content);
+}
 
 // Allow JS so we can bundle local third-party dashboard helpers (e.g. layout-elk UMD)
 const allowed = new Set(['.html', '.css', '.js']);
@@ -92,10 +120,14 @@ function copyAssets() {
 
   // Bundle @mermaid-js/layout-elk ESM build for offline usage (entry point + chunks).
   try {
-    const elkDistDir = join(process.cwd(), 'node_modules', '@mermaid-js', 'layout-elk', 'dist');
+    const layoutElkDir = join(nodeModules, '@mermaid-js', 'layout-elk');
+    const nestedElkjs = join(layoutElkDir, 'node_modules', 'elkjs');
+    const layoutElkjsDir = existsSync(nestedElkjs) ? nestedElkjs : join(nodeModules, 'elkjs');
+    const layoutElkComponent = `@mermaid-js/layout-elk ${pkgVersion(layoutElkDir)} (MIT)`;
+    const elkDistDir = join(layoutElkDir, 'dist');
     const elkPkgPath = join(elkDistDir, 'mermaid-layout-elk.esm.min.mjs');
     const elkDest = join(destDir, 'mermaid-layout-elk.esm.min.mjs');
-    copyFileSync(elkPkgPath, elkDest);
+    copyThirdParty(elkPkgPath, elkDest, layoutElkComponent, layoutElkjsDir);
     // Copy chunks/ subdirectory that the entry point dynamically imports
     const chunksSubDir = join(elkDistDir, 'chunks', 'mermaid-layout-elk.esm.min');
     const chunksDestDir = join(destDir, 'chunks', 'mermaid-layout-elk.esm.min');
@@ -103,7 +135,7 @@ function copyAssets() {
       ensureDir(chunksDestDir);
       for (const f of readdirSync(chunksSubDir)) {
         if (f.endsWith('.mjs')) {
-          copyFileSync(join(chunksSubDir, f), join(chunksDestDir, f));
+          copyThirdParty(join(chunksSubDir, f), join(chunksDestDir, f), layoutElkComponent, layoutElkjsDir);
         }
       }
     } catch (ce) {
@@ -116,9 +148,10 @@ function copyAssets() {
 
   // Bundle mermaid.min.js from node_modules for offline usage.
   try {
-    const mermaidSrc = join(process.cwd(), 'node_modules', 'mermaid', 'dist', 'mermaid.min.js');
+    const mermaidDir = join(nodeModules, 'mermaid');
+    const mermaidSrc = join(mermaidDir, 'dist', 'mermaid.min.js');
     const mermaidDest = join(destDir, 'js', 'mermaid.min.js');
-    copyFileSync(mermaidSrc, mermaidDest);
+    copyThirdParty(mermaidSrc, mermaidDest, `mermaid ${pkgVersion(mermaidDir)} (MIT) and its bundled dependencies`, null);
     console.log('[copy-dashboard-assets] Added local mermaid.min.js');
   } catch (e) {
     console.warn('[copy-dashboard-assets] WARN: could not copy mermaid.min.js (package missing?)', e.message);
@@ -126,9 +159,10 @@ function copyAssets() {
 
   // Bundle elkjs from node_modules for offline usage.
   try {
-    const elkjsSrc = join(process.cwd(), 'node_modules', 'elkjs', 'lib', 'elk.bundled.js');
+    const elkjsDir = join(nodeModules, 'elkjs');
+    const elkjsSrc = join(elkjsDir, 'lib', 'elk.bundled.js');
     const elkjsDest = join(destDir, 'js', 'elk.bundled.js');
-    copyFileSync(elkjsSrc, elkjsDest);
+    copyThirdParty(elkjsSrc, elkjsDest, `elkjs ${pkgVersion(elkjsDir)} (EPL-2.0)`, elkjsDir);
     console.log('[copy-dashboard-assets] Added local elk.bundled.js');
   } catch (e) {
     console.warn('[copy-dashboard-assets] WARN: could not copy elk.bundled.js (package missing?)', e.message);

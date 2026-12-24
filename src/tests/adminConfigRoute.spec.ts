@@ -59,7 +59,8 @@ function serverUrl(s: DashboardServer): string {
 
 async function request(opts: { url: string; method?: string; body?: unknown; headers?: Record<string, string> }): Promise<{ status: number; json: unknown; raw: string }> {
   const data = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
-  const headers: Record<string, string | number> = { ...(opts.headers ?? {}) };
+  // X-Index-Server: CSRF proof the dashboard requires from non-browser clients (#672).
+  const headers: Record<string, string | number> = { 'x-index-server': '1', ...(opts.headers ?? {}) };
   if (data) {
     headers['content-type'] = 'application/json';
     headers['content-length'] = Buffer.byteLength(data);
@@ -220,7 +221,9 @@ describe('/api/admin/config — T4 + T6 red', () => {
       // this dashboard down with it.
       const catalog = fs.mkdtempSync(path.join(os.tmpdir(), 'idx-catalog-'));
       const priorDir = process.env.INDEX_SERVER_DIR;
+      const priorMsgDir = process.env.INDEX_SERVER_MESSAGING_DIR;
       process.env.INDEX_SERVER_DIR = catalog;
+      delete process.env.INDEX_SERVER_MESSAGING_DIR;
       try {
         const poisoned = path.join(catalog, 'messages'); // INSIDE the catalog
         const res = await request({
@@ -249,6 +252,8 @@ describe('/api/admin/config — T4 + T6 red', () => {
       } finally {
         if (priorDir === undefined) delete process.env.INDEX_SERVER_DIR;
         else process.env.INDEX_SERVER_DIR = priorDir;
+        if (priorMsgDir === undefined) delete process.env.INDEX_SERVER_MESSAGING_DIR;
+        else process.env.INDEX_SERVER_MESSAGING_DIR = priorMsgDir;
         fs.rmSync(catalog, { recursive: true, force: true });
       }
     });
@@ -538,6 +543,50 @@ describe('/api/admin/config — T4 + T6 red', () => {
         headers: { Authorization: 'Bearer wrong-key-xyz789' },
       });
       expect(res.status).toBe(401);
+    });
+
+    // #668 S5 (Morpheus #799 gate): HISTORY_ENABLED became editable, so turning
+    // revision capture on or off is an admin-only write.
+    describe('POST INDEX_SERVER_REVISION_HISTORY_ENABLED', () => {
+      const FLAG = 'INDEX_SERVER_REVISION_HISTORY_ENABLED';
+      let savedFlag: string | undefined;
+      beforeEach(() => { savedFlag = process.env[FLAG]; process.env[FLAG] = '0'; });
+      afterEach(() => { if (savedFlag === undefined) delete process.env[FLAG]; else process.env[FLAG] = savedFlag; });
+
+      const overlay = (): string | null => {
+        const f = process.env.INDEX_SERVER_OVERRIDES_FILE!;
+        return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null;
+      };
+
+      it.each([
+        ['missing Authorization header', undefined],
+        ['wrong Bearer token', 'Bearer wrong-key-xyz789'],
+      ])('negative: with key set, %s returns 401 and changes nothing', async (_label, authorization) => {
+        await restartWithKey('127.0.0.1');
+        const before = overlay();
+        const res = await request({
+          url: `${url}/api/admin/config`,
+          method: 'POST',
+          body: { updates: { [FLAG]: true } },
+          headers: authorization ? { Authorization: authorization } : {},
+        });
+        expect(res.status).toBe(401);
+        expect(overlay(), 'the overlay file is untouched').toBe(before);
+        expect(process.env[FLAG]).toBe('0');
+      });
+
+      it('positive control: with the admin Bearer token the same POST applies', async () => {
+        await restartWithKey('127.0.0.1');
+        const res = await request({
+          url: `${url}/api/admin/config`,
+          method: 'POST',
+          body: { updates: { [FLAG]: true } },
+          headers: { Authorization: `Bearer ${KEY}` },
+        });
+        expect(res.status).toBe(200);
+        expect((res.json as AdminConfigPostResponse).results[FLAG]).toMatchObject({ applied: true });
+        expect(overlay()).toContain(FLAG);
+      });
     });
 
     it('negative: missing key + non-loopback host returns 403 (admin restricted to localhost)', async () => {

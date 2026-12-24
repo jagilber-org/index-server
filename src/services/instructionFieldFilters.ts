@@ -4,6 +4,34 @@ import { compileSafeUserRegex } from './searchRegex';
 
 export type InstructionSearchFields = Record<string, unknown>;
 
+/**
+ * Refusal for a `fields` value that is not a plain object (#733). index_search
+ * returns it from the transport guard and index_dispatch action=search from
+ * the handler, so both tools give callers the same fix.
+ */
+export const FIELDS_NOT_OBJECT_MESSAGE = 'fields must be an object of predicates, e.g. { "contentType": "instruction" }';
+
+/** True when `value` is a plain object, the only shape `fields` may take. */
+export function isInstructionSearchFields(value: unknown): value is InstructionSearchFields {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Shallow copy of a caller's `fields`, refusing any other shape first (#733).
+ * Spreading before the check turned a string into { 0:'c', ... } and a number
+ * into {}, and a truthiness test dropped null and 0. index_dispatch skips the
+ * transport guard, so for it this is the only shape check.
+ *
+ * @param fields - `fields` exactly as the caller sent it
+ * @returns A copy the caller may mutate, or undefined when `fields` was omitted
+ * @throws Error with {@link FIELDS_NOT_OBJECT_MESSAGE} when `fields` is not a plain object
+ */
+export function copyInstructionSearchFields(fields: unknown): InstructionSearchFields | undefined {
+  if (fields === undefined) return undefined;
+  if (!isInstructionSearchFields(fields)) throw new Error(FIELDS_NOT_OBJECT_MESSAGE);
+  return { ...fields };
+}
+
 export interface CompiledInstructionFieldFilter {
   predicate: (entry: InstructionEntry) => boolean;
   applied: InstructionSearchFields;
@@ -180,9 +208,7 @@ export function compileInstructionFieldFilter(
   options: { caseSensitive: boolean },
 ): CompiledInstructionFieldFilter | undefined {
   if (fields === undefined) return undefined;
-  if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
-    throw new Error('fields must be an object');
-  }
+  if (!isInstructionSearchFields(fields)) throw new Error(FIELDS_NOT_OBJECT_MESSAGE);
   const entries = Object.entries(fields).filter(([, value]) => value !== undefined);
   if (entries.length === 0) throw new Error('fields must contain at least one predicate');
 

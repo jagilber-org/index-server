@@ -8,6 +8,7 @@ on:
       - 'scripts/dist/setup-wizard.mjs'
       - 'scripts/ci/**'
       - 'src/server/index-server.ts'
+      - 'src/tests/setupWizard.spec.ts'
       - '.github/workflows/setup-wizard-e2e.yml'
   push:
     branches: [main]
@@ -20,6 +21,13 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # The wizard deploy rows, deploy-verify and clean-install-smoke install the
+  # packed tarball into a directory outside the repo, which the repo .npmrc's
+  # onnxruntime-node CUDA skip does not reach. On linux-x64 its postinstall then
+  # fetches a GPU release asset that 404s for v1.21.0. Windows ignores this.
+  ONNXRUNTIME_NODE_INSTALL_CUDA: skip
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -36,16 +44,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
-          node-version: 22
+          node-version: 24
           cache: 'npm'
 
       - name: Install & build
         run: npm ci && npm run build
 
       - name: Validate all config combinations
-        run: npm test -- mcpConfig
+        run: npx vitest run mcpConfig
 
   # ── Windows smoke test ────────────────────────────────────────────────
   # Validates Windows-specific path handling (USERPROFILE, APPDATA, backslash
@@ -59,15 +67,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Install & build
         run: npm ci && npm run build
 
       - name: Validate config on Windows
-        run: npm test -- mcpConfig
+        run: npx vitest run mcpConfig
 
   # ── Deploy & start verification ───────────────────────────────────────
   # Tests the full deploy flow: wizard deploys to an external root, then
@@ -77,11 +85,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # The copilot target's user scope writes $COPILOT_HOME/mcp-config.json.
+      # Keep every write under the runner's temp folder, never its real home.
+      - name: Isolate client config homes
+        shell: bash
+        run: |
+          mkdir -p "${RUNNER_TEMP}/copilot-home"
+          echo "COPILOT_HOME=${RUNNER_TEMP}/copilot-home" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
-          node-version: 22
+          node-version: 24
           cache: 'npm'
 
       - name: Install & build
@@ -92,12 +108,16 @@ jobs:
         run: |
           DEPLOY_ROOT="${RUNNER_TEMP}/index-server-deploy"
           mkdir -p "$DEPLOY_ROOT"
+          # --target vscode is refused (exit 2) since #872: VS Code removes the
+          # Local harness in February 2027. The copilot target's workspace scope
+          # writes <workspace>/.mcp.json, read by Copilot CLI and VS Code.
           node scripts/build/setup-wizard.mjs \
             --non-interactive \
             --root "$DEPLOY_ROOT" \
             --port 8799 \
-            --target vscode,copilot-cli \
-            --scope repo \
+            --target copilot \
+            --scope workspace \
+            --workspace "$DEPLOY_ROOT" \
             --no-preview \
             --write
           echo "DEPLOY_ROOT=$DEPLOY_ROOT" >> "$GITHUB_ENV"
@@ -125,15 +145,19 @@ jobs:
             exit 1
           fi
 
-      - name: Verify .vscode/mcp.json written
+      - name: Verify .mcp.json written (and no Local-harness file)
         shell: bash
         run: |
-          if [ ! -f "$DEPLOY_ROOT/.vscode/mcp.json" ]; then
-            echo "::error::.vscode/mcp.json not found"
+          if [ ! -f "$DEPLOY_ROOT/.mcp.json" ]; then
+            echo "::error::.mcp.json not found"
             exit 1
           fi
-          echo "✅ .vscode/mcp.json written"
-          node -e "const fs=require('fs'); const text=fs.readFileSync(process.env.DEPLOY_ROOT+'/.vscode/mcp.json','utf8'); if(!text.includes('\"index-server\"')) process.exit(1);"
+          if [ -e "$DEPLOY_ROOT/.vscode/mcp.json" ]; then
+            echo "::error::.vscode/mcp.json (VS Code Local harness) was written"
+            exit 1
+          fi
+          echo "✅ .mcp.json written"
+          node -e "const fs=require('fs'); const j=JSON.parse(fs.readFileSync(process.env.DEPLOY_ROOT+'/.mcp.json','utf8')); if(!(j.mcpServers&&j.mcpServers['index-server'])) { console.error('::error::no mcpServers.index-server entry'); process.exit(1); }"
 
       - name: MCP handshake from deployed root
         shell: bash
@@ -153,10 +177,16 @@ jobs:
         env:
           INDEX_SERVER_DIR: ${{ env.DEPLOY_ROOT }}/instructions
 
+      # Both checks below need --write: since #872 a non-interactive run without
+      # it only prints the plan and never deploys, so without --write they could
+      # not fail. Config files go to a throwaway workspace.
       - name: Verify same-root skips deploy
         shell: bash
         run: |
-          OUTPUT=$(node scripts/build/setup-wizard.mjs --non-interactive --no-preview 2>&1)
+          WS="${RUNNER_TEMP}/wizard-same-root-ws"
+          mkdir -p "$WS"
+          OUTPUT=$(node scripts/build/setup-wizard.mjs --non-interactive --no-preview \
+            --target copilot --scope workspace --workspace "$WS" --write 2>&1)
           if [[ "$OUTPUT" == *"Deploying runtime"* ]]; then
             echo "::error::Deploy triggered when root equals package root"
             exit 1
@@ -171,8 +201,12 @@ jobs:
           OUTPUT=$(node scripts/build/setup-wizard.mjs \
             --non-interactive \
             --root "$NO_DEPLOY_ROOT" \
+            --target copilot \
+            --scope workspace \
+            --workspace "$NO_DEPLOY_ROOT" \
             --no-deploy \
-            --no-preview 2>&1)
+            --no-preview \
+            --write 2>&1)
           if [[ "$OUTPUT" == *"Deploying runtime"* ]]; then
             echo "::error::Deploy ran despite --no-deploy flag"
             exit 1
@@ -185,33 +219,118 @@ jobs:
 
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7 # pii-allowlist: pinned action SHA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 # pii-allowlist: pinned action SHA
         with:
           name: deploy-verify-logs
           path: |
             ${{ env.DEPLOY_ROOT }}/.env*
-            ${{ env.DEPLOY_ROOT }}/.vscode/
+            ${{ env.DEPLOY_ROOT }}/.mcp.json
             ${{ env.DEPLOY_ROOT }}/package.json
             logs/
           if-no-files-found: warn
+
+  # ── setupWizard.spec.ts deploy rows (self-hosted) ─────────────────────
+  # #748: the spec's two deploy rows npm-install the packed tarball's
+  # production dependencies (~680 MB) into a fresh dir. That timed out in
+  # test:fast (ETIMEDOUT at 141-182 s), so the rows are opt-in and run here
+  # with INDEX_SERVER_WIZARD_DEPLOY_E2E=1.
+  #
+  # Self-hosted, with the same three-condition gate as ci-self-hosted.yml: on
+  # jagilber-dev every job above is owner-gated to jagilber-org (skipped) or
+  # instant-fails on the hosted-runner billing block, so a hosted job here
+  # would never execute these rows.
+  wizard-deploy-rows:
+    name: wizard-deploy-rows (self-hosted)
+    if: >-
+      vars.SELF_HOSTED_RUNNER == 'true' &&
+      github.repository_owner == 'jagilber-dev' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, container]
+    timeout-minutes: 20
+    env:
+      # Same CFS registry requirement as ci-self-hosted.yml.
+      NPM_CONFIG_REGISTRY: https://packagefeedproxy.microsoft.io/npm/
+      INDEX_SERVER_WIZARD_DEPLOY_E2E: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
+
+      - name: Install & build
+        run: npm ci && npm run build
+
+      - name: setupWizard.spec.ts with deploy rows enabled
+        run: >-
+          node node_modules/vitest/vitest.mjs run src/tests/setupWizard.spec.ts
+          --reporter=verbose --reporter=json --outputFile.json=wizard-deploy-rows.json
+
+      # Fails if the deploy rows were skipped (env not reaching vitest) or
+      # missing, not only if they failed: a green run must mean they executed.
+      - name: Assert both deploy rows executed and passed
+        if: always()
+        run: |
+          node -e "
+            const r = require('./wizard-deploy-rows.json');
+            const rows = r.testResults.flatMap(f => f.assertionResults);
+            const want = ['should deploy runtime when root differs from package root', 'should skip \"Build the server\" step after successful deploy'];
+            let bad = 0;
+            for (const title of want) {
+              const row = rows.find(t => t.title === title);
+              console.log((row ? row.status : 'MISSING') + ': ' + title);
+              if (!row || row.status !== 'passed') bad++;
+            }
+            process.exit(bad ? 1 : 0);
+          "
 
   # ── Clean machine package install smoke ───────────────────────────────
   # Packs the repo, installs that tarball into an empty npm prefix, then runs
   # the installed binary shim. This catches missing package files and stale
   # npx/bin setup paths that checkout-based tests cannot see.
+  #
+  # Self-hosted, same gate and registry as wizard-deploy-rows above. This was
+  # a hosted ubuntu-latest/windows-latest matrix that never started on
+  # jagilber-dev: steps:0 with the hosted-runner billing annotation on main
+  # (run 44730347764) and on every PR. The runner image bakes Node 22 and npm,
+  # so there is no setup-node, and no npm cache survives an ephemeral
+  # container, so npm ci runs cold.
   clean-install-smoke:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: clean-install-smoke (self-hosted)
+    if: >-
+      vars.SELF_HOSTED_RUNNER == 'true' &&
+      github.repository_owner == 'jagilber-dev' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, container]
+    timeout-minutes: 25
+    env:
+      NPM_CONFIG_REGISTRY: https://packagefeedproxy.microsoft.io/npm/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
+
+      - name: Install & build
+        run: npm ci && npm run build
+
+      - name: Clean install smoke from packed artifact
+        run: node scripts/ci/clean-install-smoke.mjs
+
+  # The Windows leg of clean-install-smoke (Windows npm shim, USERPROFILE /
+  # APPDATA config paths). The self-hosted runner is a Linux container and no
+  # Windows runner is registered for this repo, so this leg stays on hosted
+  # windows-latest. It is gated like windows-smoke above (jagilber-org, or a
+  # manual workflow_dispatch): on jagilber-dev PRs and pushes it shows as
+  # skipped instead of instant-failing on the billing block, and on the mirror
+  # it runs exactly as before. Where this leg should run on jagilber-dev is an
+  # owner decision; see the PR that added this comment for the options.
+  clean-install-smoke-windows:
+    name: clean-install-smoke (windows-latest, hosted)
+    if: ${{ github.repository_owner == 'jagilber-org' || github.event_name == 'workflow_dispatch' }}
+    runs-on: windows-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
-          node-version: 22
+          node-version: 24
           cache: 'npm'
 
       - name: Install & build
@@ -220,27 +339,31 @@ jobs:
       - name: Clean install smoke from packed artifact
         run: node scripts/ci/clean-install-smoke.mjs
 
-  # ── CRUD smoke test per profile ───────────────────────────────────────
-  # Starts the server with each profile's env vars, then exercises the full
-  # CRUD lifecycle: add → search → get → list → remove → verify deletion.
-  # Semantic search is disabled to avoid model download in CI.
+  # ── mcpConfig specs ───────────────────────────────────────────────────
+  # Runs the vitest specs whose path matches "mcpConfig": config CRUD round
+  # trip (integration/mcpConfigCrudRoundTrip.spec.ts), the mcpConfig CLI and
+  # the per-target adapters. It does not start a server or set any profile env
+  # vars, so it is one job, not a per-profile matrix. vitest is called
+  # directly because `npm test -- <filter>` goes through test-fast.mjs, which
+  # ignores argv and runs the whole fast suite.
+  #
+  # Self-hosted for the same reason as clean-install-smoke above.
   server-crud:
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: [default, enhanced, experimental]
-    runs-on: ubuntu-latest
+    name: server-crud (self-hosted)
+    if: >-
+      vars.SELF_HOSTED_RUNNER == 'true' &&
+      github.repository_owner == 'jagilber-dev' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, container]
     timeout-minutes: 10
+    env:
+      NPM_CONFIG_REGISTRY: https://packagefeedproxy.microsoft.io/npm/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
-        with:
-          node-version: 22
-          cache: 'npm'
 
       - name: Install & build
         run: npm ci && npm run build
 
-      - name: CRUD test (${{ matrix.profile }})
-        run: npm test -- mcpConfig
+      - name: mcpConfig specs (config CRUD round trip, CLI, adapters)
+        run: node node_modules/vitest/vitest.mjs run mcpConfig

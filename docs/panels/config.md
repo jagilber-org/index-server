@@ -74,7 +74,7 @@ The same card exposes these execution controls:
 
 All lifecycle settings require restart. Commands can alternatively be supplied
 through the Index Server launch environment or MCP client server definition.
-See [Lifecycle Hooks](../lifecycle-hooks.md)
+See [Lifecycle Hooks](../lifecycle_hooks.md)
 for setup examples, event mapping, security boundaries, and delivery semantics.
 
 ## Common Settings

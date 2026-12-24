@@ -5,9 +5,8 @@ config:
 %% GENERATED FILE — do not edit by hand.
 %% Source: src/services/toolRegistry.ts. Regenerate: npm run docs:tools
 graph TD
-    subgraph Core["Core Tier (8)"]
+    subgraph Core["Core Tier (6)"]
         direction TB
-        bootstrap["bootstrap"]
         feedback_submit["feedback_submit"]
         health_check["health_check"]
         help_overview["help_overview"]
@@ -15,12 +14,12 @@ graph TD
             index_dispatch["index_dispatch"]
             index_search["index_search"]
         end
-        prompt_review["prompt_review"]
         usage_track["usage_track"]
     end
 
-    subgraph Extended["Extended Tier (26)"]
+    subgraph Extended["Extended Tier (28)"]
         direction TB
+        bootstrap["bootstrap"]
         feedback_manage["feedback_manage"]
         gates_evaluate["gates_evaluate"]
         graph_export["graph_export"]
@@ -50,10 +49,11 @@ graph TD
         end
         metrics_snapshot["metrics_snapshot"]
         promote_from_repo["promote_from_repo"]
+        prompt_review["prompt_review"]
         usage_hotset["usage_hotset"]
     end
 
-    subgraph Admin["Admin Tier (31)"]
+    subgraph Admin["Admin Tier (33)"]
         direction TB
         subgraph Admin_bootstrap["bootstrap_*"]
             bootstrap_confirmFinalize["bootstrap_confirmFinalize"]
@@ -79,9 +79,11 @@ graph TD
             index_inspect["index_inspect"]
             index_listArchived["index_listArchived"]
             index_normalize["index_normalize"]
+            index_pruneRevisions["index_pruneRevisions"]
             index_purgeArchive["index_purgeArchive"]
             index_repair["index_repair"]
             index_restore["index_restore"]
+            index_restoreRevision["index_restoreRevision"]
         end
         integrity_manifest["integrity_manifest"]
         subgraph Admin_manifest["manifest_*"]

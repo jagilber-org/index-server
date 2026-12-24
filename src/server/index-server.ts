@@ -25,6 +25,10 @@
 // This buffers all stderr output and replays it through MCP notifications/message
 // after the handshake, so VS Code shows proper [info]/[warning]/[error] levels
 // instead of tagging everything as [warning] [server stderr].
+// Print-only flags (--help, --version) exit here, before any module below can
+// create files, logs or state (#867).
+import { printHelpAndExit as printHelpAndExitEarly, launchWizardAndExit } from './earlyCli';
+import './nodeSqliteGuard'; // before any storage import: stops cleanly when node:sqlite is missing
 import '../services/mcpLogBridge';
 import { findPackageVersion as findPackageVersionShared } from '../utils/version';
 // Install global stderr log prefix (timestamps, pid, ppid, seq, tid) before any diagnostic output.
@@ -126,25 +130,29 @@ import { startOptionalMemoryMonitoring, startDeferredBackgroundServices } from '
 import { emitStartupDiagnostics } from './startupDiagnostics';
 import '../services/toolHandlers';
 import { autoSeedBootstrap } from '../services/seedBootstrap';
+import { armCatalogPreparation, startCatalogPreparation } from '../services/storage/catalogPreparation';
 import { createDashboardServer } from '../dashboard/server/DashboardServer.js';
 import { getMetricsCollector } from '../dashboard/server/MetricsCollector.js';
 import { cleanStalePortFiles, writePortFile, removePortFile, validateInstances } from '../dashboard/server/InstanceManager.js';
 import { getBooleanEnv } from '../utils/envUtils';
 import { DEFAULT_PORTS } from '../config/defaultValues';
 import fs from 'fs';
-import path from 'path';
 import { logError, logInfo } from '../services/logger';
 import { getMessagingStoreWarnings } from '../config/pathResolution';
 import { forceBootstrapConfirmForTests } from '../services/bootstrapGating';
 import { emitPreflightAndMaybeExit } from '../services/preflight';
-import { ensureStateDirectories } from '../config/configUtils';
-import { execFileSync } from 'child_process';
+import { ensureStateDirectories, drainPathWarnings } from '../config/configUtils';
+import { applyStorageBackendChoiceAtStartup } from './storageBackendStartup';
+import { handleStorageCli } from './storageCli';
 import { createShutdownGuard } from './shutdownGuard';
 import { runCertInit, formatPrintEnv, validateOptions as validateCertOptions } from './certInit';
 import { CertInitError } from './certInit.types';
 import type { PrintEnvFormat } from './certInit.types';
 import {
+  formatCopilotPrecedence,
+  formatListedServers,
   getServer,
+  listCopilotPrecedence,
   listServers,
   removeServer,
   restoreLatestBackup,
@@ -372,10 +380,11 @@ function parseArgs(argv: string[]): CliConfig {
   else if(raw === '--start') config.start = true;
   else if(raw === '--legacy' || raw === '--legacy-transport') config.legacy = true; // no-op
   else if(raw === '--setup' || raw === '--configure'){
-      launchSetupWizard(argv);
+      // Normally unreachable: earlyCli.ts launches the wizard before anything loads.
+      launchWizardAndExit('setup-wizard.mjs', args, i);
     }
   else if(raw === '--uninstall' || raw === '--remove' || raw === '--clean'){
-      launchUninstallWizard(argv);
+      launchWizardAndExit('uninstall-wizard.mjs', args, i);
     }
   else if(raw === '--help' || raw === '-h'){
       printHelpAndExit();
@@ -384,44 +393,21 @@ function parseArgs(argv: string[]): CliConfig {
   return config;
 }
 
-function launchSetupWizard(argv: string[]): never {
-  const wizardPath = path.join(__dirname, '..', '..', 'scripts', 'build', 'setup-wizard.mjs');
-  // Forward all args after --setup/--configure to the wizard
-  const setupIdx = argv.findIndex(a => a === '--setup' || a === '--configure');
-  const forwardArgs = setupIdx >= 0 ? argv.slice(setupIdx + 1) : [];
-  try {
-    execFileSync(process.execPath, [wizardPath, ...forwardArgs], { stdio: 'inherit' });
-  } catch (e) {
-    const code = (e as { status?: number }).status ?? 1;
-    process.exit(code);
-  }
-  process.exit(0);
-}
 
-function launchUninstallWizard(argv: string[]): never {
-  const wizardPath = path.join(__dirname, '..', '..', 'scripts', 'build', 'uninstall-wizard.mjs');
-  const triggers = new Set(['--uninstall', '--remove', '--clean']);
-  const idx = argv.findIndex(a => triggers.has(a));
-  const forwardArgs = idx >= 0 ? argv.slice(idx + 1) : [];
-  try {
-    execFileSync(process.execPath, [wizardPath, ...forwardArgs], { stdio: 'inherit' });
-  } catch (e) {
-    const code = (e as { status?: number }).status ?? 1;
-    process.exit(code);
-  }
-  process.exit(0);
-}
 
-const MCP_CONFIG_COMMANDS = new Set(['--mcp-list', '--mcp-get', '--mcp-upsert', '--mcp-remove', '--mcp-restore', '--mcp-validate']);
+const MCP_CONFIG_COMMANDS = new Set(['--mcp-list', '--mcp-get', '--mcp-upsert', '--mcp-remove', '--mcp-restore', '--mcp-validate', '--mcp-precedence']);
 
 function parseMcpConfigOptions(argv: string[]): { command?: string; options: McpOperationOptions; json: boolean } {
   const args = argv.slice(2);
   const command = args.find(arg => MCP_CONFIG_COMMANDS.has(arg));
   const options: McpOperationOptions = {};
   let json = false;
+  let storage: string | undefined;
   for (let i = 0; i < args.length; i += 1) {
     const raw = args[i];
-    if (raw === '--target' && args[i + 1]) options.target = args[++i] as McpClientTarget;
+    if (raw === '--storage' && args[i + 1]) storage = args[++i];
+    else if (raw.startsWith('--storage=')) storage = raw.slice('--storage='.length);
+    else if (raw === '--target' && args[i + 1]) options.target = args[++i] as McpClientTarget;
     else if (raw.startsWith('--target=')) options.target = raw.slice('--target='.length) as McpClientTarget;
     else if (raw === '--scope' && args[i + 1]) options.scope = args[++i] as McpScope;
     else if (raw.startsWith('--scope=')) options.scope = raw.slice('--scope='.length) as McpScope;
@@ -431,7 +417,10 @@ function parseMcpConfigOptions(argv: string[]): { command?: string; options: Mcp
     else if (raw.startsWith('--from-profile=')) options.profile = raw.slice('--from-profile='.length) as McpOperationOptions['profile'];
     else if (raw === '--backup' && args[i + 1]) options.backup = args[++i];
     else if (raw.startsWith('--backup=')) options.backup = raw.slice('--backup='.length);
+    else if (raw === '--cwd' && args[i + 1]) options.cwd = args[++i];
+    else if (raw.startsWith('--cwd=')) options.cwd = raw.slice('--cwd='.length);
     else if (raw === '--dry-run') options.dryRun = true;
+    else if (raw === '--allow-workspace-secrets') options.allowWorkspaceSecrets = true;
     else if (raw === '--json') json = true;
     else if (raw === '--env' && args[i + 1]) {
       const pair = args[++i];
@@ -440,6 +429,14 @@ function parseMcpConfigOptions(argv: string[]): { command?: string; options: Mcp
       options.env = options.env ?? {};
       options.env[pair.slice(0, idx)] = pair.slice(idx + 1);
     }
+  }
+  // --storage is shorthand for --env INDEX_SERVER_STORAGE_BACKEND=<backend>, as
+  // in the setup wizard (#867). Contradicting an explicit --env is an error.
+  if (storage !== undefined) {
+    if (storage !== 'sqlite' && storage !== 'json') throw new Error(`Unknown --storage "${storage}". Valid: sqlite, json.`);
+    const explicit = options.env?.INDEX_SERVER_STORAGE_BACKEND;
+    if (explicit !== undefined && explicit !== storage) throw new Error(`--storage ${storage} conflicts with --env INDEX_SERVER_STORAGE_BACKEND=${explicit}.`);
+    options.env = { ...(options.env ?? {}), INDEX_SERVER_STORAGE_BACKEND: storage };
   }
   return { command, options, json };
 }
@@ -453,6 +450,14 @@ function handleMcpConfigCli(argv: string[]): void {
     const { command, options } = parsed;
     json = parsed.json;
     if (!command) return;
+    if (command === '--mcp-precedence') {
+      // Read-only, Copilot CLI only: every layer that defines each name, and the winner (#755).
+      // A --cwd that is not an existing directory throws: exit 2 below.
+      const report = listCopilotPrecedence(options);
+      if (json) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+      else for (const line of formatCopilotPrecedence(report)) process.stderr.write(`${line}\n`);
+      process.exit(0);
+    }
     const result =
       command === '--mcp-list' ? listServers(options) :
       command === '--mcp-get' ? getServer(options) :
@@ -462,9 +467,13 @@ function handleMcpConfigCli(argv: string[]): void {
       validateFile(options);
     if (json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    } else if (result.ok) {
-      process.stderr.write(`MCP config ${result.action} succeeded: ${result.path}\n`);
-      if (result.servers) process.stderr.write(`Servers: ${result.servers.join(', ')}\n`);
+    } else {
+      process.stderr.write(`MCP config ${result.action} ${result.ok ? 'succeeded' : 'failed'}: ${result.path}\n`);
+      // Disabled names too, not only under --json (#872).
+      if (result.servers) for (const line of formatListedServers(result)) process.stderr.write(`${line}\n`);
+      // The bare-format note and per-key warnings, not only under --json (#754).
+      if (result.note) process.stderr.write(`Note: ${result.note}\n`);
+      for (const warning of result.warnings ?? []) process.stderr.write(`Warning: ${warning}\n`);
       if (result.validation && !result.validation.ok) process.stderr.write(`Validation errors: ${result.validation.errors.join('; ')}\n`);
     }
     process.exit(result.ok ? 0 : 2);
@@ -476,97 +485,9 @@ function handleMcpConfigCli(argv: string[]): void {
   }
 }
 
-function printHelpAndExit(){
-  const help = `index-server - Model Context Protocol Server
-
-MCP TRANSPORT (Client Communication):
-  Primary transport: JSON-RPC 2.0 over stdio (stdin/stdout)
-  Purpose: VS Code, Claude, and other MCP clients
-  Security: Process-isolated, no network exposure
-
-SETUP:
-  --setup                  Launch interactive configuration wizard
-  --configure              Alias for --setup
-  --uninstall              Launch interactive uninstall / clean wizard
-  --remove                 Alias for --uninstall
-  --clean                  Alias for --uninstall
-
-MCP CONFIGURATION CRUD:
-  --mcp-list               List configured MCP servers for a target
-  --mcp-get                Get one configured MCP server entry
-  --mcp-upsert             Create or update one MCP server entry
-  --mcp-remove             Remove one MCP server entry
-  --mcp-restore            Restore the latest MCP config backup, or --backup PATH
-  --mcp-validate           Validate one MCP config file
-  --target TARGET          vscode | copilot-cli | claude (default: vscode)
-  --scope SCOPE            repo | global for VS Code (default: repo)
-  --name NAME              MCP server name (default: index-server)
-  --from-profile PROFILE   default | enhanced | experimental
-  --env KEY=VALUE          Add or override one INDEX_SERVER_* env value; repeatable
-  --backup PATH            Restore this explicit backup path with --mcp-restore
-  --dry-run                Validate and report without writing
-  --json                   Emit JSON result to stdout
-
-ADMIN DASHBOARD (Optional):
-  --dashboard              Enable read-only admin dashboard (default off)
-  --dashboard-port=PORT    Dashboard port (default 8787)
-  --dashboard-host=HOST    Dashboard host (default 127.0.0.1)
-  --dashboard-tries=N      Port retry attempts (default 10)
-  --no-dashboard           Disable dashboard
-  --dashboard-tls          Enable HTTPS/WSS for dashboard
-  --dashboard-tls-cert=PATH  TLS certificate file (PEM)
-  --dashboard-tls-key=PATH   TLS private key file (PEM)
-  --dashboard-tls-ca=PATH    Optional CA certificate file (PEM)
-  Purpose: Local administrator monitoring only
-
-CERTIFICATE BOOTSTRAP (Optional, Self-Signed TLS):
-  --init-cert              Generate a self-signed TLS cert+key.
-                           Requires openssl on PATH (Windows: C:\\Program Files\\Git\\usr\\bin).
-                           See docs/cert_init.md for setup.
-                           Exits after generation unless --start is also given.
-  --cert-dir PATH          Output directory (default: ~/.index-server/certs)
-  --cert-file PATH         Override cert output path (must be under --cert-dir)
-  --key-file PATH          Override key output path (must be under --cert-dir)
-  --cn NAME                CommonName subject (default: localhost)
-  --san LIST               Comma-separated SAN entries (default: DNS:localhost,IP:127.0.0.1)
-  --days N                 Validity in days, 1..3650 (default: 365)
-  --key-bits N             RSA key size, 2048 or 4096 (default: 2048)
-  --force                  Overwrite existing cert/key files
-  --print-env[=FMT]        Print INDEX_SERVER_DASHBOARD_TLS_* env lines after generation.
-                           FMT = posix | powershell | both | auto (default: auto)
-  --start                  After --init-cert, start the server with the generated material
-                           (sets --dashboard-tls and feeds the new cert/key automatically)
-  See docs/cert_init.md for full reference, examples, and security notes.
-
-ENVIRONMENT VARIABLES:
-  INDEX_SERVER_DASHBOARD=1          Enable dashboard (0=disable, 1=enable)
-  INDEX_SERVER_DASHBOARD_PORT=PORT  Dashboard port (default 8787)
-  INDEX_SERVER_DASHBOARD_HOST=HOST  Dashboard host (default 127.0.0.1)
-  INDEX_SERVER_DASHBOARD_TRIES=N    Port retry attempts (default 10)
-  INDEX_SERVER_DASHBOARD_TLS=1      Enable HTTPS/WSS for dashboard
-  INDEX_SERVER_DASHBOARD_TLS_CERT   TLS certificate file path (PEM)
-  INDEX_SERVER_DASHBOARD_TLS_KEY    TLS private key file path (PEM)
-  INDEX_SERVER_DASHBOARD_TLS_CA     Optional CA certificate file path (PEM)
-
-  Other environment variables:
-  INDEX_SERVER_VERBOSE_LOGGING=1   Verbose RPC/transport logging
-  INDEX_SERVER_LOG_DIAG=1           Diagnostic logging
-  INDEX_SERVER_MUTATION=0           Force read-only mode (writes enabled by default)
-  INDEX_SERVER_IDLE_KEEPALIVE_MS    Keepalive interval (default 30000ms)
-  NODE_ENV=development              Use dev ports (dashboard=${DEFAULT_PORTS.DASHBOARD_DEV}, leader=${DEFAULT_PORTS.LEADER_DEV})
-
-GENERAL:
-  -h, --help               Show this help and exit
-  (legacy transport removed; SDK only)
-
-IMPORTANT:
-- MCP clients connect via stdio only, not HTTP dashboard
-- Dashboard is for admin monitoring, not client communication
-- All MCP protocol frames output to stdout; logs to stderr
-- Command line arguments override environment variables`;
-  // write to stderr to avoid contaminating stdout protocol
-  process.stderr.write(help + '\n');
-  process.exit(0);
+function printHelpAndExit(): never {
+  // Normally unreachable: earlyCli.ts handles --help before anything loads.
+  return printHelpAndExitEarly();
 }
 
 function findPackageVersion(): string {
@@ -626,7 +547,12 @@ async function startDashboard(cfg: CliConfig): Promise<{ url: string; close: () 
 
 export async function main(){
   handleMcpConfigCli(process.argv);
-  ensureStateDirectories();
+  handleStorageCli(process.argv);
+  // The configured backups folder, so a <cwd>/backups the operator kept on
+  // purpose (INDEX_SERVER_BACKUPS_DIR) is not reported as legacy. The config
+  // already loaded at module evaluation (see __bufferEnabled), so this is not the
+  // first failure point.
+  ensureStateDirectories({ backupsDir: getRuntimeConfig().dashboard.admin.backupsDir });
   // Run startup preflight (module/data presence). Non-fatal unless INDEX_SERVER_PREFLIGHT_STRICT=1
   try { emitPreflightAndMaybeExit(); } catch { /* ignore preflight wrapper errors */ }
   // Deployment diagnostics for the messaging store (cwd-anchored store, orphaned
@@ -636,18 +562,23 @@ export async function main(){
   // trace, and a stack on a WARN is both useless here (the "call site" is always
   // this line) and a log-hygiene violation — only ERROR should carry traces.
   try {
-    for (const w of getMessagingStoreWarnings()) {
+    for (const w of [...getMessagingStoreWarnings(), ...drainPathWarnings().map(p => `[paths] ${p}`)]) {
       try {
         process.stderr.write(JSON.stringify({
-          ts: new Date().toISOString(), level: 'WARN', msg: `[messaging] ${w}`, pid: process.pid,
+          ts: new Date().toISOString(), level: 'WARN', msg: w.startsWith('[paths] ') ? w : `[messaging] ${w}`, pid: process.pid,
         }) + '\n');
       } catch { /* ignore */ }
     }
   } catch { /* diagnostics must never block startup */ }
+  // Default storage backend (1.50.0): record this catalog's decision BEFORE
+  // seeding writes files into it, and log which backend and why.
+  try { applyStorageBackendChoiceAtStartup(); } catch (err) { logError('[storage] could not apply the storage backend decision', err); }
   // -------------------------------------------------------------
   // Automatic bootstrap seeding (executes before any index load)
   // -------------------------------------------------------------
-  try { autoSeedBootstrap(); } catch { /* ignore seeding errors (non-fatal) */ }
+  // #867 R1/B4: the pre-upgrade snapshot, then seeding, then (sqlite) the JSON import run before the
+  // first catalog access, whatever it is (catalogPreparation.ts). Armed here; run once the transport is up.
+  armCatalogPreparation({ seed: () => autoSeedBootstrap() });
   // -------------------------------------------------------------
   // Idle keepalive support (multi-client shared server test aid)
   // -------------------------------------------------------------
@@ -886,6 +817,10 @@ export async function main(){
     }
   }
   process.stderr.write('[startup] SDK server started (stdio only)\n');
+  // #867: prepare the catalog right after the transport is up, in a worker thread, so `initialize`,
+  // tools/list, prompts and health_check answer whatever the catalog size. Tool calls and dashboard
+  // routes that touch the catalog wait for it, then answer "still preparing" (catalogPreparation.ts).
+  setImmediate(() => { try { startCatalogPreparation(); } catch (err) { logError('[storage] catalog preparation could not start', err); } });
   try { logInfo('[indexServer] Server started', { pid: process.pid, logFile: runtime.logging.file }); } catch { /* ignore */ }
 }
 

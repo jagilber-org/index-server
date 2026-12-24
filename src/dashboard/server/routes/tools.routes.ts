@@ -3,6 +3,7 @@
  * Routes: POST /tools/:name, GET /tools
  */
 
+import { CATALOG_PREPARING_CODE } from '../../../services/storage/catalogPreparation.js';
 import { Router, Request, Response } from 'express';
 import { getLocalHandler, listRegisteredMethods } from '../../../server/registry.js';
 import { dashboardAdminAuth } from './adminAuth.js';
@@ -39,6 +40,12 @@ export function createToolsRoutes(): Router {
       const result = await handler(req.body);
       res.json(result);
     } catch (err) {
+      // #867: the registry's "catalog still being prepared" refusal is retryable: 503, as the other routes.
+      const rpc = err as { code?: number; message?: string; data?: { retryAfterMs?: number } };
+      if (rpc && rpc.code === CATALOG_PREPARING_CODE) {
+        res.status(503).set('Retry-After', String(Math.ceil((rpc.data?.retryAfterMs ?? 2000) / 1000))).json({ error: 'catalog_preparing', message: rpc.message, ...(rpc.data ? { readiness: rpc.data } : {}) });
+        return;
+      }
       const message = err instanceof Error ? err.message
         : (typeof err === 'object' && err !== null) ? JSON.stringify(err)
         : String(err);

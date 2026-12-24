@@ -75,7 +75,7 @@ describe('Dashboard synthetic activity logging', () => {
     const body = JSON.stringify({ iterations: ITERATIONS, concurrency: CONCURRENCY });
     const resData: string = await new Promise((resolve, reject) => {
       const target = new URL('/api/admin/synthetic/activity', baseUrl!);
-      const req = http.request({ method:'POST', hostname: target.hostname, port: parseInt(target.port,10), path: target.pathname, headers:{ 'Content-Type':'application/json', 'Content-Length': Buffer.byteLength(body) }}, (res) => {
+      const req = http.request({ method:'POST', hostname: target.hostname, port: parseInt(target.port,10), path: target.pathname, headers:{ 'Content-Type':'application/json', 'Content-Length': Buffer.byteLength(body), 'X-Index-Server':'1' }}, (res) => {
         let data='';
         res.on('data', chunk => data += chunk);
         res.on('end', () => resolve(data));

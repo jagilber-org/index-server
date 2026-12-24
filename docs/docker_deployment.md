@@ -1,5 +1,7 @@
 # Docker Deployment Guide
 
+Building and running Index Server in a container.
+
 ## Overview
 
 Index Server ships with a production-hardened Docker image featuring:
@@ -16,7 +18,7 @@ Index Server ships with a production-hardened Docker image featuring:
 ### HTTP Mode (default)
 
 ```bash
-# Build and run
+# Build and run (the dashboard is read-only: the compose file sets INDEX_SERVER_MUTATION=0)
 docker compose up -d
 
 # View logs
@@ -31,15 +33,16 @@ The default compose file publishes the dashboard to `127.0.0.1` only. To expose 
 ### HTTPS Mode
 
 ```bash
-# Generate self-signed certificates
-node scripts/generate-certs.mjs
+# Generate self-signed certificates into ./certs (mounted read-only by the tls service)
+node scripts/build/generate-certs.mjs
 
 # Or use the built-in CLI bootstrap (requires openssl on PATH)
 # See docs/cert_init.md for full reference and options
-node dist/server/index-server.js --init-cert
+node dist/server/index-server.js --init-cert --cert-dir ./certs --cert-file ./certs/server.crt --key-file ./certs/server.key
 
-# Run with TLS
-docker compose --profile tls up -d
+# Run with TLS. Name the service: `--profile tls up` alone also starts the HTTP
+# service, and both publish host port 8787.
+docker compose --profile tls up -d index-server-tls
 ```
 
 ### Interactive Setup
@@ -49,10 +52,10 @@ docker compose --profile tls up -d
 npm run setup
 
 # Or directly
-node scripts/setup-wizard.mjs
+node scripts/build/setup-wizard.mjs
 
-# Non-interactive
-node scripts/setup-wizard.mjs --non-interactive --tls --port 8787 --mutation
+# Non-interactive (writes nothing without --write; --help lists every option)
+node scripts/build/setup-wizard.mjs --non-interactive --root <data folder> --generate-certs --port 8787 --write
 ```
 
 ## Configuration
@@ -75,7 +78,8 @@ The compose file also supports `INDEX_SERVER_PORT_BIND_HOST` and defaults it to 
 | `INDEX_SERVER_METRICS_DIR` | container metrics directory | Metrics storage |
 | `INDEX_SERVER_FEEDBACK_DIR` | container feedback directory | Feedback storage |
 | `INDEX_SERVER_SEMANTIC_ENABLED` | `0` | `1` to enable semantic/embedding search (requires ~90MB model download on first use) |
-| `INDEX_SERVER_STORAGE_BACKEND` | `json` | `sqlite` for SQLite storage, `json` (default) for JSON files |
+| `INDEX_SERVER_STORAGE_BACKEND` | (unset) | Unset: `sqlite` for a new, empty catalog volume; a volume that already holds JSON entries stays on `json`. The choice is recorded under `/app/data/storage-backend/`. Set `sqlite` or `json` to force one. |
+| `INDEX_SERVER_STATE_ROOT` | `/app` | Server state (logs, `data/`, the backend record) under `/app`, on the mounted volumes. Set by the image and the compose file since 1.50.0; before that it pointed into the container's home directory, which `read_only: true` cannot write. |
 | `INDEX_SERVER_SQLITE_VEC_ENABLED` | `on (sqlite backend)` | Auto-enabled when `INDEX_SERVER_STORAGE_BACKEND=sqlite`; set `0` to opt out. Requires Node.js ≥ 22.13.0. Falls back to JSON if native binary unavailable. |
 | `INDEX_SERVER_RATE_LIMIT` | `0` | Dashboard HTTP API and usage-tracking rate limit, in requests per minute. `0` (default) disables rate limiting; positive integer N enforces N req/min (fixed 60s window). Bulk import/export/backup/restore routes are unconditionally exempt. |
 
@@ -95,10 +99,10 @@ The compose file also supports `INDEX_SERVER_PORT_BIND_HOST` and defaults it to 
 ### Self-Signed (Development)
 
 ```bash
-node scripts/generate-certs.mjs --hostname localhost --days 365
+node scripts/build/generate-certs.mjs --hostname localhost --days 365
 
 # Custom hostname
-node scripts/generate-certs.mjs --hostname myserver.example.com --days 730 --key-size 4096
+node scripts/build/generate-certs.mjs --hostname myserver.example.com --days 730 --key-size 4096
 ```
 
 Generated files in `./certs/`:
@@ -134,10 +138,10 @@ environment:
 >
 > ```bash
 > # Build with sqlite-vec support (glibc)
-> docker build --build-arg BASE_IMAGE=node:22-slim -t index-server .
+> docker build --build-arg BASE_IMAGE=node:24-slim -t index-server .
 >
 > # Or via docker-compose
-> BASE_IMAGE=node:22-slim docker compose build
+> BASE_IMAGE=node:24-slim docker compose build
 > ```
 >
 > Without this, the server will silently fall back to JSON embedding storage.
@@ -164,25 +168,11 @@ Only `/api/admin/*` routes require authentication (`INDEX_SERVER_ADMIN_API_KEY`)
 ## Testing
 
 ```bash
-# All tests
+# Fast default suite
 npm test
 
-# Security-specific tests
-npm run test:security    # nmap + Docker + security headers
-npm run test:nmap        # Network security scanning (requires nmap)
-npm run test:docker      # Docker image security (requires Docker)
-
-# Performance tests
-npm run test:perf        # Latency, throughput, memory benchmarks
-
-# CRUD lifecycle tests
-npm run test:crud        # Full instruction create/read/update/delete
-
-# Dashboard tests
-npm run test:dashboard   # API endpoints, headers, TLS
-
-# Setup wizard tests
-npm run test:wizard      # Configuration generation validation
+# Heavy integration and performance tests
+npm run test:slow
 
 # Playwright E2E (requires running dashboard)
 npm run pw:test          # Full browser-based UI tests
@@ -192,16 +182,16 @@ npm run pw:test          # Full browser-based UI tests
 
 ```bash
 # Build image
-npm run docker:build
+docker compose build
 
 # Run (HTTP)
-npm run docker:run
+docker compose up -d
 
 # Run (HTTPS)
-npm run docker:run:tls
+docker compose --profile tls up -d index-server-tls
 
 # Stop
-npm run docker:stop
+docker compose --profile tls down   # stops both services
 
 # View health
 docker inspect --format='{{json .State.Health}}' index-server | jq .

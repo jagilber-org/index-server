@@ -2,14 +2,16 @@ import { registerHandler, getHandler } from '../server/registry';
 import { instructionActions } from './handlers.instructions';
 import { semanticError } from './errors';
 import { traceEnabled, emitTrace } from './tracing';
-import { lightenItems } from './handlers/instructions.shared';
+import { INVALID_ID_REASON, isCallerInstructionId, lightenItems } from './handlers/instructions.shared';
 import { getInstructionsDir, ensureLoaded, incrementUsage, listArchivedEntries, getArchivedEntry, computeActiveAndArchiveHashes } from './indexContext';
-import { mutationGatedReason } from './bootstrapGating';
+import { catalogWriteRefusal } from './mutationGate';
 import { logAudit } from './auditLog';
 import { getRuntimeConfig } from '../config/runtimeConfig';
 import { buildAfterRetrievalMeta } from './handlers.search';
 import type { InstructionEntry } from '../models/instruction';
 import { findPackageVersion } from '../utils/version';
+import { buildInstructionSearchFieldsSchema } from '../schemas/instructionSchema';
+import { getIndexDispatchParamDocs } from './toolRegistry';
 
 const VERSION = findPackageVersion(__dirname);
 
@@ -21,7 +23,8 @@ interface BatchOperation extends DispatchBase { [k: string]: unknown }
 
 const mutationMethods = new Set([
   'index_add','index_import','index_remove','index_reload','index_groom','index_repair','index_enrich','index_governanceUpdate','usage_flush',
-  'index_archive','index_restore','index_purgeArchive','index_patch'
+  'index_archive','index_restore','index_purgeArchive','index_patch',
+  'index_restoreRevision','index_pruneRevisions'
 ]);
 function isMutationEnabled(){
   const cfg = getRuntimeConfig();
@@ -69,9 +72,10 @@ registerHandler('index_dispatch', async (params: DispatchParams) => {
   const methodMap: Record<string,string> = {
     add: 'index_add', import: 'index_import', remove: 'index_remove', reload: 'index_reload', groom: 'index_groom', repair: 'index_repair', enrich: 'index_enrich', governanceHash: 'index_governanceHash', governanceUpdate: 'index_governanceUpdate', health: 'index_health', inspect: 'index_inspect', dir: 'index_dir',
     patch: 'index_patch',
-    archive: 'index_archive', restore: 'index_restore', purgeArchive: 'index_purgeArchive', listArchived: 'index_listArchived', getArchived: 'index_getArchived'
+    archive: 'index_archive', restore: 'index_restore', purgeArchive: 'index_purgeArchive', listArchived: 'index_listArchived', getArchived: 'index_getArchived',
+    restoreRevision: 'index_restoreRevision', pruneRevisions: 'index_pruneRevisions'
   };
-  const validActions = [...new Set([...Object.keys(instructionActions), ...Object.keys(methodMap), 'capabilities', 'batch', 'manifestStatus', 'manifestRefresh', 'manifestRepair'])];
+  const validActions = [...new Set([...Object.keys(instructionActions), ...Object.keys(methodMap), 'capabilities', 'batch', 'manifestStatus', 'manifestRefresh', 'manifestRepair', 'bootstrapRequest', 'bootstrapConfirm'])];
   if(traceEnabled(1)){
     try {
       const dir = getInstructionsDir();
@@ -99,7 +103,9 @@ registerHandler('index_dispatch', async (params: DispatchParams) => {
   // Capability listing
   if(action === 'capabilities'){
   try { if(getRuntimeConfig().logging.verbose) process.stderr.write('[dispatcher] capabilities invoked\n'); } catch { /* ignore */ }
-  return { version: VERSION, supportedActions: validActions, mutationEnabled: isMutationEnabled() };
+  // #687: the detail tools/list no longer carries (the full fields schema and
+  // the index_dispatch param descriptions) is served here, on demand.
+  return { version: VERSION, supportedActions: validActions, mutationEnabled: isMutationEnabled(), searchFields: buildInstructionSearchFieldsSchema(), actionParams: getIndexDispatchParamDocs() };
   }
 
   // Batch execution
@@ -139,6 +145,8 @@ registerHandler('index_dispatch', async (params: DispatchParams) => {
     if(action === 'get'){
       const id = (params as { id?: unknown }).id;
       if(typeof id === 'string' && id.trim()){
+        // The archive lookups read <dir>/.archive/<id>.json on the JSON backend.
+        if((onlyArchived || includeArchived) && !isCallerInstructionId(id)) return { error: 'invalid_params', reason: INVALID_ID_REASON, action };
         if(onlyArchived){
           const archived = getArchivedEntry(id);
           if(archived) return { item: { ...archived, archived: true }, _meta: buildAfterRetrievalMeta() };
@@ -219,9 +227,9 @@ registerHandler('index_dispatch', async (params: DispatchParams) => {
         finalR = { ...robj, includeArchived: true };
       }
     }
-    // Auto-track scope (issue #418): record retrievals for query (top-3 results)
-    // and explicit-id export. Search auto-tracks in handlers.search.ts; get is
-    // handled above. List/listScoped remain untracked (browse, not retrieval).
+    // Auto-track scope (issue #418): query's top-3 results are impressions
+    // (#679); an explicit-id export is a retrieval. Search auto-tracks in
+    // handlers.search.ts; get is handled above. List/listScoped stay untracked.
     if(autoTrack && finalR && typeof finalR === 'object' && !(finalR as { error?: unknown }).error){
       try {
         if(action === 'query'){
@@ -229,7 +237,7 @@ registerHandler('index_dispatch', async (params: DispatchParams) => {
           if(Array.isArray(items)){
             for(const it of items.slice(0, 3)){
               const id = it?.id;
-              if(typeof id === 'string' && id) { try { incrementUsage(id, { action: 'query', kind: 'retrieved' }); } catch { /* fire-and-forget */ } }
+              if(typeof id === 'string' && id) { try { incrementUsage(id, { action: 'query', kind: 'impression' }); } catch { /* fire-and-forget */ } }
             }
           }
         } else if(action === 'export'){
@@ -248,6 +256,19 @@ registerHandler('index_dispatch', async (params: DispatchParams) => {
     return finalR;
   }
 
+  // First-write confirmation through the one tool every client lists (#867).
+  // The `bootstrap` tool is extended tier, so on a default install an agent
+  // refused with bootstrap_confirmation_required could not see it.
+  if(action === 'bootstrapRequest' || action === 'bootstrapConfirm'){
+    const bHandler = getHandler('bootstrap');
+    if(!bHandler) semanticError(-32601, 'bootstrap handler not found', { action });
+    const p = params as { rationale?: unknown; token?: unknown };
+    const args = action === 'bootstrapRequest'
+      ? { action: 'request', ...(typeof p.rationale === 'string' ? { rationale: p.rationale } : {}) }
+      : { action: 'confirm', token: typeof p.token === 'string' ? p.token : '' };
+    return await Promise.resolve(bHandler!(args));
+  }
+
   // Manifest actions (002 Phase 2b consolidation)
   if(action === 'manifestStatus' || action === 'manifestRefresh' || action === 'manifestRepair'){
     if(action !== 'manifestStatus'){
@@ -257,8 +278,8 @@ registerHandler('index_dispatch', async (params: DispatchParams) => {
       // MUTATION set; manifestStatus is a read and stays open.
       const mTarget = action === 'manifestRefresh' ? 'manifest_refresh' : 'manifest_repair';
       if(!isMutationEnabled()) return mutationDisabledEnvelope(action, mTarget);
-      const gated = mutationGatedReason();
-      if(gated) return { error:'mutation_blocked', reason: gated, target: action, bootstrap: true };
+      const refusal = catalogWriteRefusal(mTarget, { action });
+      if(refusal) return refusal;
     }
     const mName = action === 'manifestStatus' ? 'manifest_status' : action === 'manifestRefresh' ? 'manifest_refresh' : 'manifest_repair';
     const mHandler = getHandler(mName);
@@ -315,11 +336,13 @@ registerHandler('index_dispatch', async (params: DispatchParams) => {
   // ever reach a handler, so the flag has no remaining purpose (CQ-5).
   const hStart = timing? Date.now():0;
   // Gating: block mutation targets if bootstrap confirmation required or reference mode active.
-  if(mutationMethods.has(target)){
-    const gated = mutationGatedReason();
-    if(gated){
-      return { error:'mutation_blocked', reason: gated, target: action, bootstrap: true };
-    }
+  // #867: the same predicate and envelope as the central gate in
+  // registerHandler (mutationGate.catalogWriteRefusal), so a direct call and a
+  // dispatched call get the same answer. index_reload and usage_flush are not
+  // catalog writes and are no longer gated here.
+  {
+    const refusal = catalogWriteRefusal(target, { action });
+    if(refusal) return refusal;
   }
   const out = await Promise.resolve(handler(rest));
   if(traceEnabled(1)){

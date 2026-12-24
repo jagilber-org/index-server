@@ -30,7 +30,7 @@
             const warningBackups = backups.filter(function(b){ return b.warnings && b.warnings.length > 0; });
             sel.innerHTML = backups.map(function(b) {
                 var warnTag = (b.warnings && b.warnings.length > 0) ? ' ⚠️' : '';
-                var label = b.id + '  •  ' + b.instructionCount + ' files  •  ' + (b.schemaVersion || 'schema?') + '  •  ' + new Date(b.createdAt).toLocaleString() + warnTag;
+                var label = [b.id, b.instructionCount + (b.instructionCount === 1 ? ' entry' : ' entries'), b.schemaVersion ? 'schema ' + b.schemaVersion : null, new Date(b.createdAt).toLocaleString()].filter(Boolean).join('  •  ') + warnTag;
                 return '<option value="' + b.id + '">' + label + '</option>';
             }).join('');
             if (meta) {
@@ -135,7 +135,7 @@
 
     function displayMaintenanceStatus(maintenance) {
         let html = `
-            <div style="margin-top:12px; font-weight:600; font-size:13px;">index Normalization</div>
+            <div style="margin-top:12px; font-weight:600; font-size:13px;">Index normalization</div>
             <div style="margin-top:6px; display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
               <button class="action-btn" id="normalize-dryrun-btn" style="padding:4px 10px; font-size:11px;">Dry Run Normalize</button>
               <button class="action-btn warning" id="normalize-apply-btn" style="padding:4px 10px; font-size:11px;">Apply Normalize</button>
@@ -148,10 +148,10 @@
             </div>
             <div style="margin-top:10px; font-weight:600; font-size:13px;">Backups</div>
                             <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-top:4px;">
-                                <button class="action-btn" style="padding:4px 8px; font-size:11px;" onclick="selectLatestBackup()">Select Latest</button>
-                                <button class="action-btn danger" style="padding:4px 8px; font-size:11px;" onclick="deleteSelectedBackup()">Delete Selected</button>
-                                <button class="action-btn warning" style="padding:4px 8px; font-size:11px;" onclick="promptPruneBackups()">Prune…</button>
-                                <input id="backup-search" type="text" placeholder="Filter (id / schema)" oninput="filterBackupRows()" style="flex:1; min-width:160px; padding:4px 6px; background:#1f2228; border:1px solid #2c3038; border-radius:4px; color:#d0d4d8; font-size:12px;" />
+                                <button class="action-btn" style="padding:4px 8px; font-size:11px;" data-backup-action="select-latest">Select Latest</button>
+                                <button class="action-btn danger" style="padding:4px 8px; font-size:11px;" data-backup-action="delete-selected">Delete Selected</button>
+                                <button class="action-btn warning" style="padding:4px 8px; font-size:11px;" data-backup-action="prune">Prune…</button>
+                                <input id="backup-search" type="text" aria-label="Filter backups" placeholder="Filter (id / schema)" style="flex:1; min-width:160px; padding:4px 6px; background:#1f2228; border:1px solid #2c3038; border-radius:4px; color:#d0d4d8; font-size:12px;" />
                                 <span id="backup-filter-count" style="font-size:11px; opacity:.65;"></span>
                             </div>
                             <div id="backup-list-full" style="margin-top:6px; font-size:12px; line-height:1.25; max-height:260px; overflow:auto; border:1px solid #2c3038; border-radius:4px; padding:6px; background:#1f2228;">
@@ -211,20 +211,22 @@
                     while(v >= 1024 && u < units.length-1){ v/=1024; u++; }
                     return v.toFixed(v>=100||u===0?0:1)+' '+units[u];
                 };
-                let table = '<table id="backup-table" style="width:100%; border-collapse:collapse; font-size:11px;">';
-                table += '<thead><tr style="text-align:left; background:#1f2228;"><th style="padding:4px;">ID</th><th style="padding:4px;">Created</th><th style="padding:4px;">Files</th><th style="padding:4px;">Size</th><th style="padding:4px;">Schema</th></tr></thead><tbody>';
+                // #867: long backup ids wrap, so Size and Schema stay inside the card at 1440 px;
+                // the wrapper scrolls rather than clips if a column still does not fit.
+                let table = '<div class="backup-table-wrap" style="overflow-x:auto;"><table id="backup-table" style="width:100%; border-collapse:collapse; font-size:11px;">';
+                table += '<thead><tr style="text-align:left; background:#1f2228;"><th style="padding:4px;">ID</th><th style="padding:4px;">Created</th><th style="padding:4px;">Entries</th><th style="padding:4px;">Size</th><th style="padding:4px;">Schema</th></tr></thead><tbody>';
                 backups.forEach(b => {
                     const created = b.createdAt ? new Date(b.createdAt).toLocaleString() : '—';
                     table += `<tr data-backup-id="${b.id}" style="cursor:pointer; border-top:1px solid #2c3038;">
-                        <td style="padding:4px; white-space:nowrap;">${b.id}</td>
+                        <td style="padding:4px; overflow-wrap:anywhere; word-break:break-word;">${b.id}</td>
                         <td style="padding:4px; white-space:nowrap;">${created}</td>
                         <td style="padding:4px;">${b.instructionCount ?? 0}</td>
-                        <td style="padding:4px;">${fmtSize(b.sizeBytes||0)}</td>
+                        <td style="padding:4px; white-space:nowrap;">${fmtSize(b.sizeBytes||0)}</td>
                         <td style="padding:4px;">${b.schemaVersion || '—'}</td>
                     </tr>`;
                 });
-                table += '</tbody></table>';
-                table += '<div style="margin-top:4px; opacity:0.55;">Click a row to select it for restore. Use filter box to narrow results.</div>';
+                table += '</tbody></table></div>';
+                table += '<div style="margin-top:4px; color:var(--admin-text-dim);">Click a row to select it for restore. Use filter box to narrow results.</div>';
                 container.innerHTML = table;
                 container.querySelectorAll('tr[data-backup-id]').forEach(row => {
                     row.addEventListener('click', () => {
@@ -437,7 +439,7 @@
         }
     }
 
-    // Signal Groom: apply usage signals to instruction priority/requirement
+    // Signal Groom: run groom and show outdated-signal recommendations (#680: signals no longer mutate entries)
     async function runSignalGroom(dryRun) {
         const statusEl = document.getElementById('signal-groom-status');
         if (statusEl) statusEl.innerHTML = '<span style="opacity:.7;">Running groom' + (dryRun ? ' (dry run)' : '') + '...</span>';
@@ -451,16 +453,64 @@
             if (!res.ok) throw new Error(data.error || data.message || 'Groom failed');
             const result = data.result || data;
             const parts = [];
-            if (result.signalApplied != null) parts.push('Signals applied: ' + result.signalApplied);
+            var recs = Array.isArray(result.recommendations) ? result.recommendations : [];
+            parts.push('Outdated-signal recommendations: ' + recs.length);
             if (result.repairedHashes) parts.push('Hashes repaired: ' + result.repairedHashes);
             if (result.normalizedCategories) parts.push('Categories normalized: ' + result.normalizedCategories);
             if (result.filesRewritten) parts.push('Files rewritten: ' + result.filesRewritten);
             if (result.dryRun) parts.push('(dry run - no changes written)');
-            if (statusEl) statusEl.innerHTML = '<span style="color:#73bf69;">' + (parts.join(' | ') || 'Done') + '</span>';
+            if (statusEl) {
+                statusEl.innerHTML = '<span style="color:#73bf69;">' + (parts.join(' | ') || 'Done') + '</span>';
+                if (recs.length) {
+                    var list = document.createElement('div');
+                    list.className = 'mt-sm';
+                    list.textContent = 'Review: ' + recs.map(function (r) { return r.id + ' (' + r.count + ')'; }).join(', ');
+                    statusEl.appendChild(list);
+                }
+            }
         } catch (e) {
             if (statusEl) statusEl.innerHTML = '<span style="color:#f2495c;">Error: ' + (e.message || e) + '</span>';
         }
     }
+
+    // D-S2: Run Groom rewrites catalog entries, so it asks first. Its inline
+    // handler was an if(confirm(...)) expression the CSP-safe dispatcher refused,
+    // so the button did nothing. The backup list Refresh button had no handler.
+    var GROOM_CONFIRM = 'Run groom now? It rewrites catalog entries: normalizes categories and repairs body hashes. Use Dry Run first to preview what would change.';
+    function confirmAndRunGroom() {
+        if (typeof window.confirm !== 'function' || !window.confirm(GROOM_CONFIRM)) return;
+        return runSignalGroom(false);
+    }
+    function wireMaintenanceControls() {
+        var run = document.getElementById('btn-run-groom');
+        if (run && !run.__groomWired) {
+            run.addEventListener('click', confirmAndRunGroom);
+            Object.defineProperty(run, '__groomWired', { value: true });
+        }
+        var control = document.getElementById('maintenance-control');
+        if (control && !control.__backupToolbarWired) {
+            // The backup toolbar is re-rendered with the status; delegate from the card.
+            control.addEventListener('click', function(ev){
+                var el = ev.target instanceof Element ? ev.target.closest('[data-backup-action]') : null;
+                if (!el) return;
+                var action = el.getAttribute('data-backup-action');
+                if (action === 'select-latest') window.selectLatestBackup();
+                else if (action === 'delete-selected') window.deleteSelectedBackup();
+                else if (action === 'prune') window.promptPruneBackups();
+            });
+            control.addEventListener('input', function(ev){
+                if (ev.target && ev.target.id === 'backup-search') window.filterBackupRows();
+            });
+            Object.defineProperty(control, '__backupToolbarWired', { value: true });
+        }
+        var refresh = document.getElementById('btn-refresh-backups');
+        if (refresh && !refresh.__wired) {
+            refresh.addEventListener('click', function(){ loadBackups(); });
+            Object.defineProperty(refresh, '__wired', { value: true });
+        }
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wireMaintenanceControls);
+    else wireMaintenanceControls();
 
     // Expose to global for staged migration
     window.loadBackups = loadBackups;

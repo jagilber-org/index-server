@@ -10,10 +10,85 @@ import { Router } from 'express';
 import { dashboardAdminAuth } from './adminAuth.js';
 import { getRuntimeConfig } from '../../../config/runtimeConfig.js';
 import { DatabaseSync } from 'node:sqlite';
-import { migrateJsonToSqlite, migrateSqliteToJson } from '../../../services/storage/migrationEngine.js';
-import { PRAGMAS, INSTRUCTIONS_DDL, FTS5_DDL } from '../../../services/storage/sqliteSchema.js';
+import { migrateSqliteToJson } from '../../../services/storage/migrationEngine.js';
+import { importJsonOnce } from '../../../services/storage/jsonImportOnce.js';
+import { catalogReadiness, describeReadiness, isCatalogReady, withCatalogPreparationLock, CATALOG_LOCK_BUSY_MESSAGE } from '../../../services/storage/catalogPreparation.js';
+import { PreparationLock } from '../../../services/storage/preparationLock.js';
+import { preparationLockPath, preUpgradeInputs } from '../../../services/storage/preUpgradeSnapshot.js';
+import { SqliteStore } from '../../../services/storage/sqliteStore.js';
+import { invalidate, touchIndexVersion } from '../../../services/indexContext.js';
+import { snapshotSqliteCatalog } from '../../../services/autoBackup.js';
+import { restoreSqliteCatalog, CatalogBusyError } from '../../../services/storage/sqliteRestore.js';
+import { uniqueBackupPath } from '../../../services/backupNames.js';
+import { scheduleEmbeddingComputeAfterImport } from '../../../services/embeddingTrigger.js';
 import fs from 'fs';
 import path from 'path';
+
+/**
+ * PRAGMAs the SQL console may run: reads only (#867 item 8). A PRAGMA with "="
+ * sets something, and wal_checkpoint, optimize, incremental_vacuum and the like
+ * act on files, so neither is offered even though the read-only connection
+ * would refuse most of them.
+ */
+const READ_PRAGMAS = new Set([
+  'table_info', 'table_xinfo', 'table_list', 'index_list', 'index_info', 'index_xinfo', 'foreign_key_list',
+  'foreign_key_check', 'integrity_check', 'quick_check', 'database_list', 'collation_list', 'function_list',
+  'module_list', 'pragma_list', 'compile_options', 'user_version', 'schema_version', 'application_id',
+  'journal_mode', 'page_size', 'page_count', 'freelist_count', 'encoding', 'foreign_keys', 'auto_vacuum',
+  'cache_size', 'synchronous', 'wal_autocheckpoint', 'busy_timeout', 'data_version',
+]);
+
+/** Strip leading whitespace and SQL comments so the first keyword can be read. */
+function leadingKeywordText(sql: string): string {
+  let t = sql;
+  for (;;) {
+    const next = t.replace(/^\s+/, '').replace(/^--[^\n]*(\n|$)/, '').replace(/^\/\*[\s\S]*?\*\//, '');
+    if (next === t) return t;
+    t = next;
+  }
+}
+
+/**
+ * Why the console refuses this text, or null. A first filter for clear errors
+ * only: the enforcement is the connection (read-only file handle plus
+ * query_only), which refuses any write whatever the text says.
+ */
+export function consoleRefusal(sql: string): string | null {
+  const head = leadingKeywordText(sql);
+  const kw = (/^[A-Za-z]+/.exec(head)?.[0] ?? '').toUpperCase();
+  if (!['SELECT', 'WITH', 'VALUES', 'EXPLAIN', 'PRAGMA'].includes(kw)) return 'Only SELECT, WITH ... SELECT, VALUES, EXPLAIN and read-only PRAGMA statements are allowed';
+  if (kw === 'PRAGMA') {
+    const m = /^PRAGMA\s+(?:"?\w+"?\s*\.\s*)?"?(\w+)"?\s*(=)?/i.exec(head);
+    if (!m || m[2] || !READ_PRAGMAS.has(m[1].toLowerCase())) return 'Only read-only PRAGMAs are allowed (no "=", no checkpoint, optimize or vacuum)';
+  }
+  if (/;\s*\S/.test(head.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, ''))) return 'Multi-statement queries are not allowed';
+  return null;
+}
+
+/**
+ * VDBE opcodes that write, or act on files: if the compiled program of a
+ * statement contains one, the console refuses it. Measured (#867 item 8): a
+ * read-only handle plus query_only still let "VACUUM INTO '<new file>'" create
+ * a full copy of the catalog, so the connection alone is not enough.
+ */
+const WRITE_OPCODES = new Set([
+  'OpenWrite', 'Insert', 'IdxInsert', 'Delete', 'IdxDelete', 'Clear', 'Destroy', 'CreateBtree', 'Vacuum', 'IncrVacuum',
+  'ParseSchema', 'SetCookie', 'JournalMode', 'Checkpoint', 'DropTable', 'DropIndex', 'DropTrigger', 'VUpdate', 'Program',
+]);
+
+/**
+ * Compile the statement with EXPLAIN (which never runs it) and report the first
+ * opcode that would write or touch files, including a write transaction.
+ * @returns the offending opcode, or null for a read-only program.
+ */
+export function consoleWriteOpcode(db: DatabaseSync, sql: string): string | null {
+  const program = db.prepare(`EXPLAIN ${sql}`).all() as Array<{ opcode: string; p2: number }>;
+  for (const op of program) {
+    if (WRITE_OPCODES.has(op.opcode)) return op.opcode;
+    if (op.opcode === 'Transaction' && Number(op.p2) !== 0) return 'Transaction(write)';
+  }
+  return null;
+}
 
 function getSqlitePath(): string {
   return getRuntimeConfig().storage?.sqlitePath ?? '';
@@ -23,6 +98,23 @@ function assertSqliteActive(): void {
   if ((getRuntimeConfig().storage?.backend ?? 'json') !== 'sqlite') {
     throw Object.assign(new Error('SQLite backend not active'), { statusCode: 400 });
   }
+}
+
+function sqliteTables(db: DatabaseSync): Set<string> {
+  return new Set((db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(r => r.name));
+}
+
+/**
+ * WHERE clause for usage rows nothing can bring back (#867): the id is not
+ * active, not archived, and has no kept revision (restoreRevision recreates a
+ * removed id from one). Tables an older DB lacks are left out.
+ */
+function usageOrphanWhere(tables: Set<string>): string {
+  return ['instructions', 'instructions_archive']
+    .filter(t => tables.has(t))
+    .map(t => `instruction_id NOT IN (SELECT id FROM ${t})`)
+    .concat(tables.has('instruction_revisions') ? ['instruction_id NOT IN (SELECT instruction_id FROM instruction_revisions)'] : [])
+    .join(' AND ') || '0';
 }
 
 function getBackupsDir(): string {
@@ -38,7 +130,8 @@ export function createSqliteRoutes(): Router {
       const config = getRuntimeConfig();
       const backend = config.storage?.backend ?? 'json';
       const sqlitePath = config.storage?.sqlitePath ?? '';
-      const walEnabled = config.storage?.sqliteWal ?? true;
+      // Reported from the database's journal mode below, not from INDEX_SERVER_SQLITE_WAL, which nothing applies (#867 item 6).
+      let walEnabled = false;
 
       if (backend !== 'sqlite') {
         return res.json({
@@ -72,7 +165,9 @@ export function createSqliteRoutes(): Router {
         const db = new DatabaseSync(sqlitePath, { readOnly: true });
         try {
           // Count rows in key tables
-          for (const table of ['instructions', 'messages', 'usage', 'metadata']) {
+          // No 'messages': messaging keeps its own store, so that table is never written (#867 item 4).
+          // Archived entries and kept revisions too, so Reset can name everything it deletes (#867 round 3).
+          for (const table of ['instructions', 'instructions_archive', 'instruction_revisions', 'usage', 'metadata']) {
             try {
               const row = db.prepare(`SELECT COUNT(*) as cnt FROM ${table}`).get() as Record<string, unknown>;
               tableStats[table] = (row?.cnt as number) ?? 0;
@@ -82,6 +177,7 @@ export function createSqliteRoutes(): Router {
           try {
             const jm = db.prepare('PRAGMA journal_mode').get() as Record<string, unknown>;
             pragmas.journalMode = jm?.journal_mode ?? 'unknown';
+            walEnabled = String(pragmas.journalMode).toLowerCase() === 'wal';
           } catch { /* ignore */ }
           try {
             const ps = db.prepare('PRAGMA page_size').get() as Record<string, unknown>;
@@ -128,26 +224,23 @@ export function createSqliteRoutes(): Router {
         return res.status(400).json({ success: false, error: 'Missing "sql" field in request body' });
       }
 
-      // Safety: only allow SELECT and PRAGMA
-      const trimmed = sql.trim().toUpperCase();
-      if (!trimmed.startsWith('SELECT') && !trimmed.startsWith('PRAGMA') && !trimmed.startsWith('EXPLAIN')) {
-        return res.status(403).json({
-          success: false,
-          error: 'Only SELECT, PRAGMA, and EXPLAIN queries are allowed',
-        });
-      }
-
-      // Reject multi-statement queries and enforce length limit
       if (sql.length > 10000) {
         return res.status(400).json({ success: false, error: 'Query exceeds maximum length (10000 chars)' });
       }
-      if (/;\s*\S/.test(sql)) {
-        return res.status(403).json({ success: false, error: 'Multi-statement queries are not allowed' });
-      }
+      const refusal = consoleRefusal(sql);
+      if (refusal) return res.status(403).json({ success: false, error: refusal });
 
+      // Enforcement (#867 item 8): a read-only file handle, and query_only so the
+      // connection refuses writes to temp and attached databases as well.
+      // Extension loading stays at node:sqlite's default (off).
       const sqlitePath = getSqlitePath();
       const db = new DatabaseSync(sqlitePath, { readOnly: true });
       try {
+        db.exec('PRAGMA query_only = ON');
+        // EXPLAIN text is a plan, never executed; anything else is checked by what it compiles to.
+        const isExplain = /^EXPLAIN\b/i.test(leadingKeywordText(sql));
+        const writeOp = isExplain ? null : consoleWriteOpcode(db, sql);
+        if (writeOp) return res.status(403).json({ success: false, error: `Refused: the statement would write (${writeOp}). The console is read-only.` });
         const rows = db.prepare(sql).all();
         const columns = rows.length > 0 ? Object.keys(rows[0] as object) : [];
         return res.json({
@@ -235,19 +328,11 @@ export function createSqliteRoutes(): Router {
       const backupsRoot = getBackupsDir();
       fs.mkdirSync(backupsRoot, { recursive: true });
 
-      const stamp = new Date().toISOString().replace(/[:.]/g, '').replace('T', '-').slice(0, 15);
-      const backupDir = path.join(backupsRoot, `manual-backup-${stamp}`);
-      fs.mkdirSync(backupDir, { recursive: true });
+      const backupDir = uniqueBackupPath(backupsRoot, 'manual-backup-'); // #765: never over an earlier one
 
-      // Checkpoint WAL before backup for consistency
-      try {
-        const db = new DatabaseSync(sqlitePath);
-        try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } finally { db.close(); }
-      } catch { /* best-effort checkpoint */ }
-
-      fs.copyFileSync(sqlitePath, path.join(backupDir, 'index.db'));
-      if (fs.existsSync(sqlitePath + '-wal')) fs.copyFileSync(sqlitePath + '-wal', path.join(backupDir, 'index.db-wal'));
-      if (fs.existsSync(sqlitePath + '-shm')) fs.copyFileSync(sqlitePath + '-shm', path.join(backupDir, 'index.db-shm'));
+      // #686: consistent single-file snapshots (VACUUM INTO), not a checkpoint
+      // plus raw copies of a live DB; embeddings.db too when present.
+      snapshotSqliteCatalog(backupDir);
 
       const backupSize = fs.statSync(path.join(backupDir, 'index.db')).size;
       return res.json({ success: true, message: 'Backup created', backupDir, backupSize });
@@ -284,8 +369,13 @@ export function createSqliteRoutes(): Router {
     }
   });
 
-  /** POST /sqlite/restore — Restore from a named backup */
-  router.post('/sqlite/restore', dashboardAdminAuth, (req, res) => { // lgtm[js/missing-rate-limiting] — parent router applies rate-limit
+  /**
+   * POST /sqlite/restore — Restore from a named backup. #759: through the
+   * shared primitive (storage/sqliteRestore.ts): staged, snapshot safety copy,
+   * revision high-water carried forward, a new index_version, one page-level
+   * publish that every open handle sees. Never a copy over the live file.
+   */
+  router.post('/sqlite/restore', dashboardAdminAuth, async (req, res) => { // lgtm[js/missing-rate-limiting] — parent router applies rate-limit
     try {
       assertSqliteActive();
       const { backupName } = req.body as { backupName?: string };
@@ -299,98 +389,108 @@ export function createSqliteRoutes(): Router {
       }
 
       const backupsRoot = getBackupsDir();
-      const backupDir = path.join(backupsRoot, backupName);
-      const backupDb = path.join(backupDir, 'index.db');
+      const backupDb = path.join(backupsRoot, backupName, 'index.db');
 
       if (!fs.existsSync(backupDb)) {
         return res.status(404).json({ success: false, error: 'Backup not found: ' + backupName });
       }
 
-      const sqlitePath = getSqlitePath();
-
-      // Auto-backup current DB before overwriting
-      if (fs.existsSync(sqlitePath)) {
-        const stamp = new Date().toISOString().replace(/[:.]/g, '').replace('T', '-').slice(0, 15);
-        const preRestoreDir = path.join(backupsRoot, `pre-restore-${stamp}`);
-        fs.mkdirSync(preRestoreDir, { recursive: true });
-        fs.copyFileSync(sqlitePath, path.join(preRestoreDir, 'index.db'));
-        if (fs.existsSync(sqlitePath + '-wal')) fs.copyFileSync(sqlitePath + '-wal', path.join(preRestoreDir, 'index.db-wal'));
-        if (fs.existsSync(sqlitePath + '-shm')) fs.copyFileSync(sqlitePath + '-shm', path.join(preRestoreDir, 'index.db-shm'));
-      }
-
-      // Restore: copy backup files over current DB
-      fs.copyFileSync(backupDb, sqlitePath);
-      const walFile = path.join(backupDir, 'index.db-wal');
-      const shmFile = path.join(backupDir, 'index.db-shm');
-      if (fs.existsSync(walFile)) {
-        fs.copyFileSync(walFile, sqlitePath + '-wal');
-      } else {
-        // Remove stale WAL/SHM from previous DB
-        try { fs.unlinkSync(sqlitePath + '-wal'); } catch { /* ok */ }
-      }
-      if (fs.existsSync(shmFile)) {
-        fs.copyFileSync(shmFile, sqlitePath + '-shm');
-      } else {
-        try { fs.unlinkSync(sqlitePath + '-shm'); } catch { /* ok */ }
-      }
-
-      return res.json({ success: true, message: 'Restored from ' + backupName });
+      // #867 round 4 (R3-1): under the catalog's preparation lock, so no other process imports into it meanwhile.
+      const locked = await withCatalogPreparationLock(() => restoreSqliteCatalog({
+        livePath: getSqlitePath(),
+        sourcePath: backupDb,
+        safetyPath: path.join(uniqueBackupPath(backupsRoot, 'pre-restore-'), 'index.db'), // #765: never over an earlier safety copy
+        stagingDir: backupsRoot,
+        auditAction: 'sqlite/restore',
+        auditIds: [backupName],
+      }));
+      if (locked.busy) return res.status(503).set('Retry-After', '2').json({ success: false, error: CATALOG_LOCK_BUSY_MESSAGE });
+      const result = locked.value;
+      // #760: embeddings.db is never restored (a backup may have none, its snapshot pruned): re-embed the restored catalog.
+      try { scheduleEmbeddingComputeAfterImport(`restore:${backupName}`); } catch { /* never block restore */ }
+      return res.json({ success: true, message: 'Restored from ' + backupName, preRestoreSnapshot: result.preRestoreSnapshot, idsCarried: result.idsCarried });
     } catch (err) {
-      const code = (err as { statusCode?: number }).statusCode ?? 500;
+      const code = err instanceof CatalogBusyError ? 503 : (err as { statusCode?: number }).statusCode ?? 500;
       return res.status(code).json({ success: false, error: (err as Error).message });
     }
   });
 
   // ── Reset / Migrate ───────────────────────────────────────────────────
 
-  /** POST /sqlite/reset — Drop all tables and reinitialize schema */
-  router.post('/sqlite/reset', dashboardAdminAuth, (_req, res) => { // lgtm[js/missing-rate-limiting] — parent router applies rate-limit
+  /**
+   * POST /sqlite/reset — Empty the catalog. #759 (R5): a restore from an empty
+   * catalog through the same primitive, so the revision high-water records are
+   * kept (a re-added id never reuses a revision number) and every reader sees it.
+   */
+  router.post('/sqlite/reset', dashboardAdminAuth, async (_req, res) => { // lgtm[js/missing-rate-limiting] — parent router applies rate-limit
     try {
       assertSqliteActive();
-      const sqlitePath = getSqlitePath();
-
-      // Auto-backup before reset
-      if (fs.existsSync(sqlitePath)) {
-        const backupsRoot = getBackupsDir();
-        fs.mkdirSync(backupsRoot, { recursive: true });
-        const stamp = new Date().toISOString().replace(/[:.]/g, '').replace('T', '-').slice(0, 15);
-        const preResetDir = path.join(backupsRoot, `pre-reset-${stamp}`);
-        fs.mkdirSync(preResetDir, { recursive: true });
-        fs.copyFileSync(sqlitePath, path.join(preResetDir, 'index.db'));
-      }
-
-      // Delete the DB file and WAL/SHM — fresh start
-      try { fs.unlinkSync(sqlitePath); } catch { /* ok */ }
-      try { fs.unlinkSync(sqlitePath + '-wal'); } catch { /* ok */ }
-      try { fs.unlinkSync(sqlitePath + '-shm'); } catch { /* ok */ }
-
-      // Reinitialize schema
-      const db = new DatabaseSync(sqlitePath);
-      try {
-        db.exec(PRAGMAS);
-        db.exec(INSTRUCTIONS_DDL);
-        try { db.exec(FTS5_DDL); } catch { /* FTS5 may already exist */ }
-        return res.json({ success: true, message: 'Database reset — schema reinitialized' });
-      } finally {
-        db.close();
-      }
+      const backupsRoot = getBackupsDir();
+      const locked = await withCatalogPreparationLock(() => restoreSqliteCatalog({ // #867 round 4 (R3-1), as /sqlite/restore
+        livePath: getSqlitePath(),
+        sourcePath: null,
+        safetyPath: path.join(uniqueBackupPath(backupsRoot, 'pre-reset-'), 'index.db'), // #765: never over an earlier safety copy
+        stagingDir: backupsRoot,
+        auditAction: 'sqlite/reset',
+      }));
+      if (locked.busy) return res.status(503).set('Retry-After', '2').json({ success: false, error: CATALOG_LOCK_BUSY_MESSAGE });
+      const result = locked.value;
+      return res.json({ success: true, message: 'Database reset — schema reinitialized, revision high-water records kept', preResetSnapshot: result.preRestoreSnapshot, idsCarried: result.idsCarried });
     } catch (err) {
-      const code = (err as { statusCode?: number }).statusCode ?? 500;
+      const code = err instanceof CatalogBusyError ? 503 : (err as { statusCode?: number }).statusCode ?? 500;
       return res.status(code).json({ success: false, error: (err as Error).message });
     }
   });
 
-  /** POST /sqlite/migrate — Migrate instructions from JSON files to SQLite */
+  /**
+   * POST /sqlite/migrate — the one-time JSON -> SQLite import, on demand.
+   *
+   * #867 S2: this is the same governed import the server runs at start
+   * (jsonImportOnce): into an empty, unmarked DB, once. It used to run a full
+   * INSERT OR REPLACE migration on every call, so after the import a second
+   * call wrote stale JSON over SQLite: an edit reverted, a removed entry came
+   * back, an archived one became active beside its archive row, all with
+   * `success: true`. Any DB that already holds the catalog is now refused
+   * with 409; index_import brings chosen files in deliberately. Kept rather
+   * than removed for INDEX_SERVER_SQLITE_MIGRATE_ON_START=0 deployments,
+   * whose only import path it is.
+   */
   router.post('/sqlite/migrate', dashboardAdminAuth, async (_req, res) => {
     try {
       assertSqliteActive();
       const instrDir = getRuntimeConfig().index.baseDir;
       const sqlitePath = getSqlitePath();
-      const result = await migrateJsonToSqlite(instrDir, sqlitePath);
+      // #867 round 3 (review L3): under the catalog's preparation lock, never waiting for it:
+      // another process preparing or importing this catalog is a 503 to retry, at once.
+      if (!isCatalogReady()) return res.status(503).set('Retry-After', '2').json({ success: false, error: describeReadiness(catalogReadiness()) });
+      const lock = PreparationLock.tryAcquire(preparationLockPath({ ...preUpgradeInputs(), instructionsDir: instrDir, sqlitePath, backend: 'sqlite' }));
+      if (!lock) return res.status(503).set('Retry-After', '2').json({ success: false, error: 'Another index-server process is preparing or importing this catalog now. Nothing was changed. Retry in a few seconds.' });
+      let outcome: ReturnType<typeof importJsonOnce>;
+      try {
+        const store = new SqliteStore(sqlitePath);
+        try { outcome = importJsonOnce(store, instrDir, sqlitePath); } finally { store.close(); }
+      } finally { lock.release(); }
+      if (!outcome.result) {
+        const why = outcome.claim === 'adopted'
+          ? 'The SQLite catalog already holds entries, so it is the source of truth'
+          : 'The JSON catalog was already imported into SQLite';
+        return res.status(409).json({
+          success: false,
+          error: `${why}; nothing was changed. To bring specific JSON files in, use index_import.`,
+          claim: outcome.claim,
+          ...(outcome.drift ? { drift: outcome.drift } : {}),
+        });
+      }
+      const result = outcome.result;
+      touchIndexVersion();
+      invalidate();
       return res.json({
         success: true,
         message: `Migrated ${result.migrated} instructions`,
         migrated: result.migrated,
+        archivedMigrated: result.archivedMigrated,
+        // Files the JSON runtime does not serve, so they were not migrated (#775).
+        skipped: result.skipped,
         errors: result.errors,
       });
     } catch (err) {
@@ -406,14 +506,19 @@ export function createSqliteRoutes(): Router {
       const instrDir = getRuntimeConfig().index.baseDir;
       const sqlitePath = getSqlitePath();
       const result = await migrateSqliteToJson(sqlitePath, instrDir);
+      const entries = (k: number, what: string) => `${k} ${what}${k === 1 ? 'entry' : 'entries'}`;
       return res.json({
         success: true,
-        message: `Exported ${result.exported} instructions to JSON`,
+        message: `Exported ${entries(result.exported, '')} and ${entries(result.archivedExported, 'archived ')} to JSON`,
         exported: result.exported,
+        archivedExported: result.archivedExported,
         errors: result.errors,
       });
     } catch (err) {
-      const code = (err as { statusCode?: number }).statusCode ?? 500;
+      // The engine refuses a folder holding ids SQLite does not have, before
+      // writing anything: a refusal the operator can act on, not a server fault.
+      const refused = /^Export refused:/.test((err as Error).message);
+      const code = refused ? 409 : (err as { statusCode?: number }).statusCode ?? 500;
       return res.status(code).json({ success: false, error: (err as Error).message });
     }
   });
@@ -482,7 +587,19 @@ export function createSqliteRoutes(): Router {
 
   // ── Grooming ──────────────────────────────────────────────────────────
 
-  /** POST /sqlite/groom — Clean up orphans, stale data, run optimizations */
+  /**
+   * POST /sqlite/groom — remove orphaned usage rows, optimize FTS5, ANALYZE.
+   *
+   * #867 follow-up: the orphaned-message step (it joined `messages.recipient`,
+   * which does not exist; `recipients` lists agents, not instruction ids) and
+   * the deprecated-entry step (it read `instructions.data`, which does not
+   * exist) could never run and always reported "skipped"; they are gone.
+   * Retiring deprecated entries is index_groom's job, with archive and history.
+   * The usage step deleted every row whose id was not active, so an archived
+   * entry, or a removed one with kept revisions, came back from a restore with
+   * no counts. A usage row is now an orphan only when its id is not active, not
+   * archived, and has no kept revision to restore from.
+   */
   router.post('/sqlite/groom', dashboardAdminAuth, (_req, res) => {
     try {
       assertSqliteActive();
@@ -490,42 +607,20 @@ export function createSqliteRoutes(): Router {
       const db = new DatabaseSync(sqlitePath);
       const results: string[] = [];
       try {
-        // 1. Remove orphaned messages (messages referencing non-existent instructions)
-        try {
-          const orphanMsgs = db.prepare(`
-            DELETE FROM messages WHERE id IN (
-              SELECT m.id FROM messages m
-              LEFT JOIN instructions i ON m.recipient = i.id
-              WHERE m.recipient IS NOT NULL AND i.id IS NULL
-            )
-          `).run();
-          results.push(`Orphaned messages removed: ${orphanMsgs.changes}`);
-        } catch { results.push('Messages table: skipped (may not exist)'); }
-
-        // 2. Remove orphaned usage records
-        try {
-          const orphanUsage = db.prepare(`
-            DELETE FROM usage WHERE instruction_id NOT IN (SELECT id FROM instructions)
-          `).run();
+        // 1. Remove orphaned usage records
+        const tables = sqliteTables(db);
+        if (tables.has('usage')) {
+          const orphanUsage = db.prepare(`DELETE FROM usage WHERE ${usageOrphanWhere(tables)}`).run();
           results.push(`Orphaned usage records removed: ${orphanUsage.changes}`);
-        } catch { results.push('Usage table: skipped (may not exist)'); }
+        }
 
-        // 3. Remove deprecated instructions (status = 'deprecated' and older than 90 days)
-        try {
-          const deprecated = db.prepare(`
-            DELETE FROM instructions WHERE json_extract(data, '$.governanceStatus') = 'deprecated'
-            AND updated_at < datetime('now', '-90 days')
-          `).run();
-          results.push(`Deprecated instructions removed (>90 days): ${deprecated.changes}`);
-        } catch { results.push('Deprecated cleanup: skipped'); }
-
-        // 4. Optimize FTS5
+        // 2. Optimize FTS5
         try {
           db.exec("INSERT INTO instructions_fts(instructions_fts) VALUES('optimize')");
           results.push('FTS5 index optimized');
         } catch { results.push('FTS5 optimize: skipped'); }
 
-        // 5. ANALYZE for query planner
+        // 3. ANALYZE for query planner
         db.exec('ANALYZE');
         results.push('ANALYZE completed');
 
@@ -567,9 +662,9 @@ export function createSqliteRoutes(): Router {
           checks.push({ name: 'fts5_sync', pass: false, detail: 'FTS5 table not accessible' });
         }
 
-        // 4. Orphaned usage records
+        // 4. Orphaned usage records (same definition as /sqlite/groom)
         try {
-          const orphanUsage = (db.prepare('SELECT COUNT(*) as cnt FROM usage WHERE instruction_id NOT IN (SELECT id FROM instructions)').get() as Record<string, unknown>)?.cnt as number ?? 0;
+          const orphanUsage = (db.prepare(`SELECT COUNT(*) as cnt FROM usage WHERE ${usageOrphanWhere(sqliteTables(db))}`).get() as Record<string, unknown>)?.cnt as number ?? 0;
           checks.push({ name: 'usage_no_orphans', pass: orphanUsage === 0, detail: `orphans=${orphanUsage}` });
         } catch {
           checks.push({ name: 'usage_no_orphans', pass: true, detail: 'usage table not present (ok)' });

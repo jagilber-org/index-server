@@ -17,9 +17,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
-          node-version: 22
+          node-version: 24
           cache: 'npm'
       - name: Install
         run: npm ci
@@ -29,14 +29,14 @@ jobs:
         id: current
         run: |
           CUR=$(echo '{"jsonrpc":"2.0","id":1,"method":"instructions/governanceHash"}' | node dist/server/index-server.js | jq -r '.result.governanceHash')
-          echo "hash=$CUR" >> $GITHUB_OUTPUT
+          echo "hash=$CUR" >> "$GITHUB_OUTPUT"
       - name: Checkout base for comparison
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
           git fetch origin "$BASE_REF" --depth=1
           # Discard build-regenerated artifacts that would block checkout
-          git checkout -- schemas/index-server.code-schema.json schemas/manifest.json docs/TOOLS-GENERATED.md 2>/dev/null || true
+          git checkout -- schemas/index-server.code-schema.json schemas/manifest.json docs/tools_generated.md 2>/dev/null || true
           git clean -fd schemas/ 2>/dev/null || true
           git checkout FETCH_HEAD
           npm ci
@@ -45,7 +45,7 @@ jobs:
         id: base
         run: |
           BASE=$(echo '{"jsonrpc":"2.0","id":2,"method":"instructions/governanceHash"}' | node dist/server/index-server.js | jq -r '.result.governanceHash')
-          echo "hash=$BASE" >> $GITHUB_OUTPUT
+          echo "hash=$BASE" >> "$GITHUB_OUTPUT"
       - name: Compare
         run: |
           echo "Base: ${{ steps.base.outputs.hash }}"; echo "Current: ${{ steps.current.outputs.hash }}";

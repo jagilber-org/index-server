@@ -6,7 +6,7 @@
  */
 
 import fs from 'fs';
-import path from 'path';
+import { atomicWriteString } from '../atomicFs.js';
 import type { IEmbeddingStore, EmbeddingCacheData, EmbeddingSearchResult } from './types.js';
 
 /**
@@ -50,12 +50,35 @@ export class JsonEmbeddingStore implements IEmbeddingStore {
     }
   }
 
+  /**
+   * Publish by temp file + rename (#853), as `.index-version` is (#839).
+   * Written in place, a reader in another process could parse half a payload:
+   * load() returned null, and a MUTATION=1 reader then took the store as stale
+   * and rewrote it.
+   */
   save(data: EmbeddingCacheData): void {
-    const dir = path.dirname(this.filePath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+    atomicWriteString(this.filePath, JSON.stringify(data));
+  }
+
+  /**
+   * Change token for the file (#743): mtime, size and inode, read as bigints.
+   * save() publishes a new file by rename (#853). Its temp file exists next to
+   * the file it replaces, so on a filesystem with stable file ids (ext4, APFS,
+   * NTFS) one save always moves the inode, even when the size and mtime do
+   * not. It is still a hint, not a guarantee: a reader that misses two or more
+   * saves can find a freed id handed out again, and a filesystem without
+   * stable ids (FAT; some network shares report 0) leaves only mtime and size,
+   * which a same-size rewrite within one mtime tick does not move. A missed
+   * change costs re-embeds, never a stale vector, because the #716 text key
+   * gates reuse. 'absent' when there is no file.
+   */
+  generation(): string {
+    try {
+      const st = fs.statSync(this.filePath, { bigint: true });
+      return `${st.mtimeNs}:${st.size}:${st.ino}`;
+    } catch {
+      return 'absent';
     }
-    fs.writeFileSync(this.filePath, JSON.stringify(data), 'utf-8');
   }
 
   search(queryVector: Float32Array, limit: number): EmbeddingSearchResult[] {
@@ -78,29 +101,5 @@ export class JsonEmbeddingStore implements IEmbeddingStore {
 
   close(): void {
     // No resources to release for file-based store
-  }
-
-  evict(id: string): void {
-    const data = this.load();
-    if (!data) return;
-    let changed = false;
-    if (data.embeddings && Object.prototype.hasOwnProperty.call(data.embeddings, id)) {
-      delete data.embeddings[id];
-      changed = true;
-    }
-    if (data.entryHashes && Object.prototype.hasOwnProperty.call(data.entryHashes, id)) {
-      delete data.entryHashes[id];
-      changed = true;
-    }
-    if (changed) this.save(data);
-  }
-
-  markStale(id: string): void {
-    const data = this.load();
-    if (!data || !data.entryHashes) return;
-    if (Object.prototype.hasOwnProperty.call(data.entryHashes, id)) {
-      delete data.entryHashes[id];
-      this.save(data);
-    }
   }
 }

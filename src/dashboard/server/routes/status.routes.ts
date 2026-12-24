@@ -9,14 +9,27 @@ import path from 'path';
 import { spawn } from 'child_process';
 import v8 from 'v8';
 import { MetricsCollector } from '../MetricsCollector.js';
-import { getCatalogSampler } from '../CatalogSampler.js';
+import { CATALOG_SAMPLE_INTERVAL_MS, getCatalogSampler } from '../CatalogSampler.js';
 import { getRuntimeConfig } from '../../../config/runtimeConfig.js';
+import { activityRetentionDays } from '../../../config/serviceEnv.js';
+import { describeInstructionsDir } from '../../../config/pathResolution.js';
 import { logError } from '../../../services/logger.js';
+import { catalogReadWarning } from '../../../services/storage/catalogPreparation.js';
 
 // This project emits CommonJS, so `__filename` / `__dirname` are the portable
 // way to ask "where does the code I am executing live?" (import.meta is
 // unavailable under a CommonJS target).
 const MODULE_PATH = __filename;
+
+/**
+ * Point budget for the catalog-history chart. Independent of the resource
+ * `limit`: that one counts recent CPU/memory samples, while this bounds how
+ * many points one time WINDOW is downsampled to (#771). A few hundred CSS
+ * pixels of plot cannot show more than this anyway.
+ */
+const CATALOG_DEFAULT_POINTS = 1000;
+const CATALOG_MIN_POINTS = 100;
+const CATALOG_MAX_POINTS = 5000;
 const MODULE_DIR = __dirname;
 
 /**
@@ -121,6 +134,8 @@ export function createStatusRoutes(metricsCollector: MetricsCollector): Router {
       const git = getGitCommit();
       const buildTime = getBuildTime();
       const cfg = getRuntimeConfig();
+      // #867 R4-1: the read-only fallback found by the preparation shows in the same banner as the decision's warning.
+      const readWarning = catalogReadWarning();
 
       // Prevent stale caching of build/version metadata in browsers / proxies
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -137,6 +152,14 @@ export function createStatusRoutes(metricsCollector: MetricsCollector): Router {
         paths: {
           instructionsDir: cfg.index.baseDir,
           storageBackend: cfg.storage.backend,
+          // 1.50.0: who chose the backend and why (same answer as the startup line and health_check).
+          storageBackendSource: cfg.storage.backendSource,
+          storageBackendReason: cfg.storage.backendReason,
+          storageBackendWarning: cfg.storage.backendWarning ?? readWarning?.message,
+          // #867 round 4, as health_check reports them: the database cannot be used
+          // (status degraded; writes refused), and plain information about the catalog location.
+          storageBackendUnusable: cfg.storage.backendUnusable ?? (readWarning ? readWarning.message : undefined),
+          storageNote: describeInstructionsDir().note,
           sqlitePath: cfg.storage.backend === 'sqlite' ? cfg.storage.sqlitePath : undefined,
           backupsDir: cfg.dashboard.admin.backupsDir,
         },
@@ -299,7 +322,14 @@ export function createStatusRoutes(metricsCollector: MetricsCollector): Router {
 
   /**
    * GET /api/system/resources - CPU & memory sample history (for long-term monitoring UI)
-   * query params: limit (number of most recent samples)
+   * query params:
+   *   limit             number of most recent CPU/memory samples
+   *   since             epoch ms; start of the catalog-history window (absent = all retained)
+   *   catalogMaxPoints  point budget the catalog window is downsampled to
+   *
+   * The windowed catalog read (and `catalogWindow` in the response) only runs
+   * when `since` or `catalogMaxPoints` is given. Without either, catalog
+   * history is the newest `limit` samples as before.
    */
   router.get('/system/resources', (req: Request, res: Response) => {
     try {
@@ -320,6 +350,17 @@ export function createStatusRoutes(metricsCollector: MetricsCollector): Router {
         }
         since = parsed;
       }
+      let maxPoints = CATALOG_DEFAULT_POINTS;
+      if (req.query.catalogMaxPoints !== undefined) {
+        const parsed = parseInt(req.query.catalogMaxPoints as string, 10);
+        if (!Number.isFinite(parsed)) {
+          return res.status(400).json({
+            success: false,
+            error: `Invalid 'catalogMaxPoints': expected an integer, got ${JSON.stringify(req.query.catalogMaxPoints)}`,
+          });
+        }
+        maxPoints = Math.min(CATALOG_MAX_POINTS, Math.max(CATALOG_MIN_POINTS, parsed));
+      }
       const history = metricsCollector.getResourceHistory(limit);
       const catalogSampler = getCatalogSampler();
 
@@ -333,12 +374,46 @@ export function createStatusRoutes(metricsCollector: MetricsCollector): Router {
       // earlier, the x-axis was entry rank rather than time, and the first few
       // points had denominators of 1-3 so the leading edge was pinned to 0% or
       // 100%. Every slope on it was an artifact of when entries were created.
-      const catalogHistory = catalogSampler?.getDurableHistory(limit, since) ?? [];
+      //
+      // The window is the whole requested range downsampled to a point budget,
+      // NOT the resource `limit`: passing that limit through kept only the
+      // newest 2000 rows, so 7d/30d/90d/All all returned the same tail (#771).
+      //
+      // Only the chart asks for a window. The resource-trend poll in admin.html
+      // calls `?limit=300` every 10s and never reads catalog history, so
+      // running a bucketed scan of all retention for it would be wasted work;
+      // it keeps the plain newest-`limit` read and gets no `catalogWindow`.
+      const windowed = since !== undefined || req.query.catalogMaxPoints !== undefined;
+      const until = Date.now();
+      const win = windowed ? catalogSampler?.getDurableWindow({ since, until, maxPoints }) : undefined;
+      const catalogHistory = windowed
+        ? win?.samples ?? []
+        : catalogSampler?.getDurableHistory(limit) ?? [];
 
       res.json({
         success: true,
         data: history,
         catalogHistory,
+        // What the window covers, so the chart can draw the requested range
+        // rather than the span of whatever samples came back, and say when it
+        // downsampled.
+        ...(windowed ? {
+          catalogWindow: {
+            since: since ?? null,
+            until,
+            maxPoints,
+            observedCount: win?.observedCount ?? 0,
+            returnedCount: catalogHistory.length,
+            bucketMs: win?.bucketMs ?? 0,
+            oldestRetained: win?.oldestRetained ?? null,
+            retentionDays: activityRetentionDays(),
+            source: win?.source ?? null,
+            // Expected spacing between observations. A longer interval with no
+            // observation is missing coverage, which the chart shows as a gap
+            // rather than interpolating across it (#770).
+            sampleIntervalMs: CATALOG_SAMPLE_INTERVAL_MS,
+          },
+        } : {}),
         limit,
         sampleCount: history.samples.length,
         catalogSampleCount: catalogHistory.length,

@@ -13,6 +13,7 @@ export default tseslint.config(
       '**/tmp/**',
       '.codeql/**',
       '.copilot/**',
+      '.github/modernize/**',
       '.squad/**',
       '.squad-templates/**',
       'vitest.config.ts',
@@ -77,10 +78,10 @@ export default tseslint.config(
   // shrink-only shape as scripts/governance/config-usage-baseline.json.
   // `check-constitution-enforcement.mjs` fails if one of these files shrinks
   // and the cap is left behind, so the ratchet cannot rust into a waiver.
-  { files: ['src/dashboard/server/AdminPanel.ts'], rules: { 'max-lines': ['error', { max: 1190, skipBlankLines: false, skipComments: false }] } },
-  { files: ['src/dashboard/server/MetricsCollector.ts'], rules: { 'max-lines': ['error', { max: 1086, skipBlankLines: false, skipComments: false }] } },
-  { files: ['src/services/indexContext.ts'], rules: { 'max-lines': ['error', { max: 1021, skipBlankLines: false, skipComments: false }] } },
-  { files: ['src/services/handlers.search.ts'], rules: { 'max-lines': ['error', { max: 1012, skipBlankLines: false, skipComments: false }] } },
+  { files: ['src/dashboard/server/AdminPanel.ts'], rules: { 'max-lines': ['error', { max: 1151, skipBlankLines: false, skipComments: false }] } },
+  { files: ['src/dashboard/server/MetricsCollector.ts'], rules: { 'max-lines': ['error', { max: 1074, skipBlankLines: false, skipComments: false }] } },
+  { files: ['src/services/indexContext.ts'], rules: { 'max-lines': ['error', { max: 769, skipBlankLines: false, skipComments: false }] } },
+  { files: ['src/services/handlers.search.ts'], rules: { 'max-lines': ['error', { max: 800, skipBlankLines: false, skipComments: false }] } },
   { files: ['src/dashboard/client/js/admin.instructions.js'], rules: { 'max-lines': ['error', { max: 1234, skipBlankLines: false, skipComments: false }] } },
 
   // Parked legacy tests: disable typed project parsing

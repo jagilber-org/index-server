@@ -14,15 +14,18 @@ import {
   restoreEntry,
   purgeEntry,
   getArchivedEntry,
+  getInstructionsDir,
   listArchivedEntries,
 } from '../indexContext';
 import { logAudit } from '../auditLog';
 import { AUDIT_ACTIONS } from '../auditActions';
 import { getRuntimeConfig } from '../../config/runtimeConfig';
 import { mutationGatedReason } from '../bootstrapGating';
-import { guard } from './instructions.shared';
+import { guard, isCallerInstructionId, INVALID_ID_REASON, refuseInvalidIds } from './instructions.shared';
 import { backupInstructionsDir } from '../instructionsBackup';
-import type { ArchiveReason, ArchiveSource, InstructionEntry } from '../../models/instruction';
+import { ARCHIVE_REASONS, type ArchiveReason, type ArchiveSource, type InstructionEntry } from '../../models/instruction';
+import { historyCount } from '../storage/revisionLifecycle';
+import { getStoreForWrite } from '../storage/storeHandles';
 import type { RestoreMode } from '../storage/types';
 
 const ARCHIVE_SOURCE_DEFAULT: ArchiveSource = 'archive';
@@ -41,12 +44,19 @@ interface ArchiveErrorRow { id: string; error: string }
 registerHandler(
   'index_archive',
   guard('index_archive', (p: ArchiveParams) => {
+    // D5 (Epic #668 S7): index_dispatch is self-validating and its shared `reason` carries no enum, so the
+    // handler enforces the taxonomy itself, on the dispatch and the direct path alike.
+    if (p?.reason !== undefined && !(ARCHIVE_REASONS as readonly unknown[]).includes(p.reason)) {
+      return { error: 'invalid_params', reason: `reason must be one of: ${ARCHIVE_REASONS.join(', ')}`, allowed: [...ARCHIVE_REASONS], archived: 0, archivedIds: [] };
+    }
     const ids = Array.isArray(p?.ids)
       ? Array.from(new Set(p.ids.filter(x => typeof x === 'string' && x.trim())))
       : [];
     if (!ids.length) {
       return { archived: 0, archivedIds: [], archiveErrors: [{ id: '', error: 'no ids supplied' }], dryRun: !!p?.dryRun };
     }
+    const refused = refuseInvalidIds('index_archive', p.ids);
+    if (refused) return refused;
     const reason: ArchiveReason | undefined = p?.reason;
     if (p?.dryRun) {
       return { dryRun: true, archived: 0, archivedIds: [], wouldArchive: ids.length, wouldArchiveIds: ids };
@@ -95,6 +105,8 @@ registerHandler(
     if (!ids.length) {
       return { restored: 0, restoredIds: [], restoreErrors: [{ id: '', error: 'no ids supplied' }], dryRun: !!p?.dryRun };
     }
+    const refused = refuseInvalidIds('index_restore', p.ids);
+    if (refused) return refused;
     const restoreMode: RestoreMode = p?.restoreMode === 'overwrite' ? 'overwrite' : 'reject';
     if (p?.dryRun) {
       return { dryRun: true, restored: 0, restoredIds: [], wouldRestore: ids.length, wouldRestoreIds: ids, restoreMode };
@@ -131,6 +143,8 @@ registerHandler(
     if (!ids.length) {
       return { purged: 0, purgedIds: [], purgeErrors: [{ id: '', error: 'no ids supplied' }], dryRun: !!p?.dryRun };
     }
+    const refused = refuseInvalidIds('index_purgeArchive', p.ids);
+    if (refused) return refused;
     // Bootstrap mutation gate (dispatcher also gates, but this is defense in depth
     // for direct callers).
     const gated = mutationGatedReason();
@@ -147,7 +161,10 @@ registerHandler(
         if (getArchivedEntry(id)) present.push(id);
         else missing.push(id);
       }
-      return { dryRun: true, purged: 0, purgedIds: [], wouldPurge: present.length, wouldPurgeIds: present, missing };
+      // Epic #668 S7: exactly what the real run would erase (design §9: the dry run is the safeguard).
+      const store = getStoreForWrite(getInstructionsDir());
+      const historyWouldErase = Object.fromEntries(present.map(id => [id, historyCount(store, id)]));
+      return { dryRun: true, purged: 0, purgedIds: [], wouldPurge: present.length, wouldPurgeIds: present, missing, historyWouldErase };
     }
 
     if (ids.length > maxBulk && !p?.force) {
@@ -165,7 +182,7 @@ registerHandler(
     let backupDir: string | undefined;
     if (ids.length > maxBulk && cfg.mutation.backupBeforeBulkDelete) {
       try {
-        backupDir = backupInstructionsDir();
+        backupDir = backupInstructionsDir(ids); // #867 S1: must hold every id about to go
         logAudit(AUDIT_ACTIONS.PURGE_BACKUP, ids, { backupDir, count: ids.length, via: 'index_purgeArchive' });
       } catch (e) {
         const msg = e instanceof Error ? e.message : 'backup-failed';
@@ -182,6 +199,8 @@ registerHandler(
     const purgedIds: string[] = [];
     const missing: string[] = [];
     const purgeErrors: ArchiveErrorRow[] = [];
+    const historyErased: Record<string, number> = {};
+    let verified = true;
     for (const id of ids) {
       try {
         const present = getArchivedEntry(id);
@@ -189,14 +208,16 @@ registerHandler(
           missing.push(id);
           continue;
         }
-        purgeEntry(id);
+        const erasure = purgeEntry(id); // Epic #668 S7: the record, its history and its events (§8.1)
         purgedIds.push(id);
-        logAudit(AUDIT_ACTIONS.PURGE, [id], { via: 'index_purgeArchive', backupDir });
+        historyErased[id] = erasure.erased;
+        verified &&= erasure.verified;
+        logAudit(AUDIT_ACTIONS.PURGE, [id], { via: 'index_purgeArchive', backupDir, historyErased: erasure.erased, eventsErased: erasure.events, verified: erasure.verified });
       } catch (err) {
         purgeErrors.push({ id, error: err instanceof Error ? err.message : 'purge-failed' });
       }
     }
-    return { purged: purgedIds.length, purgedIds, missing, purgeErrors, backupDir };
+    return { purged: purgedIds.length, purgedIds, missing, purgeErrors, backupDir, historyErased, verified };
   })
 );
 
@@ -248,6 +269,7 @@ registerHandler('index_listArchived', (p: ListArchivedParams) => {
 registerHandler('index_getArchived', (p: { id: string }) => {
   const id = typeof p?.id === 'string' ? p.id.trim() : '';
   if (!id) return { notFound: true, id: '' };
+  if (!isCallerInstructionId(p.id)) return { error: 'invalid_params', reason: INVALID_ID_REASON, action: 'index_getArchived' };
   const entry = getArchivedEntry(id);
   if (!entry) return { notFound: true, id };
   return { item: { ...entry, archived: true } as InstructionEntry & { archived: true } };

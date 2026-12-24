@@ -52,7 +52,7 @@ if($UpdatePackage){
     repository = Get-PkgProp $pkg 'repository' @{ type='git'; url='' }
     author = Get-PkgProp $pkg 'author' 'Unknown'
     dependencies = Get-PkgProp $pkg 'dependencies' @{}
-    engines = Get-PkgProp $pkg 'engines' @{ node = '>=20 <21' }
+    engines = Get-PkgProp $pkg 'engines' @{ node = '^22.22.2 || ^24.15.0 || >=26' }
     scripts = @{ start = 'node dist/server/index-server.js' }
   }
   $runtime | ConvertTo-Json -Depth 10 | Out-File (Join-Path $Destination 'package.json') -Encoding UTF8

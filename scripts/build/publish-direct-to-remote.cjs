@@ -364,6 +364,11 @@ try {
   console.log(`Staged ${fileCount} files (${excludePaths.length} exclusion rules applied)`);
 
   // ── Verify Only ─────────────────────────────────────────────────────────────
+  // The verify-only and dry-run branches end normally rather than calling
+  // process.exit(0). On Linux a piped stdout is asynchronous: when the reader
+  // falls behind, console.log output is queued in this process, and
+  // process.exit() discards the queue, silently truncating the file listing.
+  // It would also skip the finally below that removes the staging dir.
   if (verifyOnly) {
     console.log('\n── VERIFY ONLY ──────────────────────────────────');
     console.log('Publish validation passed. No forbidden artifacts detected.');
@@ -381,11 +386,8 @@ try {
     }
     console.log(`\nTotal: ${fileCount} files`);
     console.log('✅ Verification passed — safe to publish.');
-    process.exit(0);
-  }
-
-  // ── Dry Run ─────────────────────────────────────────────────────────────────
-  if (dryRun) {
+  } else if (dryRun) {
+    // ── Dry Run ─────────────────────────────────────────────────────────────────
     console.log('\n── DRY RUN ──────────────────────────────────────');
     console.log('Files that WOULD be published:');
 
@@ -401,31 +403,29 @@ try {
     }
     console.log(`\nTotal: ${fileCount} files`);
     console.log('No changes were made. Use --tag <version> to publish.');
-    process.exit(0);
-  }
+  } else {
+    // ── Git Init & Commit ───────────────────────────────────────────────────────
+    console.log('\nCreating clean git commit...');
+    runGit(['init'], { cwd: tmpDir });
+    runGit(['checkout', '-b', 'main'], { cwd: tmpDir });
 
-  // ── Git Init & Commit ───────────────────────────────────────────────────────
-  console.log('\nCreating clean git commit...');
-  runGit(['init'], { cwd: tmpDir });
-  runGit(['checkout', '-b', 'main'], { cwd: tmpDir });
+    // Configure signing in temp repo (inherits global gpg.format + signingkey)
+    // The commit and tag will be signed if user has SSH/GPG signing configured globally
+    try {
+      const sigFormat = runGit(['config', '--global', 'gpg.format']).trim();
+      const sigKey = runGit(['config', '--global', 'user.signingkey']).trim();
+      if (sigFormat && sigKey && /^[a-zA-Z0-9]+$/.test(sigFormat) && /^[a-zA-Z0-9/_.:~@+-]+$/.test(sigKey)) {
+        runGit(['config', 'gpg.format', sigFormat], { cwd: tmpDir });
+        runGit(['config', 'user.signingkey', sigKey], { cwd: tmpDir });
+        runGit(['config', 'commit.gpgsign', 'true'], { cwd: tmpDir });
+        runGit(['config', 'tag.gpgsign', 'true'], { cwd: tmpDir });
+        console.log(`Signing enabled: ${sigFormat} (${sigKey.split('/').pop()})`);
+      }
+    } catch { /* signing not configured — continue unsigned */ }
 
-  // Configure signing in temp repo (inherits global gpg.format + signingkey)
-  // The commit and tag will be signed if user has SSH/GPG signing configured globally
-  try {
-    const sigFormat = runGit(['config', '--global', 'gpg.format']).trim();
-    const sigKey = runGit(['config', '--global', 'user.signingkey']).trim();
-    if (sigFormat && sigKey && /^[a-zA-Z0-9]+$/.test(sigFormat) && /^[a-zA-Z0-9/_.:~@+-]+$/.test(sigKey)) {
-      runGit(['config', 'gpg.format', sigFormat], { cwd: tmpDir });
-      runGit(['config', 'user.signingkey', sigKey], { cwd: tmpDir });
-      runGit(['config', 'commit.gpgsign', 'true'], { cwd: tmpDir });
-      runGit(['config', 'tag.gpgsign', 'true'], { cwd: tmpDir });
-      console.log(`Signing enabled: ${sigFormat} (${sigKey.split('/').pop()})`);
-    }
-  } catch { /* signing not configured — continue unsigned */ }
+    runGit(['add', '-A'], { cwd: tmpDir });
 
-  runGit(['add', '-A'], { cwd: tmpDir });
-
-  const commitMsg = `Publish ${tag} from dev repo
+    const commitMsg = `Publish ${tag} from dev repo
 
 Published by scripts/publish-direct-to-remote.cjs
 Source: index-server-dev
@@ -433,73 +433,74 @@ Tag: ${tag}
 Date: ${new Date().toISOString()}
 Files: ${fileCount}`;
 
-  runGit(['commit', '-m', commitMsg], { cwd: tmpDir });
+    runGit(['commit', '-m', commitMsg], { cwd: tmpDir });
 
-  // ── Push to Public Remote ───────────────────────────────────────────────────
-  const publicUrl = runGit(['remote', 'get-url', 'public']);
-  console.log(`Pushing to public remote: ${publicUrl}`);
-  runGit(['remote', 'add', 'public', publicUrl], { cwd: tmpDir });
+    // ── Push to Public Remote ───────────────────────────────────────────────────
+    const publicUrl = runGit(['remote', 'get-url', 'public']);
+    console.log(`Pushing to public remote: ${publicUrl}`);
+    runGit(['remote', 'add', 'public', publicUrl], { cwd: tmpDir });
 
-  // Compute hardened bypass token: sha256("publish-<tag>-<YYYY-MM-DD>")
-  const today = new Date().toISOString().split('T')[0];
-  const publishToken = crypto.createHash('sha256').update(`publish-${tag}-${today}`).digest('hex');
-  const publishEnv = { ...process.env, PUBLISH_OVERRIDE: publishToken, PUBLISH_TAG: tag };
+    // Compute hardened bypass token: sha256("publish-<tag>-<YYYY-MM-DD>")
+    const today = new Date().toISOString().split('T')[0];
+    const publishToken = crypto.createHash('sha256').update(`publish-${tag}-${today}`).digest('hex');
+    const publishEnv = { ...process.env, PUBLISH_OVERRIDE: publishToken, PUBLISH_TAG: tag };
 
-  const staleBranches = listRemoteRefs('public', 'heads', tmpDir).filter(branchName => branchName !== 'main');
-  if (staleBranches.length > 0) {
-    console.log(`Removing ${staleBranches.length} stale remote branch(es)...`);
-    for (const branchName of staleBranches) {
-      console.log(`  - ${branchName}`);
-      runGitShow(['push', 'public', '--delete', branchName], { cwd: tmpDir, env: publishEnv });
+    const staleBranches = listRemoteRefs('public', 'heads', tmpDir).filter(branchName => branchName !== 'main');
+    if (staleBranches.length > 0) {
+      console.log(`Removing ${staleBranches.length} stale remote branch(es)...`);
+      for (const branchName of staleBranches) {
+        console.log(`  - ${branchName}`);
+        runGitShow(['push', 'public', '--delete', branchName], { cwd: tmpDir, env: publishEnv });
+      }
     }
-  }
 
-  // Existing remote tags are preserved to avoid orphaning GitHub Releases.
-  // The specific tag being published is handled in the tag step below.
-  // See upstream template issue #47.
+    // Existing remote tags are preserved to avoid orphaning GitHub Releases.
+    // The specific tag being published is handled in the tag step below.
+    // See upstream template issue #47.
 
-  try {
-    runGitShow(['push', '--force', 'public', 'main'], { cwd: tmpDir, env: publishEnv });
-  } finally {
-    // push completed — tag step follows
-  }
-
-  // ── Tag ─────────────────────────────────────────────────────────────────────
-  console.log(`Tagging ${tag} on public remote...`);
-  // Create signed annotated tag (falls back to annotated-only if signing unavailable)
-  try {
-    runGit(['tag', '-s', '-a', tag, '-m', `Release ${tag}`], { cwd: tmpDir });
-    console.log(`Created signed tag ${tag}`);
-  } catch {
-    runGit(['tag', '-a', tag, '-m', `Release ${tag}`], { cwd: tmpDir });
-    console.log(`Created annotated tag ${tag} (unsigned — no signing key configured)`);
-  }
-  runGitShow(['push', 'public', tag], { cwd: tmpDir, env: publishEnv });
-
-  console.log('\n✅ Published successfully!');
-  console.log(`   Remote: ${publicUrl}`);
-  console.log(`   Tag:    ${tag}`);
-  console.log(`   Files:  ${fileCount}`);
-
-  // ── Create GitHub Release on public repo ─────────────────────────────────
-  if (createRelease) {
-    console.log('\nCreating GitHub Release on public repo...');
     try {
-      // Extract release notes from CHANGELOG.md
-      const changelog = fs.readFileSync(path.join(repoRoot, 'CHANGELOG.md'), 'utf8');
-      const version = tag.replace(/^v/, '');
-      // Security: escape all regex metacharacters in version string before building RegExp
-      const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const match = changelog.match(new RegExp(`## \\[${escapedVersion}\\][\\s\\S]*?(?=## \\[|$)`));
-      const notes = match ? match[0].replace(/^## \[.*?\].*\n/, '').trim() : `Release ${tag}`;
-      const notesFile = path.join(os.tmpdir(), 'release-notes.md');
-      fs.writeFileSync(notesFile, notes); // lgtm[js/insecure-temporary-file] — release tooling: brief TOCTOU window between writeFileSync, runGh, unlinkSync is acceptable (single-user maintainer machine, content is public CHANGELOG markdown, not secrets)
-      runGh(['release', 'create', tag, '--repo', 'jagilber-org/index-server', '--title', tag, '--notes-file', notesFile, '--latest']);
-      fs.unlinkSync(notesFile);
-      console.log(`   ✅ GitHub Release ${tag} created on public repo`);
-    } catch (e) {
-      console.warn(`   ⚠️ GitHub Release creation failed: ${e.message}`);
-      console.warn('   Create manually: gh release create ' + tag + ' --repo jagilber-org/index-server');
+      runGitShow(['push', '--force', 'public', 'main'], { cwd: tmpDir, env: publishEnv });
+    } finally {
+      // push completed — tag step follows
+    }
+
+    // ── Tag ─────────────────────────────────────────────────────────────────────
+    console.log(`Tagging ${tag} on public remote...`);
+    // Create signed annotated tag (falls back to annotated-only if signing unavailable)
+    try {
+      runGit(['tag', '-s', '-a', tag, '-m', `Release ${tag}`], { cwd: tmpDir });
+      console.log(`Created signed tag ${tag}`);
+    } catch {
+      runGit(['tag', '-a', tag, '-m', `Release ${tag}`], { cwd: tmpDir });
+      console.log(`Created annotated tag ${tag} (unsigned — no signing key configured)`);
+    }
+    runGitShow(['push', 'public', tag], { cwd: tmpDir, env: publishEnv });
+
+    console.log('\n✅ Published successfully!');
+    console.log(`   Remote: ${publicUrl}`);
+    console.log(`   Tag:    ${tag}`);
+    console.log(`   Files:  ${fileCount}`);
+
+    // ── Create GitHub Release on public repo ─────────────────────────────────
+    if (createRelease) {
+      console.log('\nCreating GitHub Release on public repo...');
+      try {
+        // Extract release notes from CHANGELOG.md
+        const changelog = fs.readFileSync(path.join(repoRoot, 'CHANGELOG.md'), 'utf8');
+        const version = tag.replace(/^v/, '');
+        // Security: escape all regex metacharacters in version string before building RegExp
+        const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const match = changelog.match(new RegExp(`## \\[${escapedVersion}\\][\\s\\S]*?(?=## \\[|$)`));
+        const notes = match ? match[0].replace(/^## \[.*?\].*\n/, '').trim() : `Release ${tag}`;
+        const notesFile = path.join(os.tmpdir(), 'release-notes.md');
+        fs.writeFileSync(notesFile, notes); // lgtm[js/insecure-temporary-file] — release tooling: brief TOCTOU window between writeFileSync, runGh, unlinkSync is acceptable (single-user maintainer machine, content is public CHANGELOG markdown, not secrets)
+        runGh(['release', 'create', tag, '--repo', 'jagilber-org/index-server', '--title', tag, '--notes-file', notesFile, '--latest']);
+        fs.unlinkSync(notesFile);
+        console.log(`   ✅ GitHub Release ${tag} created on public repo`);
+      } catch (e) {
+        console.warn(`   ⚠️ GitHub Release creation failed: ${e.message}`);
+        console.warn('   Create manually: gh release create ' + tag + ' --repo jagilber-org/index-server');
+      }
     }
   }
 

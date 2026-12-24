@@ -38,7 +38,7 @@ describe('instructions: external file visibility + reload', () => {
   beforeAll(async () => {
     // Ensure clean directory
     if(fs.existsSync(tmpDir)){
-      for(const f of fs.readdirSync(tmpDir)) fs.unlinkSync(path.join(tmpDir,f));
+      for (const f of fs.readdirSync(tmpDir)) fs.rmSync(path.join(tmpDir, f), { recursive: true, force: true }); // the catalog holds .revisions/ (#682)
     } else {
       fs.mkdirSync(tmpDir, { recursive:true });
     }

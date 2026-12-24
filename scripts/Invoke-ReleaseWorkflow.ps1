@@ -3,19 +3,35 @@
     Front-door release/publish orchestrator for the dual-repo workflow.
 
 .DESCRIPTION
-    Runs the release/publish gates in their intended order:
+    With no delivery switch this script only PREPARES a release. It touches
+    nothing outside this repository and the clean-room folder:
 
       1. Load repo-local .env defaults.
       2. Resolve release tag, sanctioned public remote, and clean-room path.
-      3. Validate version parity and, unless skipped, release preflight checks.
-      4. Optionally push the internal release branch and tags, then verify
-         internal refs and GitHub Actions checks.
-      5. Build, deploy locally, and prepare the clean-room public snapshot.
-      6. Invoke Publish-ToMirror.ps1 using CreatePR by default, or the
-         explicitly requested delivery mode.
+      3. Validate version parity, then (unless skipped) the release preflight:
+         pre-commit, typecheck, fast tests, dependency audits, licence notices.
+      4. Optionally (-PushInternal) push the internal release branch and its
+         annotated tag to the PRIVATE remote, verify refs, wait for checks.
+      5. Build, then prepare the clean-room public snapshot from committed
+         files and print what it contains and the exact next commands.
 
-    The default delivery mode is CreatePR. DirectPublish remains an explicit
-    opt-in and CreateReviewRepo remains available for restricted review.
+    It never deploys to a local install (#867): a public release has no
+    reason to touch the operator's live server or its catalog database. Use
+    scripts/deploy/deploy-local.ps1 yourself, separately, if you want that.
+
+    Anything that reaches the PUBLIC mirror needs an explicit delivery switch
+    (-CreatePR, -DirectPublish or -CreateReviewRepo) AND a confirmation: type
+    the release tag when prompted, or pass -ConfirmPublic <tag> for a
+    non-interactive run. The confirmation is checked before any other step.
+
+    What the public mirror does with a tag (owner decision 2026-09-16, commit
+    0c75900d): pushing tag vX.Y.Z to jagilber-org/index-server runs
+    .github/workflows/release.yml, which publishes the package to npmjs.org
+    under dist-tag @latest (a prerelease version such as 1.2.3-rc.1 goes to
+    @next), creates the GitHub Release, pushes the Docker image and publishes
+    MCP Registry metadata. There is no GitHub-only soak on a tag push. To
+    publish without npm, do not push the tag; dispatch release.yml on main
+    with release_channel=gh-only instead.
 
 .PARAMETER CleanRoomPath
     Absolute path where the clean-room copy will be written. Defaults to
@@ -31,34 +47,49 @@
     "v<package.json version>".
 
 .PARAMETER PushInternal
-    After preflight checks, push the internal release branch and tags to
-    -ReleaseRemote, verify the remote branch/tag refs, and wait for internal
-    GitHub Actions checks unless -SkipInternalChecks is supplied. This is opt-in
-    because local validation and review often happen before the final push.
+    After preflight checks, push the internal release branch and the annotated
+    release tag to -ReleaseRemote (the PRIVATE repo), verify the remote
+    branch/tag refs, and wait for internal GitHub Actions checks unless
+    -SkipInternalChecks is supplied. Create the tag first with
+    `git tag -a <tag> -m "Release <tag>"`; a lightweight tag is refused because
+    `git push --follow-tags` does not push it.
 
 .PARAMETER DryRun
-    Resolve defaults and print the planned commands without running expensive
-    checks, build/deploy, clean-room copy, push, or public delivery.
+    Resolve defaults and print the planned commands without running checks,
+    build, clean-room copy, push, or public delivery.
 
-.PARAMETER SkipInternalChecks
-    With -PushInternal, verify the pushed branch/tag refs but skip waiting for
-    internal GitHub Actions checks. Use only when checks are verified manually
-    before public mirror delivery.
+.PARAMETER SkipDeploy
+    Accepted for compatibility and ignored: the release no longer deploys.
 
-.PARAMETER InternalChecksTimeoutMinutes
-    Maximum time to wait for internal GitHub Actions checks after -PushInternal.
+.PARAMETER CreatePR
+    PUBLIC: push branch publish/<tag> to the public mirror and open a PR.
+    The branch is publicly readable as soon as it is pushed.
+
+.PARAMETER WaitForMerge
+    With -CreatePR: wait for the PR merge, then create <tag> on the mirror,
+    which starts release.yml and PUBLISHES TO NPM @latest.
+
+.PARAMETER DirectPublish
+    PUBLIC: force-push the snapshot to the mirror's main and push <tag>, which
+    PUBLISHES TO NPM @latest. Subject to .publish-config.json allowDirectPublish.
+
+.PARAMETER CreateReviewRepo
+    Create a restricted review repository instead of touching the mirror.
+
+.PARAMETER ConfirmPublic
+    Non-interactive confirmation for a delivery switch. Must equal the release
+    tag exactly (for example v1.50.0).
+
+.EXAMPLE
+    pwsh -NoProfile -File scripts\Invoke-ReleaseWorkflow.ps1
+    # Prepare only: preflight, build, clean room. Nothing leaves this machine.
 
 .EXAMPLE
     pwsh -NoProfile -File scripts\Invoke-ReleaseWorkflow.ps1 -DryRun
 
 .EXAMPLE
-    pwsh -NoProfile -File scripts\Invoke-ReleaseWorkflow.ps1
-
-.EXAMPLE
-    pwsh -NoProfile -File scripts\Invoke-ReleaseWorkflow.ps1 -PushInternal
-
-.EXAMPLE
-    pwsh -NoProfile -File scripts\Invoke-ReleaseWorkflow.ps1 -CreatePR -WaitForMerge
+    pwsh -NoProfile -File scripts\Invoke-ReleaseWorkflow.ps1 -SkipPreflight -SkipBuild -CreatePR -ConfirmPublic v1.50.0
+    # Public: open the mirror PR from an already prepared clean room.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Prepare')]
 param(
@@ -70,6 +101,7 @@ param(
 
     [switch]$SkipPreflight,
     [switch]$SkipBuild,
+    # Compatibility no-op: the release no longer deploys to a local install (#867).
     [switch]$SkipDeploy,
     [switch]$SkipCleanRoom,
     [switch]$PushInternal,
@@ -77,12 +109,8 @@ param(
     [int]$InternalChecksTimeoutMinutes = 45,
     [switch]$DryRun,
 
-    # Promotion channel for the public release. Default 'gh-only' produces a
-    # GitHub Release with the tarball attached but does NOT publish to npmjs.
-    # Promote to 'next' or 'latest' later by re-dispatching release.yml on the
-    # mirror with `release_channel=<value>` (this script prints the command).
-    [ValidateSet('gh-only','next','latest','auto')]
-    [string]$Channel = 'gh-only',
+    # Must equal -Tag to deliver to the public mirror without a prompt.
+    [string]$ConfirmPublic,
 
     [Parameter(ParameterSetName = 'CreatePR')]
     [switch]$CreatePR,
@@ -175,7 +203,66 @@ function Get-DeliveryMode {
     if ($CreatePR) { return 'CreatePR' }
     if ($DirectPublish) { return 'DirectPublish' }
     if ($CreateReviewRepo) { return 'CreateReviewRepo' }
-    return 'CreatePR'
+    # No delivery switch: prepare only. Nothing is sent to the public mirror.
+    return 'PrepareOnly'
+}
+
+function Test-ReachesPublic {
+    param([Parameter(Mandatory)][string]$Mode)
+    return $Mode -in @('CreatePR', 'DirectPublish')
+}
+
+function Test-PublishesToNpm {
+    param([Parameter(Mandatory)][string]$Mode)
+    return ($Mode -eq 'DirectPublish') -or ($Mode -eq 'CreatePR' -and $WaitForMerge)
+}
+
+function Write-NpmPublishWarning {
+    param([Parameter(Mandatory)][string]$ReleaseTag)
+    Write-Host ''
+    Write-Host ('!' * 72) -ForegroundColor Red
+    Write-Host " Pushing tag $ReleaseTag to the public mirror PUBLISHES TO NPM." -ForegroundColor Red
+    Write-Host ' release.yml publishes @jagilber-org/index-server to npmjs.org @latest' -ForegroundColor Red
+    Write-Host ' (prereleases go to @next), creates the GitHub Release, pushes the Docker' -ForegroundColor Red
+    Write-Host ' image and publishes MCP Registry metadata. npm versions cannot be reused.' -ForegroundColor Red
+    Write-Host ('!' * 72) -ForegroundColor Red
+    Write-Host ''
+}
+
+function Confirm-PublicDelivery {
+    param(
+        [Parameter(Mandatory)][string]$Mode,
+        [Parameter(Mandatory)][string]$ReleaseTag
+    )
+    if (-not (Test-ReachesPublic -Mode $Mode)) { return }
+    Write-Host ''
+    Write-Host "[publish] Delivery mode $Mode writes to the PUBLIC mirror $RemoteUrl." -ForegroundColor Yellow
+    if ($Mode -eq 'CreatePR') {
+        Write-Host "[publish]   It pushes branch publish/$ReleaseTag there (publicly readable at once) and opens a PR." -ForegroundColor Yellow
+    }
+    if (Test-PublishesToNpm -Mode $Mode) {
+        Write-NpmPublishWarning -ReleaseTag $ReleaseTag
+    } else {
+        Write-Host "[publish]   It does not create $ReleaseTag. Creating that tag later publishes to npm @latest." -ForegroundColor Yellow
+    }
+    if ($ConfirmPublic) {
+        if ($ConfirmPublic -cne $ReleaseTag) {
+            throw "[publish] -ConfirmPublic '$ConfirmPublic' does not match the release tag '$ReleaseTag'. Nothing was done."
+        }
+        Write-Host "[publish] Public delivery confirmed by -ConfirmPublic $ConfirmPublic." -ForegroundColor Green
+        return
+    }
+    if ($DryRun) {
+        Write-Host "[publish] DRY RUN: a real run would ask you to type $ReleaseTag here (or pass -ConfirmPublic $ReleaseTag)." -ForegroundColor DarkYellow
+        return
+    }
+    if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected) {
+        throw "[publish] $Mode reaches the public mirror and needs confirmation. Re-run with -ConfirmPublic $ReleaseTag. Nothing was done."
+    }
+    $typed = Read-Host "Type $ReleaseTag to continue, anything else to stop"
+    if ($typed -cne $ReleaseTag) {
+        throw '[publish] Public delivery not confirmed. Nothing was done.'
+    }
 }
 
 function Test-CleanGitTree {
@@ -343,11 +430,9 @@ function Invoke-HumanPublish {
         SourcePath = $CleanRoomPath
         RemoteUrl  = $RemoteUrl
         Tag        = $Tag
-        # Suppress the SupportsShouldProcess/ConfirmImpact='High' interactive
-        # prompts in Publish-ToMirror.ps1. The workflow itself is the human
-        # gate (operator launches Invoke-ReleaseWorkflow.ps1 for public
-        # delivery); a second per-push prompt just causes the pipeline to hang
-        # waiting on stdin under non-interactive runners.
+        # Confirm-PublicDelivery already required the operator to type the tag
+        # (or pass -ConfirmPublic) before any step ran, so Publish-ToMirror's
+        # ConfirmImpact='High' prompt would only ask the same question again.
         Confirm    = $false
     }
 
@@ -365,10 +450,13 @@ function Invoke-HumanPublish {
             $publishArgs['ReviewOrg'] = $ReviewOrg
         }
     } else {
-        $publishArgs['CreatePR'] = $true
+        throw '[publish] Invoke-HumanPublish called without a delivery switch.'
     }
 
     $publishScript = Join-Path $PSScriptRoot 'Publish-ToMirror.ps1'
+    if (Test-PublishesToNpm -Mode (Get-DeliveryMode)) {
+        Write-NpmPublishWarning -ReleaseTag $Tag
+    }
     Invoke-Step "HUMAN ONLY - Publish-ToMirror.ps1 ($((Get-DeliveryMode)))" ({
         & $publishScript @publishArgs
     }.GetNewClosure()) -SkipWhenDryRun
@@ -418,6 +506,8 @@ if (-not $CleanRoomPath) {
 
 $deliveryMode = Get-DeliveryMode
 Write-Host "[publish] Delivery mode: $deliveryMode"
+# Checked before every other step so a refusal costs nothing (#867, SR-12).
+Confirm-PublicDelivery -Mode $deliveryMode -ReleaseTag $Tag
 
 $packageManifest = Get-RequiredJson (Join-Path $repoRoot 'package.json')
 $serverManifest = Get-RequiredJson (Join-Path $repoRoot 'server.json')
@@ -450,12 +540,26 @@ if ($SkipPreflight) {
     Invoke-Step 'pre-commit run --all-files (skip no-commit-to-branch)' { Invoke-PreCommitReleasePreflight } -SkipWhenDryRun
     Invoke-Step 'npm run check:version-parity' { npm run check:version-parity } -SkipWhenDryRun
     Invoke-Step 'npm run typecheck' { npm run typecheck } -SkipWhenDryRun
+    # Release gates (#867, SR-02): release.yml publishes a tarball, which skips
+    # prepublishOnly, so the audits run explicitly here and in release.yml.
+    Invoke-Step 'npm run audit (lockfile, prod, high+)' { npm run audit } -SkipWhenDryRun
+    Invoke-Step 'npm run audit:consumer (packed tarball, no overrides)' { npm run audit:consumer } -SkipWhenDryRun
+    Invoke-Step 'npm run validate:npm-files (licence notices current)' { npm run validate:npm-files } -SkipWhenDryRun
     Invoke-Step 'npm run test:fast' { npm run test:fast } -SkipWhenDryRun
 }
 
 Write-Phase 'Phase 2: Internal release push'
 
 if ($PushInternal) {
+    if (-not $DryRun) {
+        $tagType = git cat-file -t "refs/tags/$Tag" 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $tagType) {
+            throw "[publish] Tag $Tag does not exist locally. Create it on the release commit first: git tag -a $Tag -m 'Release $Tag'"
+        }
+        if ($tagType.Trim() -ne 'tag') {
+            throw "[publish] Tag $Tag is a lightweight tag. git push --follow-tags pushes only annotated tags. Recreate it: git tag -d $Tag; git tag -a $Tag -m 'Release $Tag'"
+        }
+    }
     Invoke-Step "git push $ReleaseRemote $ReleaseBranch --follow-tags" {
         git push $ReleaseRemote $ReleaseBranch --follow-tags
     } -SkipWhenDryRun
@@ -475,7 +579,7 @@ if ($PushInternal) {
     Write-Host "[publish] Internal push not requested. Add -PushInternal after review to push $ReleaseBranch and tags to $ReleaseRemote, verify refs, and wait for internal checks."
 }
 
-Write-Phase 'Phase 3: Build and deploy locally'
+Write-Phase 'Phase 3: Build'
 
 if ($SkipBuild) {
     Write-Host '[publish] Skipping build (-SkipBuild specified)'
@@ -483,12 +587,11 @@ if ($SkipBuild) {
     Invoke-Step 'npm run build' { npm run build } -SkipWhenDryRun
 }
 
+# A public release does not deploy to the operator's local install (#867):
+# `deploy-local.ps1 -Overwrite` used to run here and deleted the install's
+# data/ folder, including the SQLite catalog. Deploy separately if wanted.
 if ($SkipDeploy) {
-    Write-Host '[publish] Skipping deploy-local (-SkipDeploy specified)'
-} else {
-    Invoke-Step 'deploy-local.ps1 -Both -Rebuild -Overwrite' {
-        pwsh -NoProfile -File (Join-Path $PSScriptRoot 'deploy\deploy-local.ps1') -Both -Rebuild -Overwrite
-    } -SkipWhenDryRun
+    Write-Host '[publish] -SkipDeploy is no longer needed: the release never deploys locally.' -ForegroundColor DarkGray
 }
 
 Write-Phase 'Phase 4: Prepare clean-room public snapshot'
@@ -501,6 +604,7 @@ if ($SkipCleanRoom) {
             -LocalPath $CleanRoomPath `
             -RemoteUrl $RemoteUrl `
             -Tag $Tag `
+            -MatchRemoteRef "$ReleaseRemote/$ReleaseBranch" `
             -Force
     } -SkipWhenDryRun
 }
@@ -522,62 +626,42 @@ if (-not $DryRun) {
 
 Write-Phase 'Phase 5: Public mirror delivery'
 
-Write-Host "Public delivery mode is $deliveryMode. This phase is human-only and still relies on Publish-ToMirror.ps1 safety gates." -ForegroundColor Yellow
-Invoke-HumanPublish
-
-if ($DryRun) {
-    Write-Host ''
-    Write-Host '[publish] Dry run complete. No checks, build, deploy, clean-room copy, push, or public delivery was executed.' -ForegroundColor Green
-}
-
-# ----------------------------------------------------------------
-# Phase 6: Promotion guidance
-# ----------------------------------------------------------------
-Write-Phase 'Phase 6: Promotion channel summary'
-
 $mirrorRepo = $null
 if ($RemoteUrl -match 'github\.com[:/]+([^/]+/[^/.]+)') {
     $mirrorRepo = $Matches[1]
 }
 
-Write-Host "Channel        : $Channel" -ForegroundColor Cyan
-if ($mirrorRepo) {
-    Write-Host "Mirror repo    : $mirrorRepo" -ForegroundColor Cyan
+if ($deliveryMode -eq 'PrepareOnly') {
+    Write-Host '[publish] Prepare only: nothing was sent to the public mirror, nothing was tagged or published.' -ForegroundColor Green
+    Write-Host ''
+    Write-Host 'Next, when the clean room above has been reviewed:' -ForegroundColor White
+    Write-Host "  1. Open the public mirror PR (pushes branch publish/$Tag to the PUBLIC repo):" -ForegroundColor White
+    Write-Host "       pwsh -NoProfile -File scripts\Invoke-ReleaseWorkflow.ps1 -SkipPreflight -SkipBuild -CreatePR -ConfirmPublic $Tag" -ForegroundColor Yellow
+    Write-Host "  2. Review and merge that PR on $mirrorRepo." -ForegroundColor White
+    Write-Host "  3. Create $Tag on the mirror merge commit. THIS PUBLISHES TO NPM $(if ($Tag -match '-') { '@next' } else { '@latest' }):" -ForegroundColor White
+    Write-Host "       `$sha = gh pr view <PR#> --repo $mirrorRepo --json mergeCommit --jq .mergeCommit.oid" -ForegroundColor Yellow
+    Write-Host "       gh api -X POST repos/$mirrorRepo/git/refs -f ref='refs/tags/$Tag' -f sha=`$sha" -ForegroundColor Yellow
+    Write-Host "     (or add -WaitForMerge to step 1 to have the script create the tag after the merge)" -ForegroundColor DarkGray
+} else {
+    Write-Host "Public delivery mode is $deliveryMode. Publish-ToMirror.ps1 enforces its own gates (manifest hash, sanctioned remote)." -ForegroundColor Yellow
+    Invoke-HumanPublish
 }
+
+if ($DryRun) {
+    Write-Host ''
+    Write-Host '[publish] Dry run complete. No checks, build, clean-room copy, push, or public delivery was executed.' -ForegroundColor Green
+}
+
+Write-Phase 'What a mirror tag does'
+Write-Host "Mirror repo    : $mirrorRepo" -ForegroundColor Cyan
 Write-Host "Tag            : $Tag" -ForegroundColor Cyan
 Write-Host ''
-
-switch ($Channel) {
-    'gh-only' {
-        Write-Host 'gh-only: tag push will produce a GitHub Release with the tarball attached.' -ForegroundColor Green
-        Write-Host 'No npmjs publish will occur. Testers install via:' -ForegroundColor Green
-        if ($mirrorRepo) {
-            Write-Host "  npm install -g https://github.com/$mirrorRepo/releases/download/$Tag/jagilber-org-index-server-$($Tag.TrimStart('v')).tgz" -ForegroundColor White
-        }
-        Write-Host ''
-        Write-Host 'When ready to promote to npmjs, run on the mirror:' -ForegroundColor Yellow
-        if ($mirrorRepo) {
-            Write-Host "  gh workflow run release.yml -R $mirrorRepo -f release_channel=next   # → publishes @next" -ForegroundColor White
-            Write-Host "  gh workflow run release.yml -R $mirrorRepo -f release_channel=latest # → publishes @latest" -ForegroundColor White
-        }
-    }
-    'next' {
-        Write-Host 'next: release will publish to npmjs with --tag next (does NOT touch @latest).' -ForegroundColor Green
-        Write-Host 'Users opt in via:' -ForegroundColor Green
-        Write-Host '  npm install -g @jagilber-org/index-server@next' -ForegroundColor White
-    }
-    'latest' {
-        Write-Host 'latest: release will publish to npmjs with --tag latest (default channel).' -ForegroundColor Green
-        Write-Host 'Users install via:' -ForegroundColor Green
-        Write-Host '  npm install -g @jagilber-org/index-server' -ForegroundColor White
-    }
-    'auto' {
-        Write-Host 'auto: release.yml will infer channel from version (prerelease => next, clean semver => latest).' -ForegroundColor Green
-    }
-}
-
-if ($Channel -ne 'gh-only' -and $mirrorRepo) {
-    Write-Host ''
-    Write-Host 'NOTE: tag push triggers release.yml in gh-only mode by default. To run with this channel, dispatch explicitly:' -ForegroundColor Yellow
-    Write-Host "  gh workflow run release.yml -R $mirrorRepo -f release_channel=$Channel" -ForegroundColor White
+Write-Host "Pushing $Tag to the mirror runs release.yml, which publishes to npmjs.org:" -ForegroundColor White
+Write-Host '  clean version (1.50.0)       -> npm dist-tag @latest  (every `npm i -g @jagilber-org/index-server`)' -ForegroundColor White
+Write-Host '  prerelease (1.50.0-rc.1)     -> npm dist-tag @next' -ForegroundColor White
+Write-Host 'This is intentional (owner decision 2026-09-16, commit 0c75900d): npm had fallen months behind' -ForegroundColor DarkGray
+Write-Host 'while tag pushes were GitHub-only. To release without npm, do not push the tag; dispatch on main' -ForegroundColor DarkGray
+Write-Host '(the GitHub Release then creates the tag with the workflow token, which starts no further run):' -ForegroundColor DarkGray
+if ($mirrorRepo) {
+    Write-Host "  gh workflow run release.yml -R $mirrorRepo --ref main -f dry_run=false -f release_channel=gh-only" -ForegroundColor White
 }

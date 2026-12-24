@@ -6,6 +6,9 @@ import Ajv from 'ajv';
 import addFormats from 'ajv-formats';
 import draft7MetaSchema from 'ajv/dist/refs/json-schema-draft-07.json'; // hallucination-allowlist: AJV publishes this draft-07 meta-schema path.
 import { autoSeedBootstrap, _getCanonicalSeeds } from '../services/seedBootstrap';
+import { ClassificationService } from '../services/classificationService';
+import type { InstructionEntry } from '../models/instruction';
+import { hashBody } from '../services/canonical';
 import { invalidate } from '../services/indexContext';
 import { getHandler } from '../server/registry';
 import { reloadRuntimeConfig } from '../config/runtimeConfig';
@@ -108,11 +111,95 @@ describe('autoSeedBootstrap', () => {
         // Surface ajv errors in the failure message for easy diagnosis.
         throw new Error(`seed ${s.file} failed schema: ${JSON.stringify(validate.errors, null, 2)}`);
       }
-      // Also assert sourceHash is the sha256 of the body shape integrity_verify
-      // sees after loader normalization. The loader trims body text in memory,
-      // so matching only a 64-hex shape is not enough to catch boot-time drift.
-      expect(data.sourceHash).toBe(crypto.createHash('sha256').update(String(data.body || '').trim(), 'utf8').digest('hex'));
+      // Also assert sourceHash is the hash integrity_verify actually computes.
+      // #643: this asserted a RAW sha256 of the trimmed body, which agreed with
+      // the verifier only because every seed body happens to be clean -- raw
+      // and canonical hashing coincide on clean input. It would have gone on
+      // passing the moment a seed gained a CRLF or a trailing space, while
+      // integrity_verify rejected that seed on every boot. Pin the real rule.
+      expect(data.sourceHash).toBe(hashBody(String(data.body || '').trim()));
     }
+  });
+
+  // Regression (issue #594): a canonical seed declares BOTH `priority` and
+  // `priorityTier`. ClassificationService.normalize only derives the tier when
+  // one is absent (`entry.priorityTier || computePriorityTier(...)`), so a
+  // hand-written tier is never reconciled against the priority number it is
+  // supposed to bucket. `000-bootstrapper` shipped `priority: 100` -- the least
+  // important value on a 1-100 scale where lower wins, and the number that
+  // actually orders results (sortStructuralResults in handlers.search.ts) and
+  // feeds computeRisk -- next to `priorityTier: 'P1'`, the most important tier.
+  //
+  // The P1/P2/P3/P4 band boundaries are deliberately NOT restated here (TS-10):
+  // the expected tier is produced by re-running the real production normalizer
+  // over the written seed with `priorityTier` removed. computePriorityTier also
+  // promotes any mandatory/critical entry to P1 regardless of its priority
+  // number, and that override is what masked this contradiction, so the
+  // priority-derived expectation neutralizes it to isolate the band the number
+  // itself selects.
+  it('every seeded priorityTier matches the tier derived from its priority', () => {
+    const dir = makeTempDir();
+    process.env.INDEX_SERVER_DIR = dir;
+    autoSeedBootstrap();
+    const classifier = new ClassificationService();
+    const mismatches: string[] = [];
+    for(const s of seeds){
+      const data = JSON.parse(fs.readFileSync(path.join(dir, s.file),'utf8')) as InstructionEntry;
+      const fromPriority = classifier.normalize({ ...data, priorityTier: undefined, requirement: 'recommended' }).priorityTier;
+      if(data.priorityTier !== fromPriority){
+        mismatches.push(`${s.id}: priority=${data.priority} declares priorityTier=${data.priorityTier} but the derivation rule yields ${fromPriority}`);
+      }
+      // The declared tier must also survive the full derivation (priority plus
+      // the requirement escape hatch) so neither input can drift on its own.
+      expect(classifier.normalize({ ...data, priorityTier: undefined }).priorityTier).toBe(data.priorityTier);
+    }
+    expect(mismatches).toEqual([]);
+  });
+
+  // Companion to the test above (#594 review). Changing a seed's `priority`
+  // also moves its derived `riskScore`, because computeRisk reads priority and
+  // requirement and nothing else (classificationService.ts:112-116) --
+  // lowering 000-bootstrapper from 100 to 5 took it from 50 to 145. That was an
+  // unflagged side effect the first time; this pins the whole derived set so it
+  // cannot happen silently again.
+  //
+  // The seeds deliberately do NOT pin riskScore. `normalize` honors a
+  // caller-supplied value when present (#350,`classificationService.ts:73`), so
+  // a hardcoded score would freeze out of sync with the priority it summarizes
+  // -- reintroducing exactly the class of defect #594 fixed. Assertion 1 guards
+  // that. Assertion 2 proves the stored value is the real computeRisk output
+  // (the formula is never restated here, per TS-10). Assertion 3 is a golden
+  // table, so a future priority edit fails loudly with the new numbers instead
+  // of moving a governance field unnoticed -- assertions 1 and 2 alone can
+  // never fail while the seeds stay derived, and a check that cannot fail is
+  // not a check.
+  it('seed riskScore stays derived from priority and requirement', () => {
+    const dir = makeTempDir();
+    process.env.INDEX_SERVER_DIR = dir;
+    autoSeedBootstrap();
+    const classifier = new ClassificationService();
+    // Flat formatted lines rather than nested objects: vitest collapses a
+    // nested-object diff to "{ …(3) } to deeply equal { …(3) }", which tells
+    // the next engineer nothing about which number moved.
+    const golden = [
+      '000-bootstrapper         priority=5   tier=P1  riskScore=145',
+      '001-lifecycle-bootstrap  priority=99  tier=P4  riskScore=21',
+      '002-content-model        priority=95  tier=P4  riskScore=25',
+      '003-content-types        priority=94  tier=P4  riskScore=26',
+    ];
+    const actual: string[] = [];
+    for(const s of seeds){
+      const raw = JSON.parse(fs.readFileSync(path.join(dir, s.file),'utf8')) as InstructionEntry;
+      // 1. never pinned on disk -- the score must keep tracking its inputs
+      expect(`${s.id} riskScore on disk: ${'riskScore' in raw ? raw.riskScore : 'absent'}`)
+        .toBe(`${s.id} riskScore on disk: absent`);
+      const norm = classifier.normalize(raw);
+      // 2. the normalized score is the real production derivation
+      expect(norm.riskScore).toBe(classifier.computeRisk(raw));
+      actual.push(`${s.id.padEnd(24)} priority=${String(raw.priority).padEnd(3)} tier=${norm.priorityTier}  riskScore=${norm.riskScore}`);
+    }
+    // 3. golden values -- update deliberately, never incidentally
+    expect(actual.sort()).toEqual(golden.slice().sort());
   });
 
   it('freshly bootstrapped seeds pass integrity_verify after loader normalization', async () => {

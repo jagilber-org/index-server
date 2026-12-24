@@ -4,16 +4,18 @@ import crypto from 'crypto';
 import { IndexLoader } from './indexLoader';
 import { InstructionEntry } from '../models/instruction';
 import { incrementCounter } from './features';
-import { atomicCreateJson, atomicCreateJsonAsync, atomicWriteJson, atomicWriteJsonAsync } from './atomicFs';
-import { ClassificationService } from './classificationService';
-import { resolveOwner } from './ownershipService';
+import { withRecomputedSourceHash } from './bodyHash';
 import { getRuntimeConfig } from '../config/runtimeConfig';
-import { createStore } from './storage/factory';
-import type { IInstructionStore, ArchiveMeta, ListArchivedOpts, RestoreMode } from './storage/types';
-import { migrateJsonToSqlite } from './storage/migrationEngine';
-import { assertValidInstructionRecord } from './instructionRecordValidation';
-import { validateForDisk } from './loaderSchemaValidator';
-import { migrateInstructionRecord } from '../versioning/schemaVersion';
+import { getStoreForDir, getStoreForWrite, closeStoreHandles } from './storage/storeHandles'; // #705: handle lifecycle lives there; #769: writes never fall back to JSON under sqlite
+import type { ArchiveMeta, ListArchivedOpts, RestoreMode, WriteOptions, WriteOutcome } from './storage/types';
+import { mintCapture } from './storage/captureMeta';
+import { archiveWithHistory, purgeArchivedWithHistory, removeRecord, restoreWithHistory, type HistoryErasure, type RemoveHistory, type RemoveOutcome } from './storage/revisionLifecycle'; // Epic #668 S7
+import { assertIdPathSegment } from './storage/revisionPaths';
+import { recordCaptureStateAtLoad } from './storage/revisionCaptureState'; // Epic #668 S9
+import { prepareForDisk, storeWriteOptions, type EntryWriteOptions } from './entryWritePipeline';
+export type { EntryWriteOptions } from './entryWritePipeline';
+import { assertCatalogReady, _resetCatalogImportLatch } from './storage/catalogPreparation'; // #683/#867: no access before the catalog is prepared
+import { touchVersionSignal, readVersionMTime as readSignalMTime, readVersionToken as readSignalToken } from './indexVersionSignal';
 import { deriveUsageCount, backfillLegacyCounters } from './usageCounters';
 // Usage subsystem — split out for CQ-1 (#461 F-003). Runtime-only import cycle:
 // these functions run during index materialization; indexUsage reads the raw
@@ -33,11 +35,11 @@ import {
   firstSeenAuthority,
 } from './indexUsage';
 import type { UsagePersistRecord, UsageTrackOptions } from './indexUsage';
+import { resolveInstructionsDir } from '../config/pathResolution';
 // Re-export the public usage API + types for backward compatibility (these were
 // previously defined in this module; external importers still import them here).
 export { incrementUsage, scheduleUsagePersist, clearUsageRateLimit, loadUsageSnapshot, __testResetUsageState, getInvariantRepairSummary, _internal };
 export type { UsagePersistRecord, UsageTrackOptions };
-
 // Extended IndexState to retain loader diagnostics so we can expose precise rejection reasons
 // via a forthcoming index_diagnostics tool. Keeping optional properties so older code paths
 // remain unaffected if they don't need diagnostics.
@@ -131,17 +133,6 @@ export function _resetBulkMutationGuard(): void {
   bulkMutationStartedAt = 0;
 }
 
-// Storage backend — created on demand using current instructions directory.
-// Not cached globally because tests change INDEX_SERVER_DIR between runs.
-function getStoreForDir(dir: string): IInstructionStore | null {
-  try {
-    return createStore(undefined, dir);
-  } catch {
-    return null;
-  }
-}
-
-
 // ── Process-scoped latches for noise + work suppression ──────────
 // Symptom that motivated these latches (observed live on dev port 8687,
 // 2026-05-01): every dashboard request triggered ensureLoaded() →
@@ -158,7 +149,9 @@ const autoMigrationAttempted = new Set<string>();
  */
 export function _resetIndexContextProcessLatches(): void {
   autoMigrationAttempted.clear();
+  _resetCatalogImportLatch();
   resetUsageProcessLatches();
+  closeStoreHandles();
 }
 
 /**
@@ -183,7 +176,7 @@ export function getInstructionsDir(){
   const envVal = process.env.INDEX_SERVER_DIR;
   if (envVal === 'undefined') { logWarn('[indexContext] INDEX_SERVER_DIR is the literal string "undefined" — ignoring (likely a test env restore bug)'); }
   const raw = (envVal && envVal !== 'undefined') ? envVal : '';
-  const desired = raw ? path.resolve(raw) : path.join(process.cwd(),'instructions');
+  const desired = resolveInstructionsDir(); // 1.50.0: the config's definition (~ expansion; unset = D-S10 default)
   if(!PINNED_INDEX_SERVER_DIR){
     PINNED_INDEX_SERVER_DIR = desired; LAST_ENV_INDEX_SERVER_DIR = raw || '';
     if(!fs.existsSync(PINNED_INDEX_SERVER_DIR)){
@@ -205,7 +198,7 @@ export function getInstructionsDir(){
 }
 // Centralized tracing utilities
 import { emitTrace, traceEnabled } from './tracing';
-import { logInfo, logWarn } from './logger.js';
+import { logWarn } from './logger.js';
 // Throttled file trace emission (avoid per-get amplification). We emit per-file decisions only
 // on true reloads AND if file signature changed OR time since last emission > threshold.
 // (legacy file-level trace removed in simplified loader)
@@ -225,45 +218,15 @@ export function diagnoseInstructionsDir(){
 }
 // Removed computeDirMeta and related signature hashing in simplified model.
 
-// Simple explicit version marker file touched on every mutation for robust cross-process cache invalidation.
-function getVersionFile(){ return path.join(getInstructionsDir(), '.index-version'); }
-export function touchIndexVersion(){
-  try {
-    const vf = getVersionFile();
-    // Write a monotonically increasing token (time + random) to avoid same-millisecond mtime coalescing on some filesystems
-    const token = `${Date.now()}-${Math.random().toString(36).slice(2,8)}`;
-    fs.writeFileSync(vf, token);
-  } catch { /* ignore */ }
-}
-function readVersionMTime(): number {
-  try {
-    const vf = getVersionFile();
-    if (fs.existsSync(vf)) {
-      const st = fs.statSync(vf);
-      return st.mtimeMs || 0;
-    }
-  } catch { /* ignore */ }
-  // Fallback: when no .index-version file exists, use the instructions
-  // directory's own mtime so the ensureLoaded() cache short-circuit can still
-  // recognize an unchanged source. RCA 2026-05-01 (live dev port 8787 vs an
-  // operator-explored repo with no version file): readVersionMTime() returned
-  // 0, the falsy short-circuit `if (currentVersionMTime && ...)` always failed,
-  // every dashboard poll triggered a full disk reload + simple-reload trace,
-  // saturating the event loop and breaking dashboard imports.
-  try {
-    const baseDir = getInstructionsDir();
-    const st = fs.statSync(baseDir);
-    return st.mtimeMs || 0;
-  } catch { /* ignore */ }
-  return 0;
-}
-function readVersionToken(): string { try { const vf=getVersionFile(); if(fs.existsSync(vf)){ return fs.readFileSync(vf,'utf8').trim(); } } catch { /* ignore */ } return ''; }
+// Cross-process change signal: <dir>/.index-version (json) or the catalog DB's index_version row (sqlite, #683).
+export function touchIndexVersion(){ touchVersionSignal(getInstructionsDir()); }
+const readVersionMTime = (): number => readSignalMTime(getInstructionsDir());
+const readVersionToken = (): string => readSignalToken(getInstructionsDir());
 export function markindexDirty(){ dirty = true; }
 function syncTouchedVersionIntoState(){
   try {
     touchIndexVersion();
-    const vfMTime = (function(){ try { const vf = path.join(getInstructionsDir(), '.index-version'); if(fs.existsSync(vf)){ return fs.statSync(vf).mtimeMs || 0; } } catch { /* ignore */ } return 0; })();
-    const vfToken = (function(){ try { const vf = path.join(getInstructionsDir(), '.index-version'); if(fs.existsSync(vf)){ return fs.readFileSync(vf,'utf8').trim(); } } catch { /* ignore */ } return ''; })();
+    const vfMTime = readVersionMTime(), vfToken = readVersionToken();
     if(state){
       if(vfMTime && state.versionMTime !== vfMTime){ state.versionMTime = vfMTime; }
       if(vfToken && state.versionToken !== vfToken){ state.versionToken = vfToken; }
@@ -290,6 +253,7 @@ function materializeWrittenEntry(record: InstructionEntry){
 }
 
 export function ensureLoaded(): IndexState {
+  assertCatalogReady(); // #867: a read waits for the catalog's preparation (catalogPreparation.ts)
   const baseDir = getInstructionsDir();
   // Always reload if no state or dirty or version file changed.
   const currentVersionMTime = readVersionMTime();
@@ -299,34 +263,12 @@ export function ensureLoaded(): IndexState {
       return state;
     }
   }
-  // Use store for sqlite backend; IndexLoader for json (has normalization/salvaging logic)
+  // sqlite → store (null, with a "may be stale" WARN, when there is no DB or it will not open: see getStoreForDir); json → IndexLoader (normalization/salvaging). Read-only never migrates.
   const backend = getRuntimeConfig().storage?.backend ?? 'json';
   const store = backend === 'sqlite' ? getStoreForDir(baseDir) : null;
-  let result = store ? store.load() : new IndexLoader(baseDir).load();
-  // Auto-migrate JSON → SQLite when JSON files on disk outnumber SQLite rows.
-  // Per-process latch (RCA 2026-05-01): without this, mismatched counts caused by
-  // a few unparseable JSON files (jsonFiles.length permanently > sqlite rows) made
-  // ensureLoaded() re-invoke migrateJsonToSqlite() on every reload tick, causing
-  // INSERT-OR-REPLACE storms and unbounded WAL growth (~1.21 GB observed in dev
-  // before the fix). One attempt per (baseDir, dbPath) per process is enough; if
-  // an operator truly needs a re-migrate, they restart the server.
-  if (store && getRuntimeConfig().storage?.sqliteMigrateOnStart) {
-    const dbPath = getRuntimeConfig().storage?.sqlitePath ?? path.join(process.cwd(), 'data', 'index.db');
-    const latchKey = `${baseDir}|${dbPath}`;
-    if (!autoMigrationAttempted.has(latchKey)) {
-      autoMigrationAttempted.add(latchKey);
-      const jsonFiles = fs.existsSync(baseDir) ? fs.readdirSync(baseDir).filter(f => f.endsWith('.json') && !f.startsWith('_')) : [];
-      if (jsonFiles.length > result.entries.length) {
-        try {
-          const mr = migrateJsonToSqlite(baseDir, dbPath);
-          if (mr.migrated > 0) {
-            logInfo(`[storage] Auto-migrated ${mr.migrated} instruction(s) from JSON → SQLite`);
-            result = store.load();
-          }
-        } catch (err) { logWarn('[storage] Auto-migration failed:', err); }
-      }
-    }
-  }
+  const result = store ? store.load() : new IndexLoader(baseDir, undefined, { noWrites: backend === 'sqlite' }).load(); // S6: the sqlite fallback never writes the JSON dir
+  // #683 one-time import: getStoreForDir ran it on this store before returning it (catalogPreparation.ts, #867 B4).
+  if (store || backend !== 'sqlite') recordCaptureStateAtLoad(baseDir); // S9: a capture-flag change since the last load opens or closes a window
   const byId = new Map<string, InstructionEntry>(); result.entries.forEach(e=>byId.set(e.id,e));
   // Deduplicate list using byId so two on-disk files with the same id field never produce duplicate
   // search results. byId already uses last-write-wins semantics; list must be consistent with it.
@@ -339,9 +281,9 @@ export function ensureLoaded(): IndexState {
   // times per second and saturated the event loop (dashboard imports failed).
   // Re-read the mtime AFTER load so the cached value reflects the post-write
   // state; subsequent calls without source changes will then short-circuit.
+  // The TOKEN stays the pre-load read: a write landing mid-load must force the next reload (#778).
   const postLoadVersionMTime = readVersionMTime();
-  const postLoadVersionToken = readVersionToken();
-  state = { loadedAt: new Date().toISOString(), hash: result.hash, byId, list: deduplicatedList, fileCount: deduplicatedList.length, versionMTime: postLoadVersionMTime || currentVersionMTime, versionToken: postLoadVersionToken || currentVersionToken, loadErrors: result.errors, loadDebug: result.debug, loadSummary: result.summary };
+  state = { loadedAt: new Date().toISOString(), hash: result.hash, byId, list: deduplicatedList, fileCount: deduplicatedList.length, versionMTime: postLoadVersionMTime || currentVersionMTime, versionToken: currentVersionToken, loadErrors: result.errors, loadDebug: result.debug, loadSummary: result.summary };
   dirty = false;
   // Overlay usage snapshot. Snapshot is the AUTHORITATIVE source for monotonic
   // usage counters because incrementUsage flushes to the snapshot but does NOT
@@ -360,7 +302,7 @@ export function ensureLoaded(): IndexState {
 }
 
 export async function ensureLoadedAsync(): Promise<IndexState> {
-  const baseDir = getInstructionsDir();
+  assertCatalogReady(); const baseDir = getInstructionsDir(); // #867: gated as ensureLoaded()
   const currentVersionMTime = readVersionMTime();
   const currentVersionToken = readVersionToken();
   if(state && !dirty){
@@ -373,16 +315,14 @@ export async function ensureLoadedAsync(): Promise<IndexState> {
     return ensureLoaded();
   }
   const result = await new IndexLoader(baseDir).loadAsync();
+  recordCaptureStateAtLoad(baseDir); // S9, as in ensureLoaded()
   const byId = new Map<string, InstructionEntry>(); result.entries.forEach(e=>byId.set(e.id,e));
   const deduplicatedList = Array.from(byId.values());
-  // See RCA comment in ensureLoaded() above: re-read mtime AFTER load to absorb
-  // _manifest.json / _skipped.json side-effect writes.
+  // See the RCA comment in ensureLoaded() above: re-read mtime AFTER load (_manifest.json / _skipped.json side-effect writes); the token stays the pre-load read (#778).
   const postLoadVersionMTime = readVersionMTime();
-  const postLoadVersionToken = readVersionToken();
-  state = { loadedAt: new Date().toISOString(), hash: result.hash, byId, list: deduplicatedList, fileCount: deduplicatedList.length, versionMTime: postLoadVersionMTime || currentVersionMTime, versionToken: postLoadVersionToken || currentVersionToken, loadErrors: result.errors, loadDebug: result.debug, loadSummary: result.summary };
+  state = { loadedAt: new Date().toISOString(), hash: result.hash, byId, list: deduplicatedList, fileCount: deduplicatedList.length, versionMTime: postLoadVersionMTime || currentVersionMTime, versionToken: currentVersionToken, loadErrors: result.errors, loadDebug: result.debug, loadSummary: result.summary };
   dirty = false;
-  // See ensureLoaded() above for DI-1/DI-4 rationale.
-  applyUsageSnapshotOverlay(state);
+  applyUsageSnapshotOverlay(state); // see ensureLoaded() above for the DI-1/DI-4 rationale
   if(traceEnabled(1)){
     try { emitTrace('[trace:ensureLoaded:simple-reload]', { dir: baseDir, count: state.list.length }); } catch { /* ignore */ }
   }
@@ -439,9 +379,9 @@ function applyUsageSnapshotOverlay(s: IndexState){
 // ---------------------------------------------------------------------------
 // Cross-instance index version poller
 // ---------------------------------------------------------------------------
-// Lightweight interval that watches the .index-version file for changes made
-// by OTHER processes. Our own mutations already mark the index dirty when we
-// touch the version file (touchIndexVersion). The poller simply shortens the
+// Lightweight interval that watches the change signal (indexVersionSignal.ts) for
+// changes made by OTHER processes. Our own mutations already mark the index dirty
+// when we touch it (touchIndexVersion). The poller simply shortens the
 // staleness window for read-only processes that never mutate.
 //
 // Design principles:
@@ -623,169 +563,54 @@ export function isDuplicateInstructionWriteError(error: unknown): boolean {
   return message.includes('unique constraint failed') || message.includes('duplicate key');
 }
 
-export function writeEntry(entry: InstructionEntry, opts?: { createOnly?: boolean }){
-  const file = path.join(getInstructionsDir(), `${entry.id}.json`);
+/**
+ * Persist one instruction through the store write primitive: the only way
+ * content reaches the active catalog (Epic #668 S5, design §5.3).
+ * @param entry - The entry to write; normalized, migrated and validated first.
+ * @param opts - Store options plus `mutation`, from which one capture request is minted.
+ * @returns The store's outcome.
+ * @throws PreconditionFailedError on a stale expectedRevision; nothing is written.
+ */
+export function writeEntry(entry: InstructionEntry, opts?: EntryWriteOptions): WriteOutcome {
   // Establish firstSeenTs at the write boundary if the caller omitted it.
   // Semantically firstSeenTs ≤ createdAt always — for fresh entries this is
   // the correct value, and persisting it on disk avoids spurious
   // [invariant-repair] WARN spam on every subsequent getIndexState() poll
   // (RCA 2026-05-01 dev port 8687, third loop in chain after PR #285/#286).
   if(!entry.firstSeenTs){ entry.firstSeenTs = entry.createdAt || new Date().toISOString(); firstSeenAuthority[entry.id] = entry.firstSeenTs; }
-  const classifier = new ClassificationService();
-  let record = classifier.normalize(entry);
-  if(record.owner === 'unowned'){ const auto = resolveOwner(record.id); if(auto){ record.owner = auto; record.updatedAt = new Date().toISOString(); } }
-  record = assertValidInstructionRecord(record);
-  // Run the SAME migration the loader runs on read so the write path is
-  // symmetric with the read path. This brings legacy in-memory records
-  // (carrying old schemaVersion or missing v3+ defaults) up to current
-  // schema BEFORE validateForDisk gates them against the loader schema.
-  // Without this, callers passing legacy records would be silently rejected
-  // by the loader-symmetric validator even though the loader itself would
-  // have migrated them transparently.
-  migrateInstructionRecord(record as unknown as Record<string, unknown>);
-  // Validate against the SAME JSON schema the loader uses at reload time.
-  // This prevents schema drift from silently dropping entries on reload.
-  const diskCheck = validateForDisk(record);
-  if (!diskCheck.valid) {
-    const err = new Error(`Pre-write loader-schema validation failed for '${entry.id}': ${diskCheck.errors?.join('; ')}`);
-    (err as unknown as Record<string, unknown>).validationErrors = diskCheck.errors;
-    (err as unknown as Record<string, unknown>).isInstructionValidation = true;
-    throw err;
-  }
-  const store = getStoreForDir(getInstructionsDir());
-  if (store) {
-    store.write(record, opts);
-  } else if (opts?.createOnly) {
-    atomicCreateJson(file, record);
-  } else {
-    atomicWriteJson(file, record);
-  }
-  // Post-write read-back: verify the file on disk passes the loader schema
-  if (!store) {
-    try {
-      const diskRaw = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
-      const postCheck = validateForDisk(diskRaw);
-      if (!postCheck.valid) {
-        logWarn(`[writeEntry] Post-write validation FAILED for '${entry.id}': ${postCheck.errors?.join('; ')}`);
-      }
-    } catch (readErr) {
-      logWarn(`[writeEntry] Post-write read-back failed for '${entry.id}': ${(readErr as Error).message}`);
-    }
-  }
+  const record = prepareForDisk(entry);
+  // #682: the store assigns contentRevision under its lock/transaction; throws PreconditionFailedError
+  // on a stale expectedRevision. #793 B3: no store means the write is refused, never written around it.
+  const outcome = getStoreForWrite(getInstructionsDir()).write(record, storeWriteOptions(opts));
+  record.contentRevision = outcome.contentRevision;
   materializeWrittenEntry(record);
+  return outcome;
 }
 
-export async function writeEntryAsync(entry: InstructionEntry, opts?: { createOnly?: boolean }){
-  const file = path.join(getInstructionsDir(), `${entry.id}.json`);
-  // See writeEntry: establish firstSeenTs at the write boundary if missing.
-  if(!entry.firstSeenTs){ entry.firstSeenTs = entry.createdAt || new Date().toISOString(); firstSeenAuthority[entry.id] = entry.firstSeenTs; }
-  const classifier = new ClassificationService();
-  let record = classifier.normalize(entry);
-  if(record.owner === 'unowned'){ const auto = resolveOwner(record.id); if(auto){ record.owner = auto; record.updatedAt = new Date().toISOString(); } }
-  record = assertValidInstructionRecord(record);
-  // Mirror the loader's migration step before validating against the loader
-  // schema. See writeEntry for full rationale.
-  migrateInstructionRecord(record as unknown as Record<string, unknown>);
-  // Validate against the SAME JSON schema the loader uses at reload time.
-  const diskCheck = validateForDisk(record);
-  if (!diskCheck.valid) {
-    const err = new Error(`Pre-write loader-schema validation failed for '${entry.id}': ${diskCheck.errors?.join('; ')}`);
-    (err as unknown as Record<string, unknown>).validationErrors = diskCheck.errors;
-    (err as unknown as Record<string, unknown>).isInstructionValidation = true;
-    throw err;
-  }
-  const store = getStoreForDir(getInstructionsDir());
-  if (store) {
-    store.write(record, opts);
-  } else if (opts?.createOnly) {
-    await atomicCreateJsonAsync(file, record);
-  } else {
-    await atomicWriteJsonAsync(file, record);
-  }
-  // Post-write read-back: verify the file on disk passes the loader schema
-  if (!store) {
-    try {
-      const diskRaw = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
-      const postCheck = validateForDisk(diskRaw);
-      if (!postCheck.valid) {
-        logWarn(`[writeEntryAsync] Post-write validation FAILED for '${entry.id}': ${postCheck.errors?.join('; ')}`);
-      }
-    } catch (readErr) {
-      logWarn(`[writeEntryAsync] Post-write read-back failed for '${entry.id}': ${(readErr as Error).message}`);
-    }
-  }
-  materializeWrittenEntry(record);
+/** Async form of {@link writeEntry}, for handlers that await their writes. */
+export async function writeEntryAsync(entry: InstructionEntry, opts?: EntryWriteOptions): Promise<WriteOutcome> {
+  return writeEntry(entry, opts);
 }
-export function removeEntry(id:string){
-  const dir = getInstructionsDir();
-  const store = getStoreForDir(dir);
-  if (store) { store.remove(id); }
-  // Always also unlink the JSON file on disk. After auto-migration
-  // (JSON → SQLite) both representations can coexist; deleting only the
-  // sqlite row leaves an orphan JSON file that the IndexLoader path (used
-  // when backend resolves to 'json' on a later ensureLoaded, or when
-  // auto-migration re-triggers under a different latch key) will
-  // resurrect on the next reload. Removing the file unconditionally keeps
-  // the on-disk and in-store views consistent.
-  const file = path.join(dir, `${id}.json`);
-  try { if(fs.existsSync(file)) fs.unlinkSync(file); } catch { /* ignore */ }
+/** Delete an active record; `history` keeps or erases its revision history (Epic #668 S7, revisionLifecycle.ts). */
+export function removeEntry(id:string, history?: RemoveHistory): RemoveOutcome {
+  // removeRecord unlinks <id>.json on both backends, so the id is checked before either.
+  assertIdPathSegment(id);
+  const out = removeRecord(getStoreForWrite(getInstructionsDir()), getInstructionsDir(), id, history);
   markindexDirty();
+  return out;
 }
 
 // ── Archive lifecycle (spec 006 Phase C) ─────────────────────────────────────
-// Embedding eviction hook — set by the embedding subsystem (or a test) to
-// receive notifications when an instruction is archived or permanently purged.
-// IndexContext does not import the embedding store directly: this keeps the
-// dependency direction one-way (services → IndexContext) and makes the wiring
-// trivially mockable in unit tests.
-//
-// Per plan §6:
-//   - archive(id) → evict(id)   (drop the vector + entryHash; archived ids
-//                                must not surface in semantic search)
-//   - purge(id)   → evict(id)   (same reason — entry is irrecoverable)
-//   - restore(id) → markStale(id) (vector retained but flagged for refresh;
-//                                  body may have drifted relative to cache)
-export interface EmbeddingEvictionHook {
-  evict?(id: string): void;
-  markStale?(id: string): void;
-}
-let embeddingEvictionHook: EmbeddingEvictionHook | null = null;
-/**
- * Register a callback invoked when an entry is archived / purged / restored.
- * Best-effort: hook errors are swallowed so archive operations never fail
- * because of an embedding cache issue.
- */
-export function setEmbeddingEvictionHook(hook: EmbeddingEvictionHook | null): void {
-  embeddingEvictionHook = hook;
-}
-/** Test-only accessor for the currently registered hook. @internal */
-export function _getEmbeddingEvictionHookForTests(): EmbeddingEvictionHook | null {
-  return embeddingEvictionHook;
-}
-function safeEvictEmbedding(id: string): void {
-  const hook = embeddingEvictionHook;
-  if (!hook?.evict) return;
-  try { hook.evict(id); } catch (err) {
-    try { logWarn(`[archive] embedding evict('${id}') failed: ${err instanceof Error ? err.message : 'unknown'}`); } catch { /* ignore */ }
-  }
-}
-export function safeMarkStaleEmbedding(id: string): void {
-  const hook = embeddingEvictionHook;
-  if (!hook?.markStale) return;
-  try { hook.markStale(id); } catch (err) {
-    try { logWarn(`[archive] embedding markStale('${id}') failed: ${err instanceof Error ? err.message : 'unknown'}`); } catch { /* ignore */ }
-  }
-}
+// Embeddings need no notification from here (#675). Semantic search only scores
+// active entries, getInstructionEmbeddings prunes vectors for ids that left the
+// active set on its next pass, and each vector is keyed on the exact text it
+// was embedded from, so a restored or edited entry is re-embedded iff its text
+// changed. The former evict/markStale hook was never registered in production.
 
-// File-mode fallback paths (mirror removeEntry's pattern): when getStoreForDir
-// returns null (factory failure), we operate on the .archive/<id>.json layout
-// directly so callers in JSON-only environments still get a working API.
+// Read-side fallbacks only: the archive read accessors below read .archive/<id>.json when
+// there is no JSON store. Writes never fall back (#793 B3): getStoreForWrite refuses instead.
 function archiveDirPath(): string { return path.join(getInstructionsDir(), '.archive'); }
-function archiveFilePath(id: string): string { return path.join(archiveDirPath(), `${id}.json`); }
-function ensureArchiveDirExists(): void {
-  const dir = archiveDirPath();
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-}
+function archiveFilePath(id: string): string { assertIdPathSegment(id); return path.join(archiveDirPath(), `${id}.json`); }
 function readArchiveFileFallback(id: string): InstructionEntry | null {
   const file = archiveFilePath(id);
   if (!fs.existsSync(file)) return null;
@@ -799,83 +624,18 @@ function readArchiveFileFallback(id: string): InstructionEntry | null {
   }
 }
 
-function archiveEntryFallback(id: string, meta?: ArchiveMeta): InstructionEntry {
-  const activeFile = path.join(getInstructionsDir(), `${id}.json`);
-  if (!fs.existsSync(activeFile)) {
-    throw new Error(`archive: no active entry with id "${id}"`);
-  }
-  const raw = fs.readFileSync(activeFile, 'utf-8').replace(/^\uFEFF/, '');
-  const active = JSON.parse(raw) as InstructionEntry;
-  const archived: InstructionEntry = {
-    ...active,
-    archivedAt: meta?.archivedAt ?? new Date().toISOString(),
-    archivedBy: meta?.archivedBy,
-    archiveReason: meta?.archiveReason,
-    archiveSource: meta?.archiveSource,
-    restoreEligible: meta?.restoreEligible ?? true,
-  };
-  ensureArchiveDirExists();
-  const archivePath = archiveFilePath(id);
-  atomicWriteJson(archivePath, archived);
-  try {
-    fs.unlinkSync(activeFile);
-  } catch (err) {
-    try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* swallow */ }
-    throw err instanceof Error ? err : new Error('archive: failed to remove active file');
-  }
-  return archived;
-}
-
-function restoreEntryFallback(id: string, mode: RestoreMode): InstructionEntry {
-  const archived = readArchiveFileFallback(id);
-  if (!archived) {
-    throw new Error(`restore: no archived entry with id "${id}"`);
-  }
-  if (archived.restoreEligible === false) {
-    throw new Error(`restore: entry "${id}" is marked restoreEligible=false (ineligible)`);
-  }
-  const activePath = path.join(getInstructionsDir(), `${id}.json`);
-  if (fs.existsSync(activePath) && mode !== 'overwrite') {
-    throw new Error(`restore: active entry with id "${id}" already exists (collision)`);
-  }
-  const restored: InstructionEntry = { ...archived };
-  delete restored.archivedAt;
-  delete restored.archivedBy;
-  delete restored.archiveReason;
-  delete restored.archiveSource;
-  delete restored.restoreEligible;
-  const archivePath = archiveFilePath(id);
-  atomicWriteJson(activePath, restored);
-  try {
-    if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath);
-  } catch (err) {
-    if (mode !== 'overwrite') {
-      try { if (fs.existsSync(activePath)) fs.unlinkSync(activePath); } catch { /* swallow */ }
-    }
-    throw err instanceof Error ? err : new Error('restore: failed to remove archive file');
-  }
-  return restored;
-}
-
-function purgeEntryFallback(id: string): void {
-  const file = archiveFilePath(id);
-  try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch { /* no-op */ }
-}
-
 /**
  * Archive an active entry. Atomic at the storage layer (the entry never
  * appears in both active + archive sets at rest). Invalidates the in-memory
- * index and emits an embedding eviction so the archived id cannot surface
- * in semantic search results.
+ * index; the archived id drops out of semantic search because search only
+ * scores active entries (#675).
  *
  * @throws If no active entry with the given id exists.
  */
 export function archiveEntry(id: string, meta?: ArchiveMeta): InstructionEntry {
-  const store = getStoreForDir(getInstructionsDir());
-  const archived = store ? store.archive(id, meta) : archiveEntryFallback(id, meta);
+  const archived = archiveWithHistory(getStoreForWrite(getInstructionsDir()), id, meta); // + `archived` event (Epic #668 S7)
   invalidate();
   touchIndexVersion();
-  safeEvictEmbedding(id);
   return archived;
 }
 
@@ -886,63 +646,51 @@ export function archiveEntry(id: string, meta?: ArchiveMeta): InstructionEntry {
  * @param opts.mode - Collision behaviour when an active entry already exists.
  *   Defaults to `'reject'`. Use `'overwrite'` to replace the active entry.
  *
- * @remarks Does NOT pre-compute the embedding (plan §6): the entry is marked
- * stale so the next refresh recomputes the vector. This keeps restore cheap.
+ * @remarks Does NOT pre-compute the embedding (plan §6): the next refresh
+ * embeds it if its text has no cached vector (#675). This keeps restore cheap.
  *
  * @throws If no archived entry exists, the entry is `restoreEligible:false`,
  *   or an active entry with the same id exists and `mode !== 'overwrite'`.
  */
 export function restoreEntry(id: string, opts?: { mode?: RestoreMode }): InstructionEntry {
   const mode: RestoreMode = opts?.mode ?? 'reject';
-  const store = getStoreForDir(getInstructionsDir());
-  const restored = store ? store.restore(id, mode) : restoreEntryFallback(id, mode);
+  // Epic #668 S5: an overwrite displaces the active record, which is captured (§8).
+  const restored = restoreWithHistory(getStoreForWrite(getInstructionsDir()), id, mode, mode === 'overwrite' ? { capture: mintCapture('restore-overwrite') } : undefined);
   invalidate();
   touchIndexVersion();
-  safeMarkStaleEmbedding(id);
   return restored;
 }
 
 /**
- * Permanently delete an archived entry. Irreversible.
+ * Delete an archived entry with its revision history and events (Epic #668 S7).
  * No-op if the id is not present in the archive store.
  */
-export function purgeEntry(id: string): void {
-  const store = getStoreForDir(getInstructionsDir());
-  if (store) { store.purge(id); } else { purgeEntryFallback(id); }
+export function purgeEntry(id: string): HistoryErasure {
+  const out = purgeArchivedWithHistory(getStoreForWrite(getInstructionsDir()), id);
   invalidate();
   touchIndexVersion();
-  safeEvictEmbedding(id);
+  return out;
 }
 
 /**
  * Update an archived entry in place without round-tripping through the active
- * surface. The entry must already exist in the archive store; archive
- * metadata fields on `entry` are honored (callers should preserve them from
- * the original archived record).
+ * surface. Archive metadata on `entry` is honored (callers preserve it from the
+ * original record); `sourceHash` is NOT -- it is recomputed from the body (#684).
+ * Runs the same normalize + migrate + validate pipeline as writeEntry (DI-4),
+ * and a material edit captures the displaced archived record (Epic #668 S5).
  *
+ * @param input - The full archived entry.
+ * @param opts.expectedRevision - Compare-and-swap against the archived record (design §5.2).
  * @throws If no archived entry exists with `entry.id`.
+ * @throws PreconditionFailedError on a stale expectedRevision; nothing is written.
  */
-export function updateArchivedEntry(entry: InstructionEntry): InstructionEntry {
-  const id = entry.id;
+export function updateArchivedEntry(input: InstructionEntry, opts?: { expectedRevision?: number }): InstructionEntry {
+  const id = input.id;
   if (!id) throw new Error('updateArchivedEntry: entry.id is required');
-  const store = getStoreForDir(getInstructionsDir());
-  let updated: InstructionEntry;
-  if (store) {
-    updated = store.updateArchived(entry);
-  } else {
-    const file = archiveFilePath(id);
-    if (!fs.existsSync(file)) {
-      throw new Error(`updateArchived: no archived entry with id "${id}"`);
-    }
-    ensureArchiveDirExists();
-    atomicWriteJson(file, entry);
-    updated = entry;
-  }
+  const store = getStoreForWrite(getInstructionsDir()); // #793 B3: refuse before any work
+  const entry = prepareForDisk(withRecomputedSourceHash(input));
+  const updated = store.updateArchived(entry, { expectedRevision: opts?.expectedRevision, capture: mintCapture('archive-edit') });
   touchIndexVersion();
-  // Mark the embedding stale so a future restore-then-search picks up the
-  // edited body. The archived id is currently evicted from active search, so
-  // markStale is a forward-looking signal rather than an immediate refresh.
-  safeMarkStaleEmbedding(id);
   return updated;
 }
 

@@ -1,7 +1,7 @@
-Param(
-  [Parameter(ValueFromRemainingArguments = $true)]
-  [string[]]$Files
-)
+# Files arrive as plain $args, never through a [Parameter()] block (#826): an
+# advanced script binds a tracked file named `-Verbose` (or any common
+# parameter) as a switch, so it silently left the scan.
+$Files = @($args)
 
 $ErrorActionPreference = 'Stop'
 Write-Host "Running pre-commit checks (PII + env-var leak scan)..." -ForegroundColor Cyan
@@ -87,23 +87,35 @@ function Test-IsPublicIpv4 {
 function Get-TargetFiles {
   param([string[]]$CandidateFiles)
 
+  # -LiteralPath throughout (#826): plain -Path treats `[` as a wildcard, so
+  # `docs/a[1].md` tested as missing and was dropped without a word.
   if ($CandidateFiles -and $CandidateFiles.Count -gt 0) {
     return $CandidateFiles | Where-Object {
-      $_ -and (Test-Path $_) -and ($_ -notmatch '^scripts/hooks/pre-commit\.(ps1|mjs)$')
+      if (-not $_ -or $_ -match '^scripts/hooks/pre-commit\.(ps1|mjs)$') { return $false }
+      if (Test-Path -LiteralPath $_ -PathType Leaf) { return $true }
+      # Fail closed: a file we were handed but cannot find was not scanned.
+      Fail "Listed file not found, so it was not scanned: $_"
+      return $false
     }
   }
 
   return git diff --cached --name-only --diff-filter=ACM 2>$null | Where-Object {
-    $_ -and (Test-Path $_) -and ($_ -notmatch '^scripts/hooks/pre-commit\.(ps1|mjs)$')
+    $_ -and (Test-Path -LiteralPath $_) -and ($_ -notmatch '^scripts/hooks/pre-commit\.(ps1|mjs)$')
   }
 }
 
-$allowlistPath = Join-Path $PSScriptRoot '..' '.pii-allowlist'
+# The allowlist lives at the repo root, two levels up from scripts/hooks/
+# (pre-commit.mjs resolves the same file). One level up is scripts/, where no
+# allowlist exists, so every root entry was silently ignored (#826).
+$allowlistPath = Join-Path $PSScriptRoot '..' '..' '.pii-allowlist'
 $piiAllowlist = @()
-if (Test-Path $allowlistPath) {
-  $piiAllowlist = Get-Content $allowlistPath |
+if (Test-Path -LiteralPath $allowlistPath) {
+  $piiAllowlist = Get-Content -LiteralPath $allowlistPath |
     Where-Object { $_ -and -not $_.StartsWith('#') } |
     ForEach-Object { $_.Trim() }
+} else {
+  # Fail closed: a missing allowlist is how the path bug above stayed invisible.
+  Fail "PII allowlist not found at $allowlistPath"
 }
 $piiFileAllowlist = @(
   'package-lock.json', 'security-scan.mjs', 'test_results.txt',
@@ -111,7 +123,8 @@ $piiFileAllowlist = @(
   'copilot-ui.json',                         # dashboard UI config
   'pre-commit.ps1',                          # contains PII regex patterns themselves
   'test-results.json',                       # vitest output with timestamps flagged as credit cards
-  '.pii-allowlist'                           # allowlist file itself contains the patterns it allows
+  'onnxruntime-ThirdPartyNotices.txt',       # verbatim upstream notices (#745); copyright lines carry authors' emails
+  '.pii-allowlist'                         # allowlist file itself contains the patterns it allows
 )
 
 # Full-path exclusions (normalized to forward slashes) — files that intentionally
@@ -243,14 +256,14 @@ function Test-LooksLikePathValue {
 }
 
 $dotenvAdded = 0
-if (Test-Path $dotenvPath) {
+if (Test-Path -LiteralPath $dotenvPath) {
   $minDotenvTokenLen = 16
   $userPathPatterns = @(
     '(?i)C:[\\/]Users[\\/]([^\\/''"\s]+)',
     '/home/([^/''"\s]+)',
     '/Users/([^/''"\s]+)'
   )
-  foreach ($dotenvLine in (Get-Content $dotenvPath -ErrorAction SilentlyContinue)) {
+  foreach ($dotenvLine in (Get-Content -LiteralPath $dotenvPath -ErrorAction SilentlyContinue)) {
     if ($dotenvLine -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$') {
       $dotenvKey = $matches[1]
       $dotenvVal = $matches[2].Trim().Trim('"').Trim("'")
@@ -304,7 +317,10 @@ $lockfilePatterns = @(
 
 # ── 4. Scan target files ───────────────────────────────────────────────────
 $targets = @(Get-TargetFiles -CandidateFiles $Files)
-Info "Scanning $($targets.Count) staged files..."
+# Name the input source: in CI "0 staged files" was the whole bug (#826), and
+# the old label read the same whether files were passed or none were.
+$targetSource = if ($Files -and $Files.Count -gt 0) { 'passed' } else { 'staged' }
+Info "Scanning $($targets.Count) $targetSource files..."
 
 $fileIndex = 0
 foreach($file in $targets) {
@@ -338,7 +354,13 @@ foreach($file in $targets) {
     continue
   }
 
-  $content = Get-Content -Raw -ErrorAction SilentlyContinue -Path $file
+  try {
+    $content = Get-Content -Raw -ErrorAction Stop -LiteralPath $file
+  } catch {
+    # An unreadable target is an unscanned target; never let it pass as empty.
+    Fail "Could not read $file, so it was not scanned: $($_.Exception.Message)"
+    continue
+  }
   if ($null -eq $content) { $content = ''; $lines = @() } else { $lines = $content -split '\r?\n' }
 
   foreach($sp in $secretPatterns) {

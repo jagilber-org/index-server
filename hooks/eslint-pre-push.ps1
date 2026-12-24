@@ -114,9 +114,14 @@ if ($env:TEMPLATE_SKIP_LINT -eq '1') {
     exit 0
 }
 
-$npm = Get-Command npm -ErrorAction SilentlyContinue
-if (-not $npm -and $IsWindows) {
+# On Windows, prefer npm.cmd: Get-Command npm resolves to npm.ps1, which parses
+# its own invocation text, so `& $npm run lint` fails with: Unknown command: "npm"
+$npm = $null
+if ($IsWindows) {
     $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
+}
+if (-not $npm) {
+    $npm = Get-Command npm -ErrorAction SilentlyContinue
 }
 if (-not $npm) {
     Write-Host '[eslint-pre-push] npm is not on PATH but lint is configured; failing closed.' -ForegroundColor Red
@@ -131,7 +136,7 @@ try {
     # Local deviation from template v1.25.0: invoke the CommandInfo directly
     # (& $npm) instead of $npm.Source so PowerShell dispatch works uniformly
     # for paths, aliases, and functions. Tracked upstream:
-    # https://github.com/jagilber-dev/template-repo/issues/63
+    # (template repository issue 63)
     & $npm 'run' 'lint' '--silent'
     $code = $LASTEXITCODE
 } finally {

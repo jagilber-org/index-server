@@ -12,7 +12,9 @@ import { stripGraphTab } from '../adminHtmlTransforms.js';
 import { listRegisteredMethods } from '../../../server/registry.js';
 import { logError } from '../../../services/logger.js';
 import { escapeHtml } from '../utils/escapeHtml.js';
-import { validatePathContainment } from '../utils/pathContainment.js';
+import { validateRealPathContainment } from '../utils/pathContainment.js';
+import { resolvePanelDocLink, PanelDocLinkOptions } from '../utils/panelDocLinks.js';
+import fs from 'fs';
 import { getRuntimeConfig } from '../../../config/runtimeConfig.js';
 
 /**
@@ -43,6 +45,7 @@ export { createScriptsRoutes } from './scripts.routes.js';
 export { createMessagingRoutes } from './messaging.routes.js';
 export { createSqliteRoutes } from './sqlite.routes.js';
 export { createAdminFeedbackRoutes } from './admin.feedback.routes.js';
+export { createRevisionsRoutes } from './revisions.routes.js';
 
 // ---------------------------------------------------------------------------
 // Dashboard-level route mounting (top-level routes, not /api sub-routes)
@@ -57,15 +60,29 @@ export interface DashboardRoutesContext {
   getServerInfo: () => { port: number; host: string; url: string } | null;
 }
 
-function sanitizeDocUrl(rawUrl: string, allowDataImage = false): string {
-  const url = rawUrl.trim();
-  if (!url) return '#';
-  if (/^(https?:\/\/|\/|\.\/|\.\.\/|#)/i.test(url)) return url;
-  if (allowDataImage && /^data:image\//i.test(url)) return url;
-  return '#';
+/** Package root: dist/dashboard/server/routes (or src/...) is four levels down. */
+const PACKAGE_ROOT = path.resolve(__dirname, '..', '..', '..', '..');
+const PANEL_DOCS_DIR = path.join(PACKAGE_ROOT, 'docs', 'panels');
+const SCREENSHOTS_DIR = path.join(PACKAGE_ROOT, 'docs', 'screenshots');
+
+/** What this install ships, read from disk (npm installs ship docs/panels only). */
+function installedDocLinkOptions(): PanelDocLinkOptions {
+  let names: string[] = [];
+  try { names = fs.readdirSync(PANEL_DOCS_DIR).filter((f) => f.endsWith('.md')).map((f) => f.slice(0, -3)); } catch { names = []; }
+  return {
+    panelNames: new Set(names),
+    screenshotExists: (file: string) => { try { return fs.statSync(path.join(SCREENSHOTS_DIR, file)).isFile(); } catch { return false; } },
+  };
 }
 
-export function renderPanelMarkdownHtml(name: string, markdown: string): string {
+/**
+ * Render a panel doc as a standalone HTML page.
+ * @param name panel doc basename (used in the title)
+ * @param markdown raw markdown
+ * @param linkOpts what this install ships; defaults to reading the package's docs/ folder
+ * @returns the HTML page
+ */
+export function renderPanelMarkdownHtml(name: string, markdown: string, linkOpts: PanelDocLinkOptions = installedDocLinkOptions()): string {
   const bodyHtml = escapeHtml(markdown)
     .replace(/^### (.+)$/gm, '<h3>$1</h3>')
     .replace(/^## (.+)$/gm, '<h2>$1</h2>')
@@ -74,13 +91,19 @@ export function renderPanelMarkdownHtml(name: string, markdown: string): string 
     .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m: string, alt: string, url: string) => {
-      const safeUrl = sanitizeDocUrl(url, true);
-      const safeAlt = alt;
-      return `<img src="${safeUrl}" alt="${safeAlt}" style="max-width:100%;border-radius:8px;border:1px solid #1f2a3a;margin:12px 0;">`;
+      const link = resolvePanelDocLink(url, linkOpts, true);
+      if (link.imageMissing) {
+        // Not shipped with this install, and the CSP allows only same-origin images.
+        return `<a href="${link.href}" target="_blank" rel="noopener">${alt || 'Screenshot'} (image)</a>`;
+      }
+      return `<img src="${link.href}" alt="${alt}" style="max-width:100%;border-radius:8px;border:1px solid #1f2a3a;margin:12px 0;">`;
     })
     .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m: string, label: string, url: string) => {
-      const safeUrl = sanitizeDocUrl(url);
-      return `<a href="${safeUrl}" target="_blank" rel="noopener">${label}</a>`;
+      const link = resolvePanelDocLink(url, linkOpts);
+      // Links between panel docs stay in this tab; everything else opens a new one.
+      return link.external
+        ? `<a href="${link.href}" target="_blank" rel="noopener">${label}</a>`
+        : `<a href="${link.href}">${label}</a>`;
     })
     .replace(/^\| (.+) \|$/gm, (_m: string, row: string) => {
       const cells = row.split('|').map((c: string) => c.trim());
@@ -165,13 +188,13 @@ export function mountDashboardRoutes(app: Express, ctx: DashboardRoutesContext):
   app.get('/api/docs/:name', dashboardLimiter, async (req, res) => {
     // Strict basename allowlist: a–z0–9_- only, 1–64 chars. Returns a fresh
     // string from RegExp.exec; the original tainted req.params.name never
-    // reaches path.resolve. validatePathContainment is retained as
+    // reaches path.resolve. validateRealPathContainment is retained as
     // defense-in-depth.
     const name = safeAssetName(req.params.name, /^[a-z0-9_-]{1,64}$/i);
     if (!name) { res.status(400).send('Invalid doc name'); return; }
-    const docsDir = path.resolve(__dirname, '..', '..', '..', '..', 'docs', 'panels');
+    const docsDir = PANEL_DOCS_DIR;
     try {
-      const docPath = validatePathContainment(path.resolve(docsDir, `${name}.md`), docsDir);
+      const docPath = await validateRealPathContainment(path.resolve(docsDir, `${name}.md`), docsDir); // real paths: a link inside docs/panels is not followed out
       const md = await readFile(docPath, 'utf-8');
       res.type('html').send(renderPanelMarkdownHtml(name, md));
     } catch (error) {
@@ -188,9 +211,9 @@ export function mountDashboardRoutes(app: Express, ctx: DashboardRoutesContext):
     // Strict basename allowlist: a–z0–9._- only, must end in .png, 1–80 chars.
     const fileName = safeAssetName(req.params.name, /^[a-z0-9._-]{1,80}\.png$/i);
     if (!fileName) { res.status(400).send('Invalid'); return; }
-    const screenshotsDir = path.resolve(__dirname, '..', '..', '..', '..', 'docs', 'screenshots');
+    const screenshotsDir = SCREENSHOTS_DIR;
     try {
-      const filePath = validatePathContainment(path.resolve(screenshotsDir, fileName), screenshotsDir);
+      const filePath = await validateRealPathContainment(path.resolve(screenshotsDir, fileName), screenshotsDir);
       const data = await readFile(filePath);
       res.setHeader('Content-Type', 'image/png');
       res.setHeader('Cache-Control', 'public, max-age=3600');

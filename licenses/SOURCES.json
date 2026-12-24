@@ -1,0 +1,32 @@
+{
+  "LGPL-3.0.txt": {
+    "url": "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/LGPL-3.0-or-later.txt",
+    "package": "@img/sharp-libvips-*",
+    "version": "1.3.4"
+  },
+  "GPL-3.0.txt": {
+    "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-15.2.0/COPYING3",
+    "package": "@img/sharp-libvips-*",
+    "version": "1.3.4"
+  },
+  "sharp-libvips-THIRD-PARTY-NOTICES.txt": {
+    "url": "https://raw.githubusercontent.com/lovell/sharp-libvips/v1.3.4/THIRD-PARTY-NOTICES.md",
+    "package": "@img/sharp-libvips-*",
+    "version": "1.3.4"
+  },
+  "onnxruntime-LICENSE.txt": {
+    "url": "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.21.0/LICENSE",
+    "package": "onnxruntime-node",
+    "version": "1.21.0"
+  },
+  "onnxruntime-ThirdPartyNotices.txt": {
+    "url": "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.21.0/ThirdPartyNotices.txt",
+    "package": "onnxruntime-node",
+    "version": "1.21.0"
+  },
+  "sqlite-vec-LICENSE-MIT.txt": {
+    "url": "https://raw.githubusercontent.com/asg017/sqlite-vec/v0.1.9/LICENSE-MIT",
+    "package": "sqlite-vec",
+    "version": "0.1.9"
+  }
+}

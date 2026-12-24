@@ -1,9 +1,11 @@
 # Knowledge Store REST API
 
+Three dashboard REST endpoints that store and retrieve cross-repository agent insights.
+
 **Status:** implemented and shipping. This document describes the API **as built**;
 it is no longer an implementation plan.
 **Originally requested by:** mcp-agent-manager `IndexClient`
-**Spec written:** 2026-02-09 · **Rewritten against the code:** 2026-09-12 ([#590](https://github.com/jagilber-dev/index-server/issues/590))
+**Spec written:** 2026-02-09 · **Rewritten against the code:** 2026-09-12; auth checked against 1.50.0
 
 ## Summary
 
@@ -13,18 +15,14 @@ cross-repo agent performance insights:
 | Method | Path | Auth |
 |---|---|---|
 | `POST` | `/api/knowledge` | **admin auth required** — see below |
-| `GET` | `/api/knowledge/search?q=…` | none |
-| `GET` | `/api/knowledge/:key` | none |
+| `GET` | `/api/knowledge/search?q=…` | admin auth applies — see below |
+| `GET` | `/api/knowledge/:key` | admin auth applies — see below |
 
-> **Read the Authentication section before writing a client.** The first
-> version of this document showed `POST /api/knowledge` with no auth
-> middleware and never mentioned authentication at all. mcp-agent-manager's
-> `IndexClient` was written against that text: it posts without an
-> `Authorization` header, treats the response as "endpoint not yet added", and
-> has therefore **never delivered an insight**
-> ([jagilber-dev/agent-manager#157](https://github.com/jagilber-dev/agent-manager/issues/157)).
-> That is what the omission costs, and it is why the contract is stated here
-> normatively rather than left implicit in a code sample.
+> **Read the Authentication section before writing a client.** An earlier
+> version of this document showed `POST /api/knowledge` with no auth and never mentioned
+> authentication. A client written against that text posts without an `Authorization`
+> header, gets 401 once a key is configured, and delivers nothing.
+
 
 ## Authentication
 
@@ -50,16 +48,22 @@ Notes that matter for client authors:
 - The key is compared with `crypto.timingSafeEqual` after a length check, and
   there is **no query-parameter path** — the key travels in the header only, so
   it does not end up in access logs or `Referer`. (Constitution SH-7.)
-- The two `GET` routes are deliberately unauthenticated, consistent with the
-  dashboard-wide policy in `docs/dashboard.md`: mutation routes require admin
-  auth when a key is set, read-only routes stay open. Changing that is a
-  deliberate policy change, not a cleanup.
+- **The two `GET` routes are under the same check in practice.** They carry no
+  auth middleware of their own, but the admin router, mounted before the knowledge
+  routes (`src/dashboard/server/ApiRoutes.ts:200-203`), runs `router.use(dashboardAdminAuth)`
+  for every `/api` request that reaches it (`admin.routes.ts:34`). Measured on 1.50.0 with
+  a key set: `GET /api/knowledge/search?q=x` and `GET /api/knowledge/abc` both return
+  `401 {"error":"Admin API key required. ..."}` without the bearer header. Without a key,
+  loopback callers are accepted and others refused. Send the same `Authorization` header
+  on reads as on writes.
 
 Minimal client:
 
 ```bash
-# loopback, no key configured
+# loopback, no key configured. X-Index-Server is the CSRF proof the dashboard
+# requires on state-changing requests that carry no browser Origin.
 curl -X POST http://127.0.0.1:8789/api/knowledge \
+  -H 'X-Index-Server: 1' \
   -H 'Content-Type: application/json' \
   -d '{"key":"agent-performance:agent-1","content":"…"}'
 
@@ -212,7 +216,7 @@ semantics, `get`, `search` (substring, category filter, limit, empty),
 `delete`, `count`.
 
 `src/tests/unit/knowledgeRoutesAdminAuth.spec.ts` covers the route auth
-contract — the gap that caused agent-manager#157. Every refusal case also
+contract — the gap that made an earlier client deliver nothing. Every refusal case also
 asserts the entry was **not** written, so a refusal cannot be confused with a
 silently-successful write:
 

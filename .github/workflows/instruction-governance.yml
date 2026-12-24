@@ -18,10 +18,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
-      - name: Use Node.js 20
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+      - name: Use Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
-          node-version: 22
+          node-version: 24
           cache: 'npm'
       - name: Install deps
         run: npm ci
@@ -29,11 +29,9 @@ jobs:
         run: npm run build --if-present
       - name: Instruction Lint
         run: npm run lint:instructions
-      - name: Groom Dry Run
-        env:
-          INDEX_SERVER_MUTATION: 1
-        run: |
-          echo '{"jsonrpc":"2.0","id":1,"method":"instructions/groom","params":{"mode":{"dryRun":true,"mergeDuplicates":true,"removeDeprecated":false,"purgeLegacyScopes":true}}}' | node dist/server/index-server.js
-      - name: Integrity Verify
-        run: |
-          echo '{"jsonrpc":"2.0","id":2,"method":"integrity/verify"}' | node dist/server/index-server.js
+      # #867: the "Groom Dry Run" and "Integrity Verify" steps that followed piped
+      # bare JSON-RPC methods (instructions/groom, integrity/verify) into the
+      # server. Neither is an MCP method: the server answers -32601 "Method not
+      # found" and exits 0, so both steps passed without checking anything.
+      # Removed rather than kept as false assurance; lint:instructions above is
+      # the real gate here.

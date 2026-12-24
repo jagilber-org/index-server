@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { validateConfigObject } from '../../../services/mcpConfig/validate';
 import type { McpConfigFormat } from '../../../services/mcpConfig/paths';
 
-const validByFormat: Record<McpConfigFormat, Record<string, unknown>> = {
+// JSON formats only: Codex's config.toml is validated by its own adapter (codexToml.ts).
+const validByFormat: Record<Exclude<McpConfigFormat, 'codex'>, Record<string, unknown>> = {
   vscode: {
     servers: {
       'index-server': {
@@ -70,13 +71,34 @@ describe('mcpConfig schema validation matrix', () => {
     },
   );
 
+  // #704: unknown top-level keys belong to the client (VS Code `sandbox`, Claude
+  // Desktop `preferences`, future keys). Rejecting them made every edit of such
+  // a file fail at the read-phase validation, so they are accepted and preserved.
   it.each(Object.entries(validByFormat) as Array<[McpConfigFormat, Record<string, unknown>]>)(
-    'rejects extra top-level keys for %s',
+    'accepts unknown top-level keys for %s',
     (format, config) => {
-      const invalid = { ...clone(config), unexpectedTopLevelKey: true };
-      expect(validateConfigObject(format, invalid).ok).toBe(false);
+      const withForeign = { ...clone(config), unexpectedTopLevelKey: true };
+      expect(validateConfigObject(format, withForeign).errors).toEqual([]);
     },
   );
+
+  it.each(Object.entries(validByFormat) as Array<[McpConfigFormat, Record<string, unknown>]>)(
+    'rejects the other client\'s top-level key for %s',
+    (format, config) => {
+      const isVsCode = format === 'vscode' || format === 'vscode-global';
+      const wrongKey = isVsCode ? 'mcpServers' : 'servers';
+      const rightKey = isVsCode ? 'servers' : 'mcpServers';
+      const invalid = { ...clone(config), [wrongKey]: {} };
+      const result = validateConfigObject(format, invalid);
+      expect(result.ok).toBe(false);
+      expect(result.errors).toContain(`top-level key "${wrongKey}" is not read by the ${format} client; use "${rightKey}"`);
+    },
+  );
+
+  it('accepts the documented VS Code sandbox top-level key', () => {
+    const config = { ...clone(validByFormat.vscode), sandbox: { network: { allowedDomains: ['example.com'] } } };
+    expect(validateConfigObject('vscode', config).errors).toEqual([]);
+  });
 
   it.each(Object.entries(validByFormat) as Array<[McpConfigFormat, Record<string, unknown>]>)(
     'rejects bad env value types for %s',

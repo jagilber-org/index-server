@@ -6,6 +6,8 @@ import { logWarn } from './logger';
 import { MUTATION } from './toolRegistry';
 import { notifyLifecycleHooks } from './lifecycleHooks';
 import { recordActivityFromAudit } from './activityLog';
+import { rotateLogIfOversized, rotatedLogPath, RotationThrottle } from './logRotation';
+import { DEFAULT_LOG_ROTATION } from '../config/serverConfig';
 
 // Append-only JSONL audit log for all server operations.
 // Each line: { ts, kind, action, ids?, meta? }
@@ -101,6 +103,8 @@ function resolveLogPath() {
   return cachedPath;
 }
 
+const auditRotationThrottle = new RotationThrottle();
+
 /** Reset the cached audit log path, forcing re-resolution on next write. */
 export function resetAuditLogCache(): void {
   cachedKey = undefined;
@@ -193,7 +197,12 @@ export function logAudit(action: string, ids?: string[] | string, meta?: Record<
   }
 
   try {
-    fs.appendFileSync(file, JSON.stringify(entry) + '\n', 'utf8'); // lgtm[js/http-to-file-access] — audit log path from config
+    const line = JSON.stringify(entry) + '\n';
+    // #689: rotate under the same policy as the server log. appendFileSync
+    // reopens the path on every call, so no handle needs refreshing.
+    const policy = getRuntimeConfig().logging.rotation ?? DEFAULT_LOG_ROTATION;
+    if (auditRotationThrottle.due(Buffer.byteLength(line), policy.maxBytes)) rotateLogIfOversized(file, policy);
+    fs.appendFileSync(file, line, 'utf8'); // lgtm[js/http-to-file-access] — audit log path from config
     markAuditWriteSuccess();
   } catch (error) {
     cachedPath = undefined;
@@ -231,10 +240,22 @@ export function logHttpAudit(method: string, route: string, statusCode: number, 
  */
 export function readAuditEntries(limit = 1000): AuditReadResult {
   const file = resolveLogPath();
-  if (!file || !fs.existsSync(file)) return { entries: [], parseErrors: 0 };
+  if (!file) return { entries: [], parseErrors: 0 };
 
   try {
-    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(l => l.trim());
+    // #689: after a rotation the active file may hold fewer than `limit`
+    // lines; fill from the rotated files, newest first, oldest lines first.
+    const policy = getRuntimeConfig().logging.rotation ?? DEFAULT_LOG_ROTATION;
+    const sources = [file, ...Array.from({ length: policy.maxFiles }, (_, i) => rotatedLogPath(file, i + 1))];
+    let lines: string[] = [];
+    for (const src of sources) {
+      if (lines.length >= limit) break;
+      if (!fs.existsSync(src)) {
+        if (src === file) continue;
+        break;
+      }
+      lines = fs.readFileSync(src, 'utf8').split(/\r?\n/).filter(l => l.trim()).concat(lines);
+    }
     const recent = lines.slice(-limit);
     const parsed: AuditEntry[] = [];
     let parseErrors = 0;

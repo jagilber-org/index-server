@@ -178,6 +178,9 @@
         "lastSignaledAt": {
           "type": "string"
         },
+        "contentRevision": {
+          "type": "number"
+        },
         "extensions": {
           "type": "object",
           "additionalProperties": {}

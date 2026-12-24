@@ -110,7 +110,7 @@ describe('issue #605: POST /mcp/rpc runs the stdio guard sequence', () => {
     const { status, body } = await rpc({
       jsonrpc: '2.0',
       method: 'tools/call',
-      params: { name: 'messaging_send', arguments: { channel: 123 } },
+      params: { name: 'messaging_send', arguments: { channel: 123, sender: 'spec', recipients: ['*'], body: 'x' } },
       id: 2,
     });
     expect(status).toBe(400);
@@ -125,7 +125,7 @@ describe('issue #605: POST /mcp/rpc runs the stdio guard sequence', () => {
     const { status, body } = await rpc({
       jsonrpc: '2.0',
       method: 'messaging_send',
-      params: { channel: 123 },
+      params: { channel: 123, sender: 'spec', recipients: ['*'], body: 'x' },
       id: 3,
     });
     expect(status).toBe(400);

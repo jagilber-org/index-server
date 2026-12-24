@@ -18,6 +18,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync, execSync, ExecSyncOptions } from 'child_process';
+import fs from 'fs';
 import path from 'path';
 
 const IMAGE_NAME = 'index-server:test';
@@ -118,14 +119,43 @@ describe.skipIf(!dockerAvailable())('Docker Image Security', () => { // SKIP_OK:
     }
   });
 
-  it('should not contain npm in runtime image (production-only)', () => {
+  it('should not contain native binaries built for another OS (#745)', () => {
     if (!containerReady) return;
-    // npm is useful but its presence in prod images increases attack surface
-    // This test documents the choice; npm IS present in node:alpine
-    // If security policy demands its removal, uncomment the assertion
-    const hasNpm = (() => { try { containerExec('which npm'); return true; } catch { return false; } })();
-    // Informational — npm is present in node:alpine base
-    expect(typeof hasNpm).toBe('boolean');
+    // onnxruntime-node installs every platform's libraries, including the
+    // Windows-only DirectML.dll. Exit 1 lists each PE/Mach-O file under /app.
+    const scripts = path.resolve(__dirname, '../../scripts/build');
+    const out = execFileSync('docker', [
+      'run', '--rm', '--entrypoint', 'node', '-v', `${scripts}:/opt/check:ro`, IMAGE_NAME,
+      '/opt/check/prune-foreign-native-binaries.mjs', '--check', '--root', '/app',
+    ], EXEC_OPTS).toString();
+    expect(out).toContain('[foreign-native] OK');
+  });
+
+  it('should ship the licence notices in /app (#745)', () => {
+    if (!containerReady) return;
+    // The image redistributes node_modules, and the dashboard's ELK files point
+    // to THIRD-PARTY-LICENSES.md. The list of fetched texts is the checkout's
+    // licenses/SOURCES.json, so a text dropped from the image goes red.
+    const sources = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../licenses/SOURCES.json'), 'utf8')) as Record<string, unknown>;
+    const listed = Object.keys(sources);
+    expect(listed.length).toBeGreaterThan(0);
+    const want = [
+      '/app/LICENSE', '/app/THIRD-PARTY-LICENSES.md', '/app/licenses/CONTAINER-NOTICES.txt', '/app/licenses/SOURCES.json',
+      ...listed.map((f) => `/app/licenses/${f}`),
+    ];
+    const missing = containerExec(`for f in ${want.join(' ')}; do [ -s "$f" ] || echo "$f"; done`);
+    expect(missing, 'missing or empty in the image').toBe('');
+  });
+
+  it('should not contain npm, npx or yarn in runtime image (production-only)', () => {
+    if (!containerReady) return;
+    // The Dockerfile deletes the base image's bundled package managers: nothing
+    // at runtime calls them, and npm's vendored dependencies carried every
+    // CRITICAL/HIGH Trivy finding. Each `which` must fail.
+    for (const tool of ['npm', 'npx', 'yarn']) {
+      expect(() => containerExec(`which ${tool}`), `${tool} is in the runtime image`).toThrow();
+    }
+    expect(containerExec('[ -e /usr/local/lib/node_modules/npm ] && echo present || echo absent')).toBe('absent');
   });
 
   it('should have health check responding', async () => {

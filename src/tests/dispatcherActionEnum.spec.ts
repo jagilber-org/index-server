@@ -180,12 +180,18 @@ describe('Dispatcher Action Enum Validation', () => {
     const expectedActions = [
       // Query handlers (instructionActions keys)
       'list', 'listScoped', 'get', 'getEnhanced', 'search', 'diff', 'export', 'query', 'categories', 'dir',
+      // Revision reads: dispatcher-local, like get (Epic #668 S6, design §9)
+      'listRevisions', 'getRevision', 'diffRevisions', 'revisionStatus',
       // Mutation/governance handlers (methodMap keys)
       'add', 'import', 'patch', 'remove', 'reload', 'groom', 'repair', 'enrich',
       'governanceHash', 'governanceUpdate', 'health', 'inspect',
       'archive', 'restore', 'purgeArchive', 'listArchived', 'getArchived',
+      // Revision mutations: admin-tier handlers behind methodMap (Epic #668 S7, design §9)
+      'restoreRevision', 'pruneRevisions',
       // Special-cased dispatcher actions
-      'capabilities', 'batch', 'manifestStatus', 'manifestRefresh', 'manifestRepair'
+      'capabilities', 'batch', 'manifestStatus', 'manifestRefresh', 'manifestRepair',
+      // First-write confirmation through a core tool (#867)
+      'bootstrapRequest', 'bootstrapConfirm'
     ].sort();
     expect([...result.supportedActions].sort()).toEqual(expectedActions);
   }, TIMEOUT);
@@ -422,8 +428,9 @@ describe('Dispatcher Tool Schema Validation', () => {
     expect(schema.properties?.action?.enum).toBeInstanceOf(Array);
     expect(schema.properties?.action?.enum?.length).toBeGreaterThanOrEqual(21);
 
-    // Verify description mentions capabilities
-    expect(schema.properties?.action?.description).toMatch(/capabilities/i);
+    // #687: param descriptions outside the curated set are no longer published;
+    // the pointer to action="capabilities" lives on the tool description.
+    expect(dispatcherTool!.description).toMatch(/action="capabilities"/);
   }, TIMEOUT);
 
   it('dispatcher tool description is comprehensive', async () => {

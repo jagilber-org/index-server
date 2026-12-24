@@ -15,6 +15,7 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import { trackIntervals } from './helpers/clientIntervals';
 
 const CLIENT_JS = path.resolve(__dirname, '..', 'dashboard', 'client', 'js', 'admin.messaging.js');
 const source = fs.readFileSync(CLIENT_JS, 'utf8');
@@ -117,6 +118,12 @@ function renderedIds(): string[] {
   return Array.from(document.querySelectorAll('#messaging-message-list .msg-card'))
     .map(el => (el as HTMLElement).dataset.id || '');
 }
+
+
+// Client modules start intervals on load; stop them after each test (#867 round 4).
+let stopIntervals: (() => number) | null = null;
+beforeEach(() => { stopIntervals = trackIntervals(); });
+afterEach(() => { stopIntervals?.(); stopIntervals = null; });
 
 describe('messaging auto refresh (behavioral)', () => {
   beforeEach(() => {

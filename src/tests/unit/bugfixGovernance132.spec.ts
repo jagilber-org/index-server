@@ -165,7 +165,7 @@ describe('#132 - index_governanceUpdate error handling', () => {
       categories: ['test'],
     };
     ensureLoaded.mockReturnValue(stateWith([existing]));
-    writeEntry.mockImplementation(() => {});
+    writeEntry.mockImplementation(() => ({ contentRevision: 2, contentChanged: true })); // #682 WriteOutcome contract
 
     await import('../../services/handlers/instructions.patch.js');
     const { getLocalHandler } = await import('../../server/registry.js');

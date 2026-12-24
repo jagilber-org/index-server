@@ -103,6 +103,10 @@ export function createLogsRoutes(): Router {
       watchInterval = setInterval(() => {
         try {
           const currentStats = fs.statSync(logFile);
+          // #689: the file shrank, so it was rotated (or truncated). Tail the
+          // new file from its start instead of waiting for it to outgrow the
+          // old size.
+          if (currentStats.size < lastSize) lastSize = 0;
           if (currentStats.size > lastSize) {
             // File has grown, read new content
             const stream = fs.createReadStream(logFile, {

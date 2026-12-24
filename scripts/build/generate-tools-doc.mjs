@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Generates docs/TOOLS-GENERATED.md from the compiled registry (dist output).
+ * Generates docs/tools_generated.md from the compiled registry (dist output).
  * Run after build: npm run build && npm run docs:tools
  *
  * Emitted at the **admin** tier (#587). It was previously generated at
@@ -17,7 +17,7 @@ import { pathToFileURL } from 'url';
 // Re-exported so `src/tests/generateToolsDocSanitization.spec.ts` keeps
 // resolving the symbol through this module; the implementation moved to a
 // side-effect-free file so other generators can import it without triggering
-// a write of docs/TOOLS-GENERATED.md.
+// a write of docs/tools_generated.md.
 export { escapeMarkdownTableCell } from './markdown-cell.mjs';
 import { escapeMarkdownTableCell } from './markdown-cell.mjs';
 
@@ -77,16 +77,16 @@ for(const e of entries){
   lines.push('');
 }
 
-const outPath = path.join(process.cwd(), 'docs', 'TOOLS-GENERATED.md');
+const outPath = path.join(process.cwd(), 'docs', 'tools_generated.md');
 const output = lines.join('\n');
 
 if (process.argv.includes('--check')) {
   const current = fs.existsSync(outPath) ? fs.readFileSync(outPath, 'utf8') : null;
   if (current !== output) {
-    console.error('[tools-doc] FAIL docs/TOOLS-GENERATED.md is stale. Run `npm run docs:tools`.');
+    console.error('[tools-doc] FAIL docs/tools_generated.md is stale. Run `npm run docs:tools`.');
     process.exit(1);
   }
-  console.error(`[tools-doc] OK docs/TOOLS-GENERATED.md matches the registry (${entries.length} tools).`);
+  console.error(`[tools-doc] OK docs/tools_generated.md matches the registry (${entries.length} tools).`);
   process.exit(0);
 }
 

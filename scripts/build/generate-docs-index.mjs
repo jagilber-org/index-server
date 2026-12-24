@@ -20,10 +20,23 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { trackedFiles, docSummary } from '../governance/docs-graph.mjs';
-import { skipOnPublishedMirror } from '../lib/published-mirror.mjs';
+import { readExcludePatterns, isUnpublished } from '../governance/check-publish-exclude.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const OUT = 'docs/docs_index.md';
+
+/**
+ * The documents a new user needs first, in reading order (#867). They are
+ * listed once, in "Start here", and left out of the sections below.
+ */
+const START_HERE = [
+  'docs/quickstart.md',
+  'docs/copilot_setup.md',
+  'docs/use_cases.md',
+  'docs/tools.md',
+  'docs/configuration.md',
+  'docs/migration.md',
+];
 
 /**
  * Path-pattern categories, first match wins.
@@ -34,73 +47,59 @@ const OUT = 'docs/docs_index.md';
  */
 const CATEGORIES = [
   [/^docs\/panels\//, 'Dashboard Panels'],
-  [/^docs\/triage\//, 'Triage Records'],
-  [/^docs\/migration\//, 'Migration Notes'],
-  [/^docs\/diagrams\//, 'Diagrams'],
+  [/^docs\/examples\//, 'Examples'],
   [
-    /^docs\/(architecture|multi_instance_design|graph|manifest|mcp-index-leader-follower-spec)\.md$/,
-    'Architecture & Design',
+    /^docs\/(interactive_setup_walkthrough|mcp_configuration|cert_init|network_privacy)\.md$/,
+    'Setup & Clients',
   ],
   [
-    /^docs\/(configuration|runtime_config_mapping|mcp_configuration|vscode_mcp|network-privacy)\.md$/,
-    'Configuration',
+    /^docs\/(tools_generated|content_guidance|graph|messaging|revision_history|lifecycle_hooks|versioning|knowledge_api_spec|client_scripts|sqlite_admin_api)\.md$/,
+    'Using Index Server',
   ],
   [
-    /^docs\/(tools|TOOLS-GENERATED|knowledge_api_spec|messaging|client_scripts|graph)\.md$/,
-    'API & Tools',
+    /^docs\/(dashboard|deployment|docker_deployment|tracing|release_notes_.*)\.md$/,
+    'Operating & Upgrading',
   ],
   [
-    /^docs\/(quickstart|interactive_setup_walkthrough|copilot-cli-quick-setup-guide|gpt5_mcp_.*|powershell_mcp_guide|mcp_stdio_logging|agent_graph_instructions)\.md$/,
-    'Guides & Integration',
+    /^docs\/(architecture|multi_instance_design|manifest|index_normalization|mcp_stdio_logging)\.md$/,
+    'Architecture & Internals',
   ],
   [
-    /^docs\/(deployment|docker_deployment|publishing|release-checklist|versioning|migration|cert_init)\.md$/,
-    'Release & Deployment',
-  ],
-  [
-    /^docs\/(testing|testing_strategy|stress-testing|pr_review_checklist|benchmark-results)\.md$/,
-    'Testing & Quality',
-  ],
-  [
-    /^docs\/(security_guards|runtime_diagnostics|tracing|metrics_file_storage|dashboard)\.md$/,
-    'Operations & Security',
-  ],
-  [
-    /^docs\/(content_guidance|index_normalization|index_quality_gates|prompt_optimization|feedback_defect_lifecycle|use-cases|lifecycle-hooks)\.md$/,
-    'Knowledge & Governance',
-  ],
-  [
-    /^docs\/(project_prd|design_review_action_plan.*|mcp_migration_tracker|PR330-REMEDIATION)\.md$/,
-    'Planning & Review',
+    /^docs\/(testing|stress_testing|pr_review_checklist|security_guards)\.md$/,
+    'Contributing',
   ],
   [/^specs\//, 'Specifications'],
   [/^[^/]+\.md$/, 'Repository Root'],
 ];
 
 const SECTION_ORDER = [
-  'Repository Root',
-  'Architecture & Design',
-  'API & Tools',
-  'Configuration',
-  'Guides & Integration',
-  'Knowledge & Governance',
-  'Operations & Security',
-  'Testing & Quality',
-  'Release & Deployment',
+  'Start Here',
+  'Setup & Clients',
+  'Using Index Server',
+  'Operating & Upgrading',
+  'Architecture & Internals',
+  'Contributing',
   'Dashboard Panels',
-  'Planning & Review',
+  'Examples',
+  'Repository Root',
   'Specifications',
-  'Migration Notes',
-  'Triage Records',
   'Reference',
 ];
 
 function categoryOf(rel) {
+  if (START_HERE.includes(rel)) return 'Start Here';
   for (const [re, label] of CATEGORIES) if (re.test(rel)) return label;
   return 'Reference';
 }
 
 const tracked = trackedFiles(repoRoot);
+
+// The index is published, so it lists only published documents (#867): files
+// that .publish-exclude strips (specs/, internal reviews, design history) would
+// be dead links on the public mirror. On the mirror .publish-exclude is absent
+// and so are those files, so the generator yields the same index in both
+// trees and `--check` can run in both.
+const excludePatterns = readExcludePatterns(repoRoot);
 
 // Everything the index is responsible for linking.
 const subjects = [...tracked]
@@ -108,7 +107,8 @@ const subjects = [...tracked]
     (f) =>
       f.endsWith('.md') &&
       f !== OUT &&
-      (f.startsWith('docs/') || f.startsWith('specs/') || !f.includes('/')),
+      (f.startsWith('docs/') || f.startsWith('specs/') || !f.includes('/')) &&
+      !isUnpublished(excludePatterns, f),
   )
   .sort();
 
@@ -126,6 +126,16 @@ for (const rel of subjects) {
   bySection.get(section).push(rel);
 }
 
+if (bySection.has('Start Here')) {
+  bySection.get('Start Here').sort((a, b) => START_HERE.indexOf(a) - START_HERE.indexOf(b));
+}
+for (const rel of START_HERE) {
+  if (!subjects.includes(rel)) {
+    console.error(`[docs-index] FAIL START_HERE names ${rel}, which is not a published tracked document.`);
+    process.exit(1);
+  }
+}
+
 const sections = [...bySection.keys()].sort((a, b) => {
   const ia = SECTION_ORDER.indexOf(a);
   const ib = SECTION_ORDER.indexOf(b);
@@ -140,7 +150,7 @@ lines.push("     Source: `git ls-files` + each document's own first heading and 
 lines.push('     Regenerate: `npm run docs:index`   Verify: `npm run guard:docs` -->');
 lines.push('');
 lines.push(
-  'Every tracked Markdown document in `docs/`, `specs/` and the repository root, with the title and',
+  'Every published Markdown document in `docs/` and the repository root, with the title and',
 );
 lines.push(
   'summary each file gives itself. `npm run guard:docs` fails CI when a link here does not resolve',
@@ -148,7 +158,10 @@ lines.push(
 lines.push(
   '(case-sensitively) or when a document under `docs/` is linked from neither this index nor',
 );
-lines.push('[README.md](../README.md).');
+lines.push('[README.md](../README.md), or when a file name under `docs/` breaks the lowercase_underscore rule.');
+lines.push('');
+lines.push('**New to Index Server?** Read the six documents under [Start Here](#start-here) in order: install,');
+lines.push('connect a client, see what it is for, learn the tools, tune the configuration, and upgrade.');
 lines.push('');
 lines.push(`Documents indexed: ${subjects.length}.`);
 lines.push('');
@@ -165,9 +178,7 @@ for (const section of sections) {
     // silently produced a non-link for `mcp_stdio_logging.md` (its title
     // contains `[warning] [server stderr]`) and made the doc read as orphaned.
     const label = (title || path.basename(rel))
-      .replace(/\|/g, '\\|')
-      .replace(/\[/g, '\\[')
-      .replace(/\]/g, '\\]');
+      .replace(/[\\|[\]]/g, '\\$&');
     lines.push(`| [${label}](${href}) | ${summary || '—'} |`);
   }
   lines.push('');
@@ -178,14 +189,8 @@ const outPath = path.join(repoRoot, OUT);
 const existing = fs.existsSync(outPath) ? fs.readFileSync(outPath, 'utf8') : null;
 
 if (process.argv.includes('--check')) {
-  // The index is a derived artifact copied verbatim into the clean-room mirror,
-  // where .publish-exclude has since removed some of the docs it was derived
-  // from. It is therefore stale there by construction, through no fault of the
-  // committed file. Writing (non --check) still works if ever wanted.
-  if (skipOnPublishedMirror(repoRoot, 'docs-index',
-    'docs/docs_index.md is derived from the source doc set; .publish-exclude strips some of those docs, so a verbatim copy cannot match here.')) {
-    process.exit(0);
-  }
+  // Runs on the mirror too: the index lists only published documents, so the
+  // copy there must match exactly (#867).
   if (existing !== output) {
     console.error('[docs-index] FAIL docs/docs_index.md is stale. Run `npm run docs:index`.');
     process.exit(1);

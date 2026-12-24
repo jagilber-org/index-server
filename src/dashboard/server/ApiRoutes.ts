@@ -29,8 +29,12 @@ import {
   createMessagingRoutes,
   createSqliteRoutes,
   createAdminFeedbackRoutes,
+  createRevisionsRoutes,
 } from './routes/index.js';
 import { ensureLoadedMiddleware } from './middleware/ensureLoadedMiddleware.js';
+import { CatalogPreparingError } from '../../services/storage/catalogPreparation.js';
+import { countsAsHttpError } from './httpMetricsOutcome.js';
+import { readOnlyMutationGate } from './middleware/readOnlyMutationGate.js';
 import { logError, logWarn } from '../../services/logger.js';
 import { getEmbeddingStore } from '../../services/storage/factory.js';
 import type { IEmbeddingStore } from '../../services/storage/types.js';
@@ -144,7 +148,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}): Router {
           try {
             const endNs = typeof process.hrtime === 'function' ? process.hrtime.bigint() : BigInt(Date.now()) * 1_000_000n;
             const ms = Number(endNs - startNs) / 1_000_000;
-            const success = res.statusCode < 500;
+            const success = !countsAsHttpError(res.statusCode, res.getHeader('Retry-After'));
             const route = normalizeRoute(req);
             const toolId = `http/${req.method} ${route}`;
             metricsCollector.recordToolCall('http/request', success, ms, success ? undefined : `http_${res.statusCode}`);
@@ -183,6 +187,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}): Router {
   });
   // -------------------------------------------------------------------------
 
+  // Read-only runtime (INDEX_SERVER_MUTATION=0): refuse every non-GET route
+  // that is not explicitly allowlisted, before any handler runs (#673).
+  router.use(readOnlyMutationGate);
+
   // Pre-load instruction index once per request so route handlers can use
   // res.locals.indexState instead of calling ensureLoaded() repeatedly.
   // See internal tracker #45.
@@ -219,6 +227,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}): Router {
   }
   router.use(createSqliteRoutes());
   router.use(createAdminFeedbackRoutes());
+  router.use(createRevisionsRoutes());
 
   // Common misspelling: /api/messaging/* → hint to /api/messages/*
   router.all(['/messaging', '/messaging/{*splat}'], (_req: Request, res: Response) => {
@@ -230,6 +239,11 @@ export function createApiRoutes(options: ApiRoutesOptions = {}): Router {
 
   // Error handling middleware
   router.use((error: Error, _req: Request, res: Response, _next: () => void) => {
+    if (error instanceof CatalogPreparingError) {
+      // #867 round 3: retryable, and it says how far the preparation is.
+      res.status(503).set('Retry-After', String(Math.ceil(error.retryAfterMs / 1000))).json({ error: 'catalog_preparing', message: error.message, retryAfterMs: error.retryAfterMs, readiness: error.readiness, timestamp: Date.now() });
+      return;
+    }
     logError('[API] Unhandled error:', error);
     const exposeDetails = getRuntimeConfig().dashboard.http.verboseLogging;
     res.status(500).json({

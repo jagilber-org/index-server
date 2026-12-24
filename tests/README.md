@@ -78,6 +78,6 @@ ZAP, and certbot. Opens dashboard ports (8787/443) to your IP only.
 
 ## Prerequisites
 
-- **Node.js ≥ 22** — [nodejs.org](https://nodejs.org/)
+- **Node.js 22.22.2+, 24.15.0+ or 26+** — [nodejs.org](https://nodejs.org/)
 - **npm** — bundled with Node.js
 - **Azure VMs** (optional) — requires Az PowerShell module + `Connect-AzAccount`

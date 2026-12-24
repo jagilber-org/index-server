@@ -115,10 +115,15 @@
             + (configured ? '● ' : '○ ') + label + '</span>';
     }
 
+    /** aria-label for a flag's control: the flag name (D-S3, #867 F014). */
+    function controlLabel(flag) {
+        return ' aria-label="' + escapeHtml(flagKey(flag)) + '"';
+    }
+
     function controlForBoolean(flag) {
         var current = flag.value === true || flag.value === 'true' || flag.value === 1 || flag.value === '1';
         var disabled = (flag.editable === true) ? '' : ' disabled';
-        return '<select class="form-input cfg-flag-input" data-flag-key="' + escapeHtml(flagKey(flag)) + '" data-flag-type="boolean"' + disabled + '>'
+        return '<select class="form-input cfg-flag-input" data-flag-key="' + escapeHtml(flagKey(flag)) + '" data-flag-type="boolean"' + controlLabel(flag) + disabled + '>'
             + '<option value="true"'  + (current  ? ' selected' : '') + '>true</option>'
             + '<option value="false"' + (!current ? ' selected' : '') + '>false</option>'
             + '</select>';
@@ -128,7 +133,7 @@
         var disabled = (flag.editable === true) ? '' : ' disabled';
         var opts = (flag.validation && Array.isArray(flag.validation.enum)) ? flag.validation.enum : [];
         var current = flag.value !== undefined && flag.value !== null ? String(flag.value) : '';
-        var html = '<select class="form-input cfg-flag-input" data-flag-key="' + escapeHtml(flagKey(flag)) + '" data-flag-type="' + escapeHtml(flag.type || 'string') + '"' + disabled + '>';
+        var html = '<select class="form-input cfg-flag-input" data-flag-key="' + escapeHtml(flagKey(flag)) + '" data-flag-type="' + escapeHtml(flag.type || 'string') + '"' + controlLabel(flag) + disabled + '>';
         opts.forEach(function(opt){
             var v = String(opt);
             html += '<option value="' + escapeHtml(v) + '"' + (v === current ? ' selected' : '') + '>' + escapeHtml(v) + '</option>';
@@ -153,6 +158,7 @@
         return '<input class="form-input cfg-flag-input" type="' + inputType + '"'
             + ' data-flag-key="' + escapeHtml(flagKey(flag)) + '"'
             + ' data-flag-type="' + escapeHtml(flag.type || 'string') + '"'
+            + controlLabel(flag)
             + ' value="' + escapeHtml(current) + '"'
             + placeholder + extra + disabled + ' />';
     }
@@ -332,12 +338,15 @@
                 + '</tr></thead><tbody>' + rows + '</tbody></table>'
                 + '</div>';
         });
+        // The header is a real <button> (D-S3) so it is in the tab order and
+        // Enter/Space toggle it; aria-expanded/aria-controls announce the state.
         return '<section class="cfg-section" id="' + sectionId + '" data-collapsed="' + (collapsed ? 'true' : 'false') + '">'
             + '<header class="cfg-section-header">'
-            + '<h3 class="cfg-section-title">' + escapeHtml(title) + '</h3>'
-            + '<span class="cfg-section-count">(' + flags.length + ')</span>'
+            + '<h3 class="cfg-section-title"><button type="button" class="cfg-section-toggle" aria-expanded="' + (collapsed ? 'false' : 'true') + '" aria-controls="' + sectionId + '-body">'
+            + '<span class="cfg-section-chevron" aria-hidden="true"></span>' + escapeHtml(title)
+            + ' <span class="cfg-section-count">(' + flags.length + ')</span></button></h3>'
             + '</header>'
-            + '<div class="cfg-section-body"' + (collapsed ? ' hidden' : '') + '>' + inner + '</div>'
+            + '<div class="cfg-section-body" id="' + sectionId + '-body"' + (collapsed ? ' hidden' : '') + '>' + inner + '</div>'
             + '</section>';
     }
 
@@ -355,7 +364,7 @@
             + lifecycleHookSummary(flags)
             + lifecycleHookManager(flags)
             + '<div class="cfg-panel-header">'
-            + '<div class="cfg-search-row"><input type="text" id="cfg-flag-search" class="form-input" placeholder="Filter flags by name or description..." /></div>'
+            + '<div class="cfg-search-row"><input type="text" id="cfg-flag-search" class="form-input" aria-label="Filter flags by name or description" placeholder="Filter flags by name or description..." /></div>'
             + '<div class="cfg-meta">Last refreshed: ' + escapeHtml(refreshedAt) + ' · ' + flags.length + ' flags</div>'
             + '</div>'
             + buildSection('Pinned', groups.pinned, { id: 'pinned', collapsed: false })

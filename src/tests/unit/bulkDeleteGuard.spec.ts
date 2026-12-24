@@ -43,10 +43,13 @@ describe('bulk delete safety guards', () => {
   });
 
   beforeEach(() => {
-    // Clean and re-seed for each test
+    // Clean and re-seed for each test. Since #668 S11 capture is on by default, so a removal keeps
+    // history under .revisions/; clear it too, or a re-seeded id sits below its own kept history
+    // (current_inconsistent) and the next row's removal of it is refused.
     for (const f of fs.readdirSync(TMP_DIR)) {
       if (f.endsWith('.json')) fs.unlinkSync(path.join(TMP_DIR, f));
     }
+    fs.rmSync(path.join(TMP_DIR, '.revisions'), { recursive: true, force: true });
     for (let i = 1; i <= 6; i++) seedInstruction(`test-${i}`);
   });
 

@@ -3,7 +3,11 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
   // Global setup ensures dist readiness; run completion sentinel now handled by custom reporter.
-  setupFiles: ['src/tests/setupDistReady.ts'],
+  // setupStateIsolation MUST come first: it redirects machine-wide state
+  // (messaging store, logs, catalog) to a temp dir before any spec module
+  // imports and memoizes the runtime config. See the file header for the
+  // measured evidence of what leaked without it.
+  setupFiles: ['src/tests/setupStateIsolation.ts', 'src/tests/setupDistReady.ts', 'src/tests/setupEventLoopYield.ts'],
   reporters: ['default', './src/tests/runSentinelReporter.ts', './src/tests/jsonResultsReporter.ts', 'junit'],
   outputFile: { junit: 'test-results/junit.xml' },
   pool: 'forks',

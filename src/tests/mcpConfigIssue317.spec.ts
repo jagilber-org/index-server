@@ -18,7 +18,10 @@ const WIZARD_SCRIPT = path.join(ROOT, 'scripts', 'build', 'setup-wizard.mjs');
 const SERVER_ENTRY = path.join(ROOT, 'dist', 'server', 'index-server.js');
 const MCP_CONFIG_DIR = path.join(ROOT, 'src', 'services', 'mcpConfig');
 const PROFILES: McpProfile[] = ['default', 'enhanced', 'experimental'];
-const TARGETS: McpTarget[] = ['vscode', 'vscode-global', 'copilot-cli', 'claude'];
+// #872: the boot matrix covers the files index-server writes. The VS Code
+// Local files are still resolved (PATH_TARGETS) so they can be migrated and removed.
+const TARGETS: McpTarget[] = ['copilot-cli', 'claude'];
+const PATH_TARGETS = ['vscode', 'copilot-cli', 'copilot-cli-workspace', 'claude', 'claude-code', 'codex'];
 const MCP_SUBCOMMANDS = [
   '--mcp-list',
   '--mcp-get',
@@ -126,13 +129,23 @@ describe('Issue #317 mcpConfig module contract', () => {
       const schemaPath = path.join(ROOT, 'schemas', schema);
       expect(fs.existsSync(schemaPath), `${schema} is missing`).toBe(true);
       const text = fs.readFileSync(schemaPath, 'utf8');
-      expect(text).toContain('"additionalProperties": false');
+      if (schema === 'mcp.indexServerEnv.schema.json') {
+        expect(text).toContain('"additionalProperties": false');
+        continue;
+      }
+      // #704: client schemas allow unknown top-level keys (VS Code `sandbox`,
+      // Claude Desktop `preferences`) so edits preserve them, and forbid the
+      // OTHER client's root key instead.
+      const parsed = JSON.parse(text) as { required?: string[]; not?: { required?: string[] } };
+      const [rightKey, wrongKey] = schema === 'mcp.vscode.schema.json' ? ['servers', 'mcpServers'] : ['mcpServers', 'servers'];
+      expect(parsed.required).toEqual([rightKey]);
+      expect(parsed.not?.required).toEqual([wrongKey]);
     }
   });
 });
 
 describe('Issue #317 JSONC, backup, and structural edit behavior', () => {
-  it('preserves VS Code JSONC comments when --setup updates an existing config', () => {
+  it('never rewrites an existing VS Code JSONC config from --setup: the file keeps every byte (#872)', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'issue-317-jsonc-'));
     try {
       const mcpPath = path.join(root, '.vscode', 'mcp.json');
@@ -164,12 +177,14 @@ describe('Issue #317 JSONC, backup, and structural edit behavior', () => {
         '--no-deploy',
         '--no-preview',
       ]);
-      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+      // #872: refused up front (exit 2, names the replacement), before any write.
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(2);
+      expect(result.stderr).toContain('--target copilot');
 
       const updated = fs.readFileSync(mcpPath, 'utf8');
       expect(updated).toContain('// issue-317 workspace comment must survive');
       expect(updated).toContain('// issue-317 inline comment must survive');
-      assertConfigValid(mcpPath, 'vscode');
+      expect(updated).not.toContain('index-server');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -184,7 +199,7 @@ describe('Issue #317 JSONC, backup, and structural edit behavior', () => {
           SERVER_ENTRY,
           '--mcp-upsert',
           '--target',
-          'vscode',
+          'copilot-cli-workspace',
           '--name',
           'index-server',
           '--env',
@@ -196,12 +211,18 @@ describe('Issue #317 JSONC, backup, and structural edit behavior', () => {
             USERPROFILE: home,
             INDEX_SERVER_MCP_CONFIG_ROOT: root,
             INDEX_SERVER_MCP_BACKUP_RETAIN: '2',
+            INDEX_SERVER_STATE_ROOT: path.join(home, 'state'),
           },
         });
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
       }
 
-      const backupDir = path.join(root, '.vscode', '.mcp-backups');
+      // #872: a workspace file's backups live under the state root, never in the checkout.
+      expect(fs.readdirSync(root).sort()).toEqual(['.mcp.json']);
+      const stateBackups = path.join(home, 'state', 'backups', 'mcp-config');
+      const dirs = fs.readdirSync(stateBackups);
+      expect(dirs).toHaveLength(1);
+      const backupDir = path.join(stateBackups, dirs[0]);
       const manifestPath = path.join(backupDir, 'manifest.json');
       expect(fs.existsSync(manifestPath), 'backup manifest is missing').toBe(true);
       const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { entries?: unknown[] };
@@ -211,13 +232,14 @@ describe('Issue #317 JSONC, backup, and structural edit behavior', () => {
         SERVER_ENTRY,
         '--mcp-restore',
         '--target',
-        'vscode',
+        'copilot-cli-workspace',
         '--json',
       ], {
         env: {
           HOME: home,
           USERPROFILE: home,
           INDEX_SERVER_MCP_CONFIG_ROOT: root,
+          INDEX_SERVER_STATE_ROOT: path.join(home, 'state'),
         },
       });
       expect(restore.status, `${restore.stdout}\n${restore.stderr}`).toBe(0);
@@ -230,8 +252,12 @@ describe('Issue #317 JSONC, backup, and structural edit behavior', () => {
   it('does not contain regex-based edit logic in the new mcpConfig module', () => {
     const moduleFiles = listFilesRecursive(MCP_CONFIG_DIR).filter(file => file.endsWith('.ts'));
     expect(moduleFiles.length, 'mcpConfig module files are missing').toBeGreaterThan(0);
+    // #869: Codex's config.toml adapter is the documented exception (see
+    // mcpConfigRepositoryConformance.spec.ts): smol-toml parses and validates,
+    // but a re-serialized file would lose its comments, so edits stay textual.
     const offenders = moduleFiles
       .filter(file => file.endsWith('.ts'))
+      .filter(file => path.basename(file) !== 'codexToml.ts')
       .filter(file => {
         const source = fs.readFileSync(file, 'utf8');
         return source.includes('.replace(/') || source.includes('.match(/') || source.includes('.split(/');
@@ -258,7 +284,7 @@ describe('Issue #317 JSONC, backup, and structural edit behavior', () => {
 
 describe('Issue #317 flag catalog, docs, paths, and setup delegation', () => {
   it('covers every documented INDEX_SERVER_* flag in flagCatalog.ts', () => {
-    const docs = ['configuration.md', 'runtime_config_mapping.md']
+    const docs = ['configuration.md']
       .map(file => {
         const fullPath = path.join(ROOT, 'docs', file);
         expect(fs.existsSync(fullPath), `${file} is missing`).toBe(true);
@@ -277,7 +303,7 @@ describe('Issue #317 flag catalog, docs, paths, and setup delegation', () => {
 
   it('path resolver owns all supported target path decisions', () => {
     const pathsSource = fs.readFileSync(path.join(MCP_CONFIG_DIR, 'paths.ts'), 'utf8');
-    for (const target of TARGETS) {
+    for (const target of PATH_TARGETS) {
       expect(pathsSource).toContain(target);
     }
     expect(pathsSource).toContain('APPDATA');
@@ -318,10 +344,10 @@ describe('Issue #317 CLI, docs, workflow, and parity', () => {
     expect(workflow).not.toContain('setup-wizard-config-validate.mjs');
     expect(workflow).not.toContain('setup-wizard-crud-test.mjs');
     expect(workflow).not.toContain('grep -q');
-    expect(workflow).toContain('npm test -- mcpConfig');
+    expect(workflow).toContain('npx vitest run mcpConfig');
   });
 
-  it.each(PROFILES)('--setup and --mcp-upsert produce byte-identical vscode configs for %s profile', profile => {
+  it.each(PROFILES)('--setup and --mcp-upsert produce the same Copilot config for %s profile', profile => {
     // Parity check: identical logical inputs (root, profile) must produce
     // byte-identical config from both write paths. Root is shared because some
     // env values (e.g. TLS cert paths) are derived from the root, so divergent
@@ -337,41 +363,42 @@ describe('Issue #317 CLI, docs, workflow, and parity', () => {
         '--root',
         sharedRoot,
         '--target',
-        'vscode',
-        // Repo scope writes <root>/.vscode/mcp.json (the workspace config the
-        // CLI --mcp-upsert --target vscode also targets). Without this the
-        // wizard defaults to global scope and writes to the user home dir,
-        // so the byte-identical parity read below would ENOENT.
-        '--scope',
-        'repo',
+        'copilot-cli',
         '--write',
         '--no-deploy',
         '--no-preview',
-      ], { env: { HOME: home, USERPROFILE: home } });
+      ], { env: { HOME: home, USERPROFILE: home, COPILOT_HOME: path.join(home, '.copilot'), INDEX_SERVER_MCP_CONFIG_ROOT: sharedRoot } });
       expect(setup.status, `${setup.stdout}\n${setup.stderr}`).toBe(0);
-      const setupConfig = fs.readFileSync(path.join(sharedRoot, '.vscode', 'mcp.json'), 'utf8');
+      const copilotFile = path.join(home, '.copilot', 'mcp-config.json');
+      const setupConfig = fs.readFileSync(copilotFile, 'utf8');
+      // #872: the wizard writes its storage choice; the CLI is given the same one.
+      const backend = (JSON.parse(setupConfig) as { mcpServers: Record<string, { env: Record<string, string> }> }).mcpServers['index-server'].env.INDEX_SERVER_STORAGE_BACKEND;
 
       const cli = runNode([
         SERVER_ENTRY,
         '--mcp-upsert',
         '--target',
-        'vscode',
+        'copilot-cli',
         '--name',
         'index-server',
         '--from-profile',
         profile,
+        '--env',
+        `INDEX_SERVER_STORAGE_BACKEND=${backend}`,
         '--json',
       ], {
         env: {
           HOME: home,
           USERPROFILE: home,
+          COPILOT_HOME: path.join(home, '.copilot'),
           INDEX_SERVER_MCP_CONFIG_ROOT: sharedRoot,
         },
       });
       expect(cli.status, `${cli.stdout}\n${cli.stderr}`).toBe(0);
 
-      const cliConfig = fs.readFileSync(path.join(sharedRoot, '.vscode', 'mcp.json'), 'utf8');
-      expect(cliConfig).toBe(setupConfig);
+      const cliConfig = fs.readFileSync(copilotFile, 'utf8');
+      // Same content; --env appends its key, so the env key order can differ.
+      expect(JSON.parse(cliConfig)).toEqual(JSON.parse(setupConfig));
     } finally {
       fs.rmSync(sharedRoot, { recursive: true, force: true });
       fs.rmSync(home, { recursive: true, force: true });
@@ -386,7 +413,7 @@ describe('Issue #317 generated config behavioral boot matrix', () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), `issue-317-${profile}-${target}-`));
       const home = fs.mkdtempSync(path.join(os.tmpdir(), `issue-317-home-${profile}-${target}-`));
       try {
-        const cliTarget = target === 'vscode-global' ? 'vscode' : target;
+        const cliTarget = target;
         const cli = runNode([
           SERVER_ENTRY,
           '--mcp-upsert',
@@ -396,7 +423,6 @@ describe('Issue #317 generated config behavioral boot matrix', () => {
           'index-server',
           '--from-profile',
           profile,
-          ...(target === 'vscode-global' ? ['--scope', 'global'] : []),
           '--json',
         ], {
           env: {

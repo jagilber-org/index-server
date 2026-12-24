@@ -8,6 +8,8 @@ import { registerHandler } from '../../server/registry';
 import { beginBulkMutation, endBulkMutation, ensureLoadedAsync, getInstructionsDir, invalidate, touchIndexVersion, writeEntryAsync } from '../indexContext';
 import { incrementCounter } from '../features';
 import { SCHEMA_VERSION } from '../../versioning/schemaVersion';
+import { revisionOf } from '../storage/contentRevision';
+import { revisionConflictFromError, revisionFailureFromError } from './revisionPrecondition';
 import { ClassificationService } from '../classificationService';
 import { resolveOwner } from '../ownershipService';
 import { governanceDenylistError, isGovernanceDeniedId } from '../governanceDenylist';
@@ -19,8 +21,10 @@ import { logInfo, logError, log } from '../logger';
 import { getRuntimeConfig } from '../../config/runtimeConfig';
 import { attemptManifestUpdate } from '../manifestManager';
 import { migrateLegacyInstructionEntry, SchemaMigrationResult } from '../schemaMigrationService';
+import { importRevisionHistory } from '../revisionExchange';
+import { getStoreForWrite } from '../storage/storeHandles';
 
-import { guard, ImportEntry, normalizeInputCategories, IMPORT_GOVERNANCE_KEYS, applyGovernanceKeys, validateLinks } from './instructions.shared';
+import { guard, ImportEntry, normalizeInputCategories, IMPORT_GOVERNANCE_KEYS, applyGovernanceKeys, validateLinks, isCallerInstructionId } from './instructions.shared';
 
 // Structured WARN without auto-attached call stack: the log-hygiene gate
 // (scripts/crawl-logs.mjs) treats WARN-with-stack as a budget violation
@@ -29,14 +33,32 @@ import { guard, ImportEntry, normalizeInputCategories, IMPORT_GOVERNANCE_KEYS, a
 const warnStruct = (msg: string, detail?: unknown) =>
   log('WARN', msg, { detail: detail === undefined ? undefined : typeof detail === 'string' ? detail : JSON.stringify(detail) });
 
-/** Validate that a resolved path falls within allowed base directories (cwd or configured data dir). */
+/** Real path of `p` when it exists, else null. Resolves symlinks and junctions. */
+function realPathOrNull(p: string): string | null {
+  try { return fs.realpathSync.native(p); } catch { return null; }
+}
+
+function isWithin(candidate: string, roots: string[]): boolean {
+  return roots.some(root => candidate === root || candidate.startsWith(root.endsWith(path.sep) ? root : root + path.sep));
+}
+
+/**
+ * Validate that a path falls within the allowed base directories (cwd or the
+ * configured data dir), both as spelled AND after resolving links (#867 F004):
+ * a symlink or junction under an allowed root that points elsewhere used to
+ * pass the lexical check and let the import read the files behind it.
+ */
 function isPathAllowed(resolved: string): boolean {
   const cwd = process.cwd();
   const config = getRuntimeConfig();
   const dataDir = config.index.baseDir || cwd;
+  const lexicalRoots = [path.resolve(cwd), path.resolve(dataDir)];
   const normalizedResolved = path.resolve(resolved);
-  const allowedRoots = [path.resolve(cwd), path.resolve(dataDir)];
-  return allowedRoots.some(root => normalizedResolved.startsWith(root + path.sep) || normalizedResolved === root);
+  if (!isWithin(normalizedResolved, lexicalRoots)) return false;
+  const real = realPathOrNull(normalizedResolved);
+  if (real === null) return true; // does not exist: the caller reports not-found
+  const realRoots = lexicalRoots.map(r => realPathOrNull(r) ?? r);
+  return isWithin(real, realRoots);
 }
 
 function parseInlineEntries(rawEntries: string): { entries?: ImportEntry[]; error?: { error: string; detail?: string } } {
@@ -51,7 +73,30 @@ function parseInlineEntries(rawEntries: string): { entries?: ImportEntry[]; erro
   }
 }
 
-registerHandler('index_import', guard('index_import', async (p: { entries?: ImportEntry[] | string; source?: string; mode?: 'skip' | 'overwrite' }) => {
+/**
+ * Epic #668 S9: `history: true` imports the §12 revision-export document and
+ * nothing else (revisionExchange.ts holds the checks and the collision table).
+ * `mode` is ignored: the §12 table governs. Refusals are `errors` whose
+ * `error` starts with its code, as the entry import reports them (R10).
+ * One audit row per accepted item (id and counts, never content), none for a
+ * refused or skipped item (A-5).
+ */
+async function importHistory(doc: unknown): Promise<Record<string, unknown>> {
+  const dir = getInstructionsDir();
+  const result = importRevisionHistory(getStoreForWrite(dir), doc, id => isCallerInstructionId(id, dir));
+  if ('error' in result) { warnStruct('[import] rejected', { reason: 'not-a-history-document' }); return result; }
+  touchIndexVersion(); invalidate();
+  const st = await ensureLoadedAsync();
+  const { accepted, ...summary } = result;
+  for (const a of accepted) logAudit('import', a.id, { history: true, outcome: a.outcome, revisions: a.revisions, events: a.events, contentRevision: a.contentRevision });
+  if (summary.errors.length) warnStruct('[import] history complete with errors', { imported: summary.imported, overwritten: summary.overwritten, skipped: summary.skipped, errorIds: summary.errors.map(e => e.id) });
+  else logInfo('[import] history complete', { imported: summary.imported, overwritten: summary.overwritten, skipped: summary.skipped });
+  attemptManifestUpdate();
+  return { hash: st.hash, ...summary };
+}
+
+registerHandler('index_import', guard('index_import', async (p: { entries?: ImportEntry[] | string; source?: string; mode?: 'skip' | 'overwrite'; history?: boolean }) => {
+  if (p.history === true) return importHistory(p.entries);
   let entries: ImportEntry[];
   const mode = p.mode || 'skip';
   // Source-type breadcrumb for observability: agents currently get a silent
@@ -95,6 +140,8 @@ registerHandler('index_import', guard('index_import', async (p: { entries?: Impo
     entries = [];
     for (const fname of files) {
       const fpath = path.join(dirPath, fname);
+      // A child that is a link to a file outside the allowed roots is skipped (#867 F004).
+      if (!isPathAllowed(fpath)) { warnStruct('[import] file skipped (outside allowed directories)', { file: fname }); continue; }
       try {
         const parsed = JSON.parse(fs.readFileSync(fpath, 'utf8'));
         if (parsed && typeof parsed === 'object' && parsed.id) entries.push(parsed as ImportEntry);
@@ -115,6 +162,8 @@ registerHandler('index_import', guard('index_import', async (p: { entries?: Impo
   const stripped: Record<string, number> = {};
   const skippedIds = new Set<string>();
   const writtenIds: string[] = [];
+  const overwrittenIds = new Set<string>();
+  const createdIds = new Set<string>();
   const migrationDetails: Array<Pick<SchemaMigrationResult, 'originalId' | 'id' | 'schemaVersion' | 'changes'>> = [];
   const formatImportValidationError = (validationErrors: string[]) => `invalid_instruction: ${validationErrors.join('; ')}`;
   // Each writeEntryAsync below materializes into the LIVE index state, so
@@ -238,7 +287,21 @@ registerHandler('index_import', guard('index_import', async (p: { entries?: Impo
       warnStruct('[import] entry rejected', { id: e.id, reason: 'record-validation-failed', error: errMsg });
       continue;
     }
-      try { await writeEntryAsync(record); } catch (err) {
+      // #682: conditioned on what was read above (its revision, or 0 = absent), so a concurrent write is reported, not lost.
+      try { await writeEntryAsync(record, { expectedRevision: existing ? revisionOf(existing) : 0, mutation: 'import' }); } catch (err) {
+      const conflict = revisionFailureFromError('import', err);
+      if (conflict) {
+        errors.push({ id: e.id, error: `precondition_failed: expected contentRevision ${conflict.expectedRevision}, found ${conflict.actualRevision ?? 'none'}. Re-read the entry and re-import it.` });
+        warnStruct('[import] entry rejected', { id: e.id, reason: 'precondition-failed', expectedRevision: conflict.expectedRevision, actualRevision: conflict.actualRevision });
+        continue;
+      }
+      // S11 R2: skipped and reported per entry, with the recovery.
+      const historyConflict = revisionConflictFromError('import', err);
+      if (historyConflict) {
+        errors.push({ id: e.id, error: historyConflict.message });
+        warnStruct('[import] entry rejected', { id: e.id, reason: 'revision-conflict', revision: historyConflict.revision, newestKept: historyConflict.newestKept });
+        continue;
+      }
       if (isInstructionValidationError(err)) {
         const errMsg = formatImportValidationError(err.validationErrors);
         errors.push({ id: e.id, error: errMsg });
@@ -252,7 +315,7 @@ registerHandler('index_import', guard('index_import', async (p: { entries?: Impo
       continue;
     }
     writtenIds.push(record.id);
-    if (fileExists && mode === 'overwrite') overwritten++; else if (!fileExists) imported++;
+    if (fileExists && mode === 'overwrite') { overwritten++; overwrittenIds.add(record.id); } else if (!fileExists) { imported++; createdIds.add(record.id); }
   }
   touchIndexVersion(); invalidate();
   const st = await ensureLoadedAsync().finally(() => endBulkMutation());
@@ -270,7 +333,12 @@ registerHandler('index_import', guard('index_import', async (p: { entries?: Impo
   }
   const verifiedCount = writtenIds.length - verificationErrors.length;
   const summary = { hash: st.hash, imported, skipped, overwritten, total: entries.length, errors, verified: verificationErrors.length === 0, verifiedCount, verificationErrorCount: verificationErrors.length, stripped, migrationCount: migrationDetails.length, migrationDetails };
-  logAudit('import', entries.map(e => e.id), { imported, skipped, overwritten, errors: errors.length, verified: verificationErrors.length === 0, migrationCount: migrationDetails.length });
+  // Per-id outcomes for activity telemetry (#773): only written entries that survived the reload,
+  // once per id. An id created earlier in this batch stays added even if a later copy overwrote it.
+  const verifiedIds = [...new Set(writtenIds)].filter(id => st.byId.has(id));
+  const addedIds = verifiedIds.filter(id => createdIds.has(id));
+  const modifiedIds = verifiedIds.filter(id => !createdIds.has(id) && overwrittenIds.has(id));
+  logAudit('import', entries.map(e => e.id), { imported, skipped, overwritten, errors: errors.length, verified: verificationErrors.length === 0, migrationCount: migrationDetails.length, addedIds, modifiedIds });
   if (errors.length) {
     warnStruct('[import] complete with errors', { imported, skipped, overwritten, total: entries.length, errorCount: errors.length, verifiedCount, verificationErrorCount: verificationErrors.length, errorIds: errors.map(e => e.id) });
   } else {

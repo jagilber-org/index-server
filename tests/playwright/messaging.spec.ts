@@ -1,106 +1,80 @@
 import { test, expect, Page } from '@playwright/test';
+import { startSandbox, Sandbox } from './sandbox';
 
 /**
- * Playwright E2E tests for the messaging dashboard panel.
- * Tests navigation, compose, send, display, and filter functionality.
+ * The Messaging panel in a real browser: compose, send, list, search, refresh,
+ * channels. Rewritten for the current panel (#867 round 4): messages are
+ * .msg-card, channels .msg-sidebar-item[data-channel], and the buttons carry
+ * data-action. Runs on its own empty sandbox, so counts are exact.
  */
 
+if (process.env.PW_CHANNEL) test.use({ channel: process.env.PW_CHANNEL });
+
 test.describe('Messaging Dashboard @baseline', () => {
-  async function goto(page: Page) {
-    await page.goto('/admin');
-    await page.waitForSelector('.admin-root, body');
+  test.describe.configure({ mode: 'serial' });
+  let sb: Sandbox;
+
+  test.beforeAll(async () => { test.setTimeout(120_000); sb = await startSandbox('sqlite', 4223, { seed: false }); });
+  test.afterAll(async () => { if (sb) await sb.stop(); });
+
+  const section = (page: Page) => page.locator('#messaging-section');
+  const cards = (page: Page) => page.locator('#messaging-message-list .msg-card');
+
+  async function openMessaging(page: Page) {
+    await page.goto(`${sb.base}/admin`, { waitUntil: 'networkidle' });
+    await page.click('.nav-btn[data-section="messaging"]');
+    await expect(section(page)).toBeVisible();
   }
 
-  async function navigateToMessaging(page: Page) {
-    await goto(page);
-    const navBtn = page.locator('.nav-btn[data-section="messaging"]');
-    await expect(navBtn).toBeVisible({ timeout: 5000 });
-    await navBtn.click();
-    await page.waitForSelector('#messaging-section', { state: 'visible', timeout: 5000 });
+  async function send(page: Page, channel: string, body: string, sender = 'playwright') {
+    await page.fill('#msg-compose-channel', channel);
+    await page.fill('#msg-compose-sender', sender);
+    await page.fill('#msg-compose-body', body);
+    const posted = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/api/messages'));
+    await section(page).locator('[data-action="send"]').click();
+    expect((await posted).status()).toBeLessThan(300);
   }
 
-  test('messaging nav button is visible', async ({ page }) => {
-    await goto(page);
-    await expect(page.locator('.nav-btn[data-section="messaging"]')).toBeVisible();
-  });
-
-  test('messaging section loads on click', async ({ page }) => {
-    await navigateToMessaging(page);
-    await expect(page.locator('#messaging-section')).toBeVisible();
-    await expect(page.locator('#messaging-channel-list')).toBeVisible();
-    await expect(page.locator('#messaging-message-list')).toBeVisible();
-  });
-
-  test('compose form elements exist', async ({ page }) => {
-    await navigateToMessaging(page);
-    await expect(page.locator('#msg-compose-channel')).toBeVisible();
-    await expect(page.locator('#msg-compose-body')).toBeVisible();
-    await expect(page.locator('#msg-compose-sender')).toBeVisible();
-    await expect(page.locator('#msg-compose-recipients')).toBeVisible();
-  });
-
-  test('send a message and see it in the list', async ({ page }) => {
-    await navigateToMessaging(page);
-
-    // Fill compose form
-    await page.fill('#msg-compose-channel', 'e2e-test');
-    await page.fill('#msg-compose-sender', 'playwright');
-    await page.fill('#msg-compose-body', 'Hello from Playwright E2E test');
-
-    // Send
-    await page.click('button:has-text("Send")');
-
-    // Wait for refresh and verify message appears
-    await page.waitForTimeout(1000);
-    const messageList = page.locator('#messaging-message-list');
-    await expect(messageList.locator('.message-item')).toHaveCount(1, { timeout: 5000 });
-    await expect(messageList).toContainText('Hello from Playwright E2E test');
-    await expect(messageList).toContainText('playwright');
-  });
-
-  test('search filter narrows messages', async ({ page }) => {
-    await navigateToMessaging(page);
-
-    // Send two messages
-    await page.fill('#msg-compose-channel', 'filter-test');
-    await page.fill('#msg-compose-body', 'alpha message');
-    await page.click('button:has-text("Send")');
-    await page.waitForTimeout(500);
-
-    await page.fill('#msg-compose-body', 'beta message');
-    await page.click('button:has-text("Send")');
-    await page.waitForTimeout(500);
-
-    // Filter for 'alpha'
-    await page.fill('#msg-search', 'alpha');
-    await page.waitForTimeout(300);
-
-    const items = page.locator('#messaging-message-list .message-item');
-    await expect(items).toHaveCount(1, { timeout: 3000 });
-    await expect(items.first()).toContainText('alpha');
-  });
-
-  test('refresh button reloads messages', async ({ page }) => {
-    await navigateToMessaging(page);
-    const refreshBtn = page.locator('button:has-text("Refresh")');
-    await expect(refreshBtn).toBeVisible();
-    await refreshBtn.click();
-    // Should not throw — just verify it completes
-    await page.waitForTimeout(500);
-  });
-
-  test('channel list shows channels with counts', async ({ page }) => {
-    await navigateToMessaging(page);
-
-    // Send messages to different channels
-    for (const ch of ['channel-a', 'channel-b']) {
-      await page.fill('#msg-compose-channel', ch);
-      await page.fill('#msg-compose-body', `msg for ${ch}`);
-      await page.click('button:has-text("Send")');
-      await page.waitForTimeout(500);
+  test('the panel shows its channel list, message list and compose form', async ({ page }) => {
+    await openMessaging(page);
+    for (const id of ['#messaging-channel-list', '#messaging-message-list', '#msg-compose-channel', '#msg-compose-sender', '#msg-compose-recipients', '#msg-compose-body']) {
+      await expect(page.locator(id), id).toBeVisible();
     }
+  });
 
-    const channelList = page.locator('#messaging-channel-list');
-    await expect(channelList.locator('.channel-item')).toHaveCount(2, { timeout: 5000 });
+  test('a sent message appears in the list with its sender', async ({ page }) => {
+    await openMessaging(page);
+    await send(page, 'e2e-test', 'Hello from Playwright E2E test');
+    await expect(cards(page)).toHaveCount(1);
+    await expect(cards(page).first()).toContainText('Hello from Playwright E2E test');
+    await expect(cards(page).first().locator('.msg-card-sender')).toHaveText('playwright');
+  });
+
+  test('search narrows the list', async ({ page }) => {
+    await openMessaging(page);
+    await send(page, 'filter-test', 'alpha message');
+    await send(page, 'filter-test', 'beta message');
+    await expect(cards(page)).toHaveCount(3);
+    await page.fill('#msg-search', 'alpha');
+    await expect(cards(page)).toHaveCount(1);
+    await expect(cards(page).first()).toContainText('alpha message');
+  });
+
+  test('Refresh reloads the messages', async ({ page }) => {
+    await openMessaging(page);
+    await sb.api('POST', '/api/messages', { channel: 'e2e-test', sender: 'api', recipients: ['*'], body: 'sent behind the page' });
+    const reload = page.waitForResponse((r) => r.request().method() === 'GET' && r.url().includes('/api/messages'));
+    await section(page).locator('[data-action="refresh"]').click();
+    await reload;
+    await expect(page.locator('#messaging-message-list')).toContainText('sent behind the page');
+  });
+
+  test('each channel is listed with its message count', async ({ page }) => {
+    await openMessaging(page);
+    const ch = (name: string) => page.locator(`#messaging-channel-list .msg-sidebar-item[data-channel="${name}"]`);
+    await expect(ch('e2e-test').locator('.msg-sidebar-badge')).toHaveText('2');
+    await expect(ch('filter-test').locator('.msg-sidebar-badge')).toHaveText('2');
+    await ch('filter-test').click();
+    await expect(cards(page)).toHaveCount(2);
   });
 });

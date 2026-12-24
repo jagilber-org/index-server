@@ -23,6 +23,9 @@ const EXCLUDED = new Set<string>([
   'INDEX_SERVER_SHARED_SERVER_SENTINEL',
   // Test-only
   'INDEX_SERVER_TEST_MODE',
+  // #689: set by src/tests/setupStateIsolation.ts for test processes only; never an operator setting.
+  'INDEX_SERVER_TEST_RUN',
+  'INDEX_SERVER_TEST_REAL_STATE_ROOT',
   'INDEX_SERVER_TEST_PORT',
   'INDEX_SERVER_COVERAGE_FAST',
   'INDEX_SERVER_COVERAGE_HARD_MIN',

@@ -13,12 +13,12 @@
   Dashboard HTTP port (auto-detected from listening ports 8787-8799 if omitted).
 
 .EXAMPLE
-  .\scripts\benchmark-search.ps1 -Device cpu -OutputPath .\docs\benchmark-results.md
+  .\scripts\perf\benchmark-search.ps1 -Device cpu -OutputPath .\tmp\benchmark-results.md
 #>
 param(
     [ValidateSet('cpu','cuda','dml')]
     [string]$Device = 'cpu',
-    [string]$OutputPath = (Join-Path $PSScriptRoot '..' 'docs' 'benchmark-results.md'),
+    [string]$OutputPath = (Join-Path $PSScriptRoot '..' '..' 'tmp' 'benchmark-results.md'),
     [int]$Port = 0,
     [ValidateSet('http','https')]
     [string]$Scheme = 'https'
@@ -144,7 +144,7 @@ foreach ($q in $queries) {
 
         # Call the REST tool endpoint
         $jsonInput = $params | ConvertTo-Json -Compress
-        $response = Invoke-RestMethod -Uri $baseUri -Method POST -Body $jsonInput -ContentType 'application/json' -TimeoutSec 30
+        $response = Invoke-RestMethod -Uri $baseUri -Method POST -Body $jsonInput -ContentType 'application/json' -Headers @{ 'X-Index-Server' = '1' } -TimeoutSec 30
         $sw.Stop()
 
         $matchCount = if ($response.totalMatches) { $response.totalMatches }

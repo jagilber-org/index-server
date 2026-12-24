@@ -38,16 +38,18 @@ describe('RED: Tool tier flags (002-tool-consolidation Phase 1)', () => {
 
     const registry = getToolRegistry();
     const names = registry.map(t => t.name);
-    // Should have exactly 7 core tools (feedback_dispatch removed in Phase 2b; feedback_submit stays visible for agents)
-    expect(names.length).toBe(7);
+    // Bootstrap is mutation-only and must not compete with daily read tools.
+    expect(names.length).toBe(6);
     expect(names).toContain('health_check');
     expect(names).toContain('feedback_submit');
     expect(names).toContain('index_dispatch');
     expect(names).toContain('index_search');
-    expect(names).toContain('prompt_review');
+    // #867: prompt_review left core; with no criteria installed it can only say reviewed:false.
+    expect(names).not.toContain('prompt_review');
     expect(names).toContain('help_overview');
+    expect(names).toContain('usage_track');
     expect(names).not.toContain('feedback_dispatch');
-    expect(names).toContain('bootstrap');
+    expect(names).not.toContain('bootstrap');
   });
 
   it('INDEX_SERVER_FLAG_TOOLS_EXTENDED=1 includes extended-tier tools', () => {
@@ -62,6 +64,7 @@ describe('RED: Tool tier flags (002-tool-consolidation Phase 1)', () => {
     // Extended tools present
     expect(names.has('graph_export')).toBe(true);
     expect(names.has('usage_track')).toBe(true);
+    expect(names.has('bootstrap')).toBe(true);
     // Admin tools absent
     expect(names.has('diagnostics_block')).toBe(false);
     expect(names.has('bootstrap_request')).toBe(false);

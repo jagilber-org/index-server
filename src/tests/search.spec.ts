@@ -844,12 +844,21 @@ describe('Instructions Search Tool', () => {
     });
 
     it('should NOT treat keywords as regex when mode=keyword', async () => {
-      // "map.*reduce" won't match literally in any title/body
+      // #677: keyword mode matches words (punctuation is a separator), so
+      // "map.*reduce" is the words "map" and "reduce", never the regex. Before
+      // #677 this row asserted zero results, which only held because the
+      // whole string had to appear as a raw substring.
+      const asWords = await handleInstructionsSearch({ keywords: ['map', 'reduce'], mode: 'keyword' });
       const result = await handleInstructionsSearch({
         keywords: ['map.*reduce'],
         mode: 'keyword'
       });
-      expect(result.results).toHaveLength(0);
+      expect(result.results.map(r => r.instructionId)).toEqual(asWords.results.map(r => r.instructionId));
+      // A pattern whose regex meaning differs from its words: as a regex
+      // "map|filter" matches (see the regex-mode row above); as a keyword it is
+      // the literal token "map|filter", which no entry contains.
+      const alternation = await handleInstructionsSearch({ keywords: ['map|filter'], mode: 'keyword' });
+      expect(alternation.results).toHaveLength(0);
     });
 
     it('should escape special chars in keyword mode (existing behavior)', async () => {

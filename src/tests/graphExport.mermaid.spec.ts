@@ -22,7 +22,7 @@ describe('graph_export mermaid format', () => {
     invalidate = cat.invalidate;
   });
   beforeEach(async () => {
-    if(fs.existsSync(dir)) for(const f of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir,f)); else fs.mkdirSync(dir,{recursive:true});
+    if(fs.existsSync(dir)) for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f), { recursive: true, force: true }); // the catalog holds .revisions/ (#682) else fs.mkdirSync(dir,{recursive:true});
     writeInstruction('a-one','body a',['alpha','shared'],'alpha');
     writeInstruction('b-two','body b',['beta','shared'],'beta');
     writeInstruction('c-three','body c',['beta'],'beta');

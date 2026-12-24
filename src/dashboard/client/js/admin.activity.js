@@ -522,7 +522,8 @@
     } catch (e) {
       // Activity telemetry is supplementary; a failure here must not take the
       // Overview panel down with it.
-      setReadout('Activity data unavailable');
+      // #867: during start-up preparation this is expected; it reloads when the catalog is ready.
+      setReadout((window.adminReadiness && window.adminReadiness.preparing) ? 'Waiting for the catalog to be prepared…' : 'Activity data unavailable');
     }
   }
 

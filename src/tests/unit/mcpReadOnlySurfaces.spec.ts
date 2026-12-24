@@ -40,34 +40,57 @@ describe('mcpReadOnlySurfaces', () => {
     expect(readReadOnlyResource('index://guides/missing')).toBeNull();
   });
 
-  it('renders setup guidance for multiple client aliases', () => {
-    const vscodePrompt = getReadOnlyPrompt('setup_index_server', { client: 'VS Code' });
-    const copilotPrompt = getReadOnlyPrompt('setup_index_server', { client: 'copilot-cli' });
-    const claudePrompt = getReadOnlyPrompt('setup_index_server', { client: 'my-claude-app' });
-    const genericPrompt = getReadOnlyPrompt('setup_index_server', { client: '' });
+  // #867/#872: VS Code's Local harness (.vscode/mcp.json, `servers`) is
+  // removed in February 2027 and the installer no longer writes it. VS Code's
+  // Copilot harness reads the native Copilot files, so a VS Code client gets
+  // the same advice as Copilot CLI.
+  it('renders setup guidance for each supported client', () => {
+    const vscode = getReadOnlyPrompt('setup_index_server', { client: 'VS Code' });
+    const copilot = getReadOnlyPrompt('setup_index_server', { client: 'copilot-cli' });
+    const claudeCode = getReadOnlyPrompt('setup_index_server', { client: 'claude-code' });
+    const claudeDesktop = getReadOnlyPrompt('setup_index_server', { client: 'my-claude-app' });
+    const codex = getReadOnlyPrompt('setup_index_server', { client: 'codex' });
+    const generic = getReadOnlyPrompt('setup_index_server', { client: '' });
 
-    expect(vscodePrompt?.description).toContain('VS Code');
-    expect(vscodePrompt?.messages[1]?.content.text).toContain('.vscode/mcp.json');
+    for (const p of [vscode, copilot]) {
+      expect(p?.description).toContain('GitHub Copilot');
+      const text = p?.messages[1]?.content.text ?? '';
+      expect(text).toContain('`.mcp.json`');
+      expect(text).toContain('~/.copilot/mcp-config.json');
+      expect(text).toContain('$COPILOT_HOME');
+      expect(text).toContain('`mcpServers`');
+      expect(text).not.toContain('.vscode/mcp.json');
+    }
+    expect(claudeCode?.description).toContain('Claude Code');
+    expect(claudeCode?.messages[1]?.content.text).toContain('~/.claude.json');
+    expect(claudeDesktop?.description).toContain('Claude Desktop');
+    expect(claudeDesktop?.messages[1]?.content.text).toContain('claude_desktop_config.json');
+    expect(codex?.description).toContain('Codex');
+    expect(codex?.messages[1]?.content.text).toContain('~/.codex/config.toml');
+    expect(codex?.messages[1]?.content.text).toContain('[mcp_servers.<name>]');
 
-    expect(copilotPrompt?.description).toContain('Copilot CLI');
-    expect(copilotPrompt?.messages[1]?.content.text).toContain('~/.copilot/mcp-config.json');
-    expect(copilotPrompt?.messages[1]?.content.text).toContain('`mcpServers`');
-
-    expect(claudePrompt?.description).toContain('Claude Desktop');
-    expect(claudePrompt?.messages[1]?.content.text).toContain('claude_desktop_config.json');
-
-    expect(genericPrompt?.description).toContain('your MCP client');
-    expect(genericPrompt?.messages[1]?.content.text).toContain('`servers` or `mcpServers`');
+    expect(generic?.description).toContain('your MCP client');
+    expect(generic?.messages[1]?.content.text).not.toContain('`servers`');
   });
 
   it('renders configuration guidance for published and local-checkout flows', () => {
     const prompt = getReadOnlyPrompt('configure_index_server', { client: 'my-vscode-ext' });
     const text = prompt?.messages[1]?.content.text ?? '';
 
-    expect(prompt?.description).toContain('VS Code');
-    expect(text).toContain('.vscode/mcp.json');
+    expect(prompt?.description).toContain('GitHub Copilot');
+    expect(text).toContain('`.mcp.json`');
     expect(text).toContain('npx -y @jagilber-org/index-server@latest');
     expect(text).toContain('dist/server/index-server.js');
+  });
+
+  it('tells a VS Code Local user how to migrate and never advises the Local format', () => {
+    const guide = readReadOnlyResource('index://guides/client-config')?.contents[0]?.text ?? '';
+    expect(guide).toContain('--migrate-legacy');
+    expect(guide).toMatch(/February 2027/);
+    expect(guide).not.toContain('--target vscode');
+    for (const t of ['copilot', 'claude-code', 'claude-desktop', 'codex']) expect(guide).toContain(`--target ${t}`);
+    const verification = readReadOnlyResource('index://guides/verification')?.contents[0]?.text ?? '';
+    expect(verification).toContain('--migrate-legacy');
   });
 
   it('renders verification guidance with default and custom symptoms', () => {

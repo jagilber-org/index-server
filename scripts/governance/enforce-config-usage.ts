@@ -122,13 +122,20 @@ function isAllowFile(file: string): boolean {
   return allowPatterns.some(r => r.test(posix));
 }
 
-function walk(dir: string, out: string[]){
+const SKIP_DIR_NAMES: ReadonlySet<string> = new Set(['node_modules', 'dist', 'snapshots', 'data', 'logs', 'backup', 'backups']);
+
+/** Collect every .ts/.js file under `dir`, skipping build-output and state directories by name. */
+export function walk(dir: string, out: string[]){
   for(const entry of fs.readdirSync(dir)){
     const full = path.join(dir, entry);
     const stat = fs.statSync(full);
     if(stat.isDirectory()){
-      // Skip node_modules, dist, snapshots, data, logs
-      if(/node_modules|dist|snapshots|data|logs|backup/i.test(full)) continue;
+      // Skip build output and runtime-state directories by their OWN name.
+      // This tested the absolute path, so any checkout under a path containing
+      // "data", "logs", "dist" or "backup" (every %LOCALAPPDATA% clone, for a
+      // start) skipped every subdirectory of src/ and judged the baseline
+      // against the top-level files alone.
+      if(SKIP_DIR_NAMES.has(entry.toLowerCase())) continue;
       walk(full, out);
     } else if(/\.(ts|js)$/.test(entry)) {
       out.push(full);

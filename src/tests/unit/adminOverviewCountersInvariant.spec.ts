@@ -1,8 +1,8 @@
 /**
  * Dashboard overview counters invariant (#356).
  *
- * The three counters surfaced on the dashboard overview — "index Accepted",
- * "index Files", "index Skipped" — MUST satisfy
+ * The three counters surfaced on the dashboard overview — "Index Accepted",
+ * "Index Files", "Index Skipped" — MUST satisfy
  *
  *     files === accepted + skipped
  *

@@ -33,6 +33,8 @@ export const DEFAULT_LIMITS = {
   BODY_MIN_LENGTH: 1000,
   BODY_MAX_LENGTH: 1000000,
   AUTO_BACKUP_MAX_COUNT: 10,
+  /** Auto-backups that keep their embeddings.db snapshot (#760): it is regenerable and ~128 MB at 10k entries. */
+  AUTO_BACKUP_EMBEDDINGS_MAX_COUNT: 2,
   TOOLCALL_CHUNK_SIZE: 250,
   LIST_CONCURRENCY: 8,
   LIST_MAX_DURATION_MS: 7000,
@@ -74,8 +76,29 @@ export const DEFAULT_GOVERNANCE = {
   USAGE_FLUSH_MS: 75,
 } as const;
 
+// ── Revision history (Epic #668, design §3 and §13) ──────────────────
+export const DEFAULT_REVISION = {
+  MAX_PER_ENTRY: 50,
+  RETENTION_DAYS: 365,
+  HARD_CAP_PER_ENTRY: 1000,
+  CLEANUP_INTERVAL_MS: 86_400_000,
+  CLEANUP_INTERVAL_MIN_MS: 60_000,
+  /** Node timers overflow above 2^31-1 ms (TimeoutOverflowWarning) and fire after 1 ms instead. */
+  CLEANUP_INTERVAL_MAX_MS: 2 ** 31 - 1,
+} as const;
+
 // ── Semantic search ──────────────────────────────────────────────────
 export const DEFAULT_SEMANTIC = {
   MODEL: 'Xenova/all-MiniLM-L6-v2',
   DEVICE: 'cpu' as const,
+  /**
+   * Body-chunk geometry (#676, design_676_body_vectors.md §2.3): 254 content
+   * tokens = the default model's trained max_seq_length (256) minus [CLS]/[SEP];
+   * 32 tokens of overlap; at most 32 chunks per entry (93.4% of live body tokens).
+   */
+  CHUNK_TOKENS: 254,
+  CHUNK_OVERLAP: 32,
+  MAX_CHUNKS: 32,
+  /** Smallest accepted INDEX_SERVER_SEMANTIC_CHUNK_TOKENS. */
+  CHUNK_TOKENS_MIN: 16,
 } as const;

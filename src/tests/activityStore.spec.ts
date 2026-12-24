@@ -66,6 +66,23 @@ describe('SqliteActivityStore', () => {
     expect(ev.instance).toBe('i1');
   });
 
+  it('recordActivities appends a batch, and a failing row stores none of it (#776)', () => {
+    store.recordActivities(['a', 'b', 'c'].map((id, i) => ({ ts: T0 + i, type: 'added' as const, instructionId: id, instance: 'i1' })));
+    expect(store.listActivity().map(e => e.instructionId)).toEqual(['c', 'b', 'a']);
+
+    // `type` is NOT NULL, so the third row fails after two rows have run.
+    const bad = [
+      { ts: T0 + 10, type: 'added' as const, instructionId: 'd' },
+      { ts: T0 + 11, type: 'added' as const, instructionId: 'e' },
+      { ts: T0 + 12, type: null as unknown as ActivityType, instructionId: 'f' },
+    ];
+    expect(() => store.recordActivities(bad)).toThrow(/NOT NULL/);
+    expect(store.listActivity().map(e => e.instructionId)).toEqual(['c', 'b', 'a']);
+    // The rollback left no transaction open: the next write commits normally.
+    store.recordActivity({ ts: T0 + 20, type: 'added', instructionId: 'g' });
+    expect(store.listActivity()).toHaveLength(4);
+  });
+
   describe('bucketActivity', () => {
     beforeEach(() => {
       // Day 0: two adds and one applied signal. Day 1: one modify and two
@@ -181,6 +198,128 @@ describe('SqliteActivityStore', () => {
       for (let i = 0; i < 6; i++) store.recordSample(sample(T0 + i * HOUR, 100 + i));
       const recent = store.getSamples({ since: T0 + 4 * HOUR });
       expect(recent.map(r => r.indexCount)).toEqual([104, 105]);
+    });
+
+    describe('getSampleWindow (#771)', () => {
+      const MIN5 = 5 * 60_000;
+
+      it('spans the whole window instead of the newest maxPoints rows', () => {
+        // 2,100 observations inside 30 days: the reproduction from #771, where a
+        // request matching the client limit (2000) discarded the first 100.
+        const since = T0;
+        const until = T0 + 30 * DAY;
+        const step = Math.floor((until - since) / 2100);
+        for (let i = 0; i < 2100; i++) store.recordSample(sample(since + i * step, i));
+
+        const win = store.getSampleWindow({ since, until, maxPoints: 1000 });
+        expect(win.total).toBe(2100);
+        expect(win.rows.length).toBeLessThanOrEqual(1000);
+        // Aggregation actually happened. Without the CAST, node:sqlite divides
+        // as REAL and every row lands in its own group.
+        expect(win.rows.length).toBeGreaterThan(900);
+        expect(win.bucketMs).toBeGreaterThan(0);
+        // The oldest part of the window is represented, not truncated away.
+        expect(win.rows[0].ts).toBeLessThan(since + win.bucketMs);
+        expect(win.rows[0].indexCount).toBeLessThan(100);
+        // The newest observation is kept: latest-per-bucket.
+        expect(win.rows[win.rows.length - 1].indexCount).toBe(2099);
+        const stamps = win.rows.map(r => r.ts);
+        expect(stamps).toEqual([...stamps].sort((a, b) => a - b));
+      });
+
+      it('returns real stored observations, never averaged values', () => {
+        const stored = new Map<number, number>();
+        for (let i = 0; i < 500; i++) {
+          // Odd counts so a mean of two neighbours could not coincide with one.
+          const v = 1 + 2 * i;
+          store.recordSample(sample(T0 + i * MIN5, v));
+          stored.set(T0 + i * MIN5, v);
+        }
+        const win = store.getSampleWindow({ since: T0, until: T0 + 500 * MIN5, maxPoints: 100 });
+        expect(win.rows.length).toBeLessThanOrEqual(100);
+        for (const r of win.rows) expect(stored.get(r.ts)).toBe(r.indexCount);
+      });
+
+      it('gives different windows different ranges', () => {
+        const now = T0 + 90 * DAY;
+        for (let t = T0; t <= now; t += 30 * 60_000) store.recordSample(sample(t, 1));
+        const first = (days: number) =>
+          store.getSampleWindow({ since: now - days * DAY, until: now, maxPoints: 1000 }).rows[0].ts;
+        expect(first(7)).toBeGreaterThanOrEqual(now - 7 * DAY);
+        expect(first(30)).toBeLessThan(now - 7 * DAY);
+        expect(first(90)).toBeLessThan(now - 30 * DAY);
+        // "All": no since, starts at the oldest retained observation.
+        const all = store.getSampleWindow({ until: now, maxPoints: 1000 });
+        expect(all.bucketMs).toBeGreaterThan(0);
+        expect(all.rows[0].ts).toBeLessThan(T0 + all.bucketMs);
+        expect(all.oldestTs).toBe(T0);
+      });
+
+      it('returns every row, undownsampled, when the window fits the budget', () => {
+        for (let i = 0; i < 10; i++) store.recordSample(sample(T0 + i * MIN5, i));
+        const win = store.getSampleWindow({ since: T0, maxPoints: 1000 });
+        expect(win.rows.map(r => r.indexCount)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        expect(win.bucketMs).toBe(0);
+      });
+
+      it('keeps an empty requested range empty, but still reports retention', () => {
+        for (let i = 0; i < 10; i++) store.recordSample(sample(T0 + i * MIN5, i));
+        const win = store.getSampleWindow({ since: T0 + DAY, until: T0 + 2 * DAY, maxPoints: 1000 });
+        expect(win.rows).toEqual([]);
+        expect(win.total).toBe(0);
+        expect(win.oldestTs).toBe(T0);
+      });
+
+      it('does not fill an unobserved stretch of a downsampled window', () => {
+        // Dense first and last day, nothing in between.
+        for (let i = 0; i < 288; i++) store.recordSample(sample(T0 + i * MIN5, 1));
+        for (let i = 0; i < 288; i++) store.recordSample(sample(T0 + 9 * DAY + i * MIN5, 2));
+        const win = store.getSampleWindow({ since: T0, until: T0 + 10 * DAY, maxPoints: 100 });
+        expect(win.bucketMs).toBeGreaterThan(0);
+        const inGap = win.rows.filter(r => r.ts >= T0 + DAY && r.ts < T0 + 9 * DAY);
+        expect(inGap).toEqual([]);
+      });
+
+      it('reads one catalog only: rows, observedCount and oldestTs (#774 on top of #771)', () => {
+        // Two catalogs interleaved on one DB, plus legacy rows from before rows
+        // carried a catalog. Catalog B and the legacy rows start earlier, so a
+        // table-wide MIN(ts) or COUNT(*) would leak into catalog A's figures.
+        for (let i = 0; i < 20; i++) store.recordSample({ ...sample(T0 + i * MIN5, 999), catalog: null });
+        const aStart = T0 + DAY;
+        for (let i = 0; i < 600; i++) {
+          store.recordSample({ ...sample(aStart + i * MIN5, 100), catalog: 'json:/catalog-a' });
+          store.recordSample({ ...sample(aStart + i * MIN5 + MIN5 / 2, 17), catalog: 'json:/catalog-b' });
+        }
+        store.recordSample({ ...sample(T0 - DAY, 17), catalog: 'json:/catalog-b' });
+
+        const until = aStart + 600 * MIN5;
+        // 600 rows of A > maxPoints, so this exercises the bucketed path too.
+        const a = store.getSampleWindow({ until, maxPoints: 100, catalog: 'json:/catalog-a' });
+        expect(a.bucketMs).toBeGreaterThan(0);
+        expect(a.rows.length).toBeGreaterThan(0);
+        expect(a.rows.length).toBeLessThanOrEqual(100);
+        expect(new Set(a.rows.map(r => r.indexCount))).toEqual(new Set([100]));
+        expect(new Set(a.rows.map(r => r.catalog))).toEqual(new Set(['json:/catalog-a']));
+        expect(a.total).toBe(600);
+        expect(a.oldestTs).toBe(aStart);
+
+        // Within a bounded window too, and on the unbucketed path.
+        const aSmall = store.getSampleWindow({ since: aStart, until: aStart + 10 * MIN5, maxPoints: 1000, catalog: 'json:/catalog-a' });
+        expect(aSmall.bucketMs).toBe(0);
+        expect(aSmall.total).toBe(11);
+        expect(aSmall.rows.every(r => r.indexCount === 100)).toBe(true);
+
+        const b = store.getSampleWindow({ until, maxPoints: 100, catalog: 'json:/catalog-b' });
+        expect(new Set(b.rows.map(r => r.indexCount))).toEqual(new Set([17]));
+        expect(b.total).toBe(601);
+        expect(b.oldestTs).toBe(T0 - DAY);
+
+        // Legacy null-catalog rows belong to no catalog.
+        const none = store.getSampleWindow({ until, maxPoints: 100, catalog: 'json:/catalog-c' });
+        expect(none.rows).toEqual([]);
+        expect(none.total).toBe(0);
+        expect(none.oldestTs).toBeNull();
+      });
     });
   });
 
@@ -301,6 +440,17 @@ describe('activityTypeFromAudit', () => {
     expect(activityTypeFromAudit('archive_edit', {})).toBe('modified');
   });
 
+  it('maps promote_from_repo by its per-entry action (#773)', () => {
+    expect(activityTypeFromAudit('promote_from_repo', { action: 'add' })).toBe('added');
+    expect(activityTypeFromAudit('promote_from_repo', { action: 'update' })).toBe('modified');
+    // The generic per-tool row shares the action name but carries no action.
+    expect(activityTypeFromAudit('promote_from_repo', { success: true, durationMs: 5 })).toBeNull();
+  });
+
+  it('leaves the aggregate import row to recordActivityFromAudit (#773)', () => {
+    expect(activityTypeFromAudit('import', { imported: 200, overwritten: 0, skipped: 0 })).toBeNull();
+  });
+
   it('ignores audit rows that are not catalog mutations', () => {
     // The audit stream also carries per-tool and per-HTTP-request rows; the
     // dashboard polls several endpoints every 10s, so an allowlist miss here
@@ -311,7 +461,7 @@ describe('activityTypeFromAudit', () => {
   });
 
   it('only ever returns a declared activity type', () => {
-    for (const action of ['add', 'patch', 'archive', 'restore', 'purge', 'remove', 'archive_edit']) {
+    for (const action of ['add', 'patch', 'archive', 'restore', 'purge', 'remove', 'archive_edit', 'promote_from_repo', 'import']) {
       const type = activityTypeFromAudit(action, { created: true, changed: true });
       expect(type === null || ACTIVITY_TYPES.includes(type)).toBe(true);
     }

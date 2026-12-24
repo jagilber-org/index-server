@@ -82,7 +82,6 @@ async function freshIndexContext(): Promise<{
   mod.getInstructionsDir();
   mod._resetIndexContextStateForTests();
   mod._resetIndexContextProcessLatches();
-  mod.setEmbeddingEvictionHook(null);
   return { ic: mod, dir };
 }
 
@@ -106,7 +105,6 @@ describe('archive lifecycle property-based sweep (Phase G1)', () => {
   });
 
   afterEach(() => {
-    try { ic.setEmbeddingEvictionHook(null); } catch { /* ignore */ }
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
   });
 
@@ -130,12 +128,6 @@ describe('archive lifecycle property-based sweep (Phase G1)', () => {
 
         // Track expected state to assert against.
         const model = emptyModel();
-        const evictedIds: string[] = [];
-        const markedStaleIds: string[] = [];
-        ic.setEmbeddingEvictionHook({
-          evict: (id: string) => evictedIds.push(id),
-          markStale: (id: string) => markedStaleIds.push(id),
-        });
 
         for (const op of ops) {
           // Apply to product. Failures map to expected exceptions where
@@ -225,14 +217,6 @@ describe('archive lifecycle property-based sweep (Phase G1)', () => {
           expect(ic.getIndexState().byId.has(id)).toBe(false);
           break;
         }
-
-        // Eviction hook fires for archive/purge but never markStale for them
-        // (REQ-24): every evicted id should have come from an archive or
-        // purge op in this sequence. The hook is best-effort, so we only
-        // sanity-check the totals don't go negative — exact counts are
-        // exercised in src/tests/unit/indexContext/archiveLifecycle.spec.ts.
-        expect(evictedIds.length).toBeGreaterThanOrEqual(0);
-        expect(markedStaleIds.length).toBeGreaterThanOrEqual(0);
       }),
       { numRuns: 50 },
     );

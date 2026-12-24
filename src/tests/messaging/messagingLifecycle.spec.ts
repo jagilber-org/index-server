@@ -4,13 +4,12 @@
  * Tests the full pipeline: send → persist → read → ack → sweep → purge
  * using real mailbox instances with temp directories.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { AgentMailbox } from '../../services/messaging/agentMailbox';
 import { _resetDedupState, loadMessages } from '../../services/messaging/messagingPersistence';
-import type { AgentMessage } from '../../services/messaging/messagingTypes';
 
 function makeTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'msg-integ-'));
@@ -137,11 +136,16 @@ describe('Messaging Integration — Lifecycle', () => {
       ttlSeconds: 1,
     });
 
-    // Manually age the message
-    const msg = mailbox.getMessage(id)!;
-    (msg as AgentMessage).createdAt = new Date(Date.now() - 2000).toISOString();
-
-    const swept = mailbox.sweepExpired();
+    expect(mailbox.getMessage(id)).toBeDefined();
+    // Let the TTL elapse. The sweep re-reads the stored record under the
+    // lock (#708), so aging a returned object in memory no longer counts.
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);
+    let swept: number;
+    try {
+      swept = mailbox.sweepExpired();
+    } finally {
+      nowSpy.mockRestore();
+    }
     expect(swept).toBe(1);
     expect(mailbox.getMessage(id)).toBeUndefined();
 

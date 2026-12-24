@@ -10,6 +10,7 @@ import {
   bumpVersion,
   createChangeLogEntry,
 } from '../../services/handlers/instructions.shared';
+import { hashBody } from '../../services/canonical';
 import crypto from 'crypto';
 
 describe('#135: shared handler utilities', () => {
@@ -57,9 +58,31 @@ describe('#135: shared handler utilities', () => {
   });
 
   describe('computeSourceHash', () => {
-    it('returns SHA-256 hex of the body', () => {
-      const expected = crypto.createHash('sha256').update('test body', 'utf8').digest('hex');
-      expect(computeSourceHash('test body')).toBe(expected);
+    // #642/#643: this used to assert a RAW sha256. That assertion passed only
+    // because 'test body' is clean -- canonicalizeBody is the identity on it --
+    // so it kept passing while the function silently disagreed with
+    // integrity_verify on every entry whose body had CRLF or trailing
+    // whitespace. Pin the actual contract instead: agreement with hashBody.
+    it('returns the CANONICAL body hash, matching integrity_verify', () => {
+      expect(computeSourceHash('test body')).toBe(hashBody('test body'));
+    });
+
+    it('agrees with hashBody on dirty bodies, where raw sha256 would not', () => {
+      const dirty = '\n\nline one\r\nline two   \t\n\n';
+      const raw = crypto.createHash('sha256').update(dirty, 'utf8').digest('hex');
+
+      expect(computeSourceHash(dirty)).toBe(hashBody(dirty));
+      // FALSIFICATION: if canonicalization were not applied these would be
+      // equal and the assertion above would be vacuous.
+      expect(computeSourceHash(dirty)).not.toBe(raw);
+    });
+
+    it('is insensitive to line endings and trailing whitespace', () => {
+      expect(computeSourceHash('a\r\nb  ')).toBe(computeSourceHash('a\nb'));
+    });
+
+    it('still distinguishes genuinely different bodies', () => {
+      expect(computeSourceHash('original content')).not.toBe(computeSourceHash('modified content'));
     });
 
     it('returns deterministic hash for same input', () => {

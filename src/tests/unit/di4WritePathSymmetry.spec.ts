@@ -135,8 +135,11 @@ describe('DI-4: write paths mirror read paths (constitution v2.9.0)', () => {
       }
     }
 
-    // Sanity: we must find at least the known call sites.
-    expect(callSites.length).toBeGreaterThanOrEqual(3);
+    // Sanity: the scanner must find the known call sites, or the check below is
+    // vacuous. S5 (#668) folded indexContext's two copies (writeEntry and the
+    // archived writer) into entryWritePipeline.prepareForDisk, which both call.
+    const foundFiles = new Set(callSites.map(cs => path.relative(SRC_ROOT, cs.file).split(path.sep).join('/')));
+    expect([...foundFiles]).toEqual(expect.arrayContaining(['services/entryWritePipeline.ts', 'services/handlers/instructions.groom.ts']));
 
     const violations: Violation[] = [];
     for (const cs of callSites) {

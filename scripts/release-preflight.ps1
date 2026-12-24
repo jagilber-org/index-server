@@ -16,6 +16,8 @@
       4. Whitespace check           - git diff --check HEAD
       5. Type check                 - npm run typecheck
       6. Lint                       - npm run lint
+     6b. Dependency audits          - npm run audit, npm run audit:consumer,
+                                      npm run validate:npm-files
       7. Test suite                 - npm test
       8. Schema compliance          - npm run lint:instructions
       9. Pre-commit hooks           - pre-commit run --all-files
@@ -188,7 +190,7 @@ try {
 
     # 4b. Changelog freshness (#575)
     #
-    # docs/release-checklist.md already required [Unreleased] to cover every
+    # specs/internal/release-checklist.md already required [Unreleased] to cover every
     # commit since the last release, but nothing enforced it, so the
     # requirement was advisory -- and 1.41.2 shipped with an empty section
     # above six commits and +3,840 lines. #561 fixed one instance of this by
@@ -206,6 +208,20 @@ try {
     Invoke-Gate 'ESLint' {
         npm run lint --silent 2>&1 | Out-Host
     } -Remediation 'Run `npm run lint -- --fix` for autofixable issues; address the rest manually.'
+
+    # 6b. Dependency audits (#867, SR-02). release.yml publishes a tarball, which
+    # skips prepublishOnly, so these are explicit gates here and in release.yml.
+    Invoke-Gate 'Dependency audit (lockfile, prod, high+)' {
+        npm run audit --silent 2>&1 | Out-Host
+    } -Remediation 'Update the vulnerable package (npm update <pkg> --package-lock-only) or add a targeted override; re-run `npm run audit`.'
+
+    Invoke-Gate 'Consumer install audit (packed tarball, no overrides)' {
+        npm run audit:consumer --silent 2>&1 | Out-Host
+    } -Remediation 'A user installing the tarball gets these advisories. Fix the dependency, or add a reviewed, expiring entry to .audit-consumer-allowlist.json.'
+
+    Invoke-Gate 'Third-party licence notices current' {
+        npm run validate:npm-files --silent 2>&1 | Out-Host
+    } -Remediation 'Run `npm run licenses:generate` and commit THIRD-PARTY-LICENSES.md and licenses/.'
 
     # 7. Test suite
     if ($SkipTests) {

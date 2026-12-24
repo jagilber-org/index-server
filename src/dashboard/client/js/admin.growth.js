@@ -410,7 +410,8 @@
       draw(canvas);
     } catch (e) {
       // Supplementary panel — never take Overview down with it.
-      setText(READOUT_ID, 'Growth data unavailable');
+      // #867: during start-up preparation this is expected; it reloads when the catalog is ready.
+      setText(READOUT_ID, (window.adminReadiness && window.adminReadiness.preparing) ? 'Waiting for the catalog to be prepared…' : 'Growth data unavailable');
     }
   }
 

@@ -14,6 +14,7 @@ process.env.INDEX_SERVER_AUTO_USAGE_TRACK = '1';
 import { reloadRuntimeConfig } from '../config/runtimeConfig.js';
 import { getHandler } from '../server/registry.js';
 import { writeEntry, __testResetUsageState, getIndexState, invalidate } from '../services/indexContext.js';
+import { getImpressionCount } from '../services/indexUsage.js';
 import { enableFeature } from '../services/features.js';
 
 const TOKEN = 'zztracktoken';
@@ -22,9 +23,9 @@ function makeEntry(id: string, body = `Sample body ${TOKEN}`) {
   return { id, title: `Title ${id} ${TOKEN}`, body, version: '1.0.0', categories: ['workspace-unit', 'testing'] } as any;
 }
 
-function countOf(id: string): { retrieved: number; applied: number; usage: number } {
+function countOf(id: string): { impressions: number; retrieved: number; applied: number; usage: number } {
   const e = getIndexState().byId.get(id);
-  return { retrieved: e?.retrievedCount ?? 0, applied: e?.appliedCount ?? 0, usage: e?.usageCount ?? 0 };
+  return { impressions: getImpressionCount(id), retrieved: e?.retrievedCount ?? 0, applied: e?.appliedCount ?? 0, usage: e?.usageCount ?? 0 };
 }
 
 describe('issue #418 auto-track scope', () => {
@@ -49,7 +50,7 @@ describe('issue #418 auto-track scope', () => {
     delete process.env.INDEX_SERVER_AUTO_USAGE_TRACK;
   });
 
-  it('index_search auto-tracks at most top-3 results as retrieved', async () => {
+  it('index_search auto-tracks at most top-3 results, as impressions (#679)', async () => {
     const ids = ['ats_s1', 'ats_s2', 'ats_s3', 'ats_s4', 'ats_s5'];
     for (const id of ids) writeEntry(makeEntry(id));
     invalidate();
@@ -59,14 +60,15 @@ describe('issue #418 auto-track scope', () => {
     const results = (res.results as Array<{ instructionId: string }>) || [];
     expect(results.length).toBeGreaterThanOrEqual(5);
 
-    const tracked = ids.filter(id => countOf(id).retrieved > 0);
+    const tracked = ids.filter(id => countOf(id).impressions > 0);
     expect(tracked.length).toBe(3); // min(3, results)
-    // Every tracked entry advanced retrievedCount only, applied stays 0.
+    // #679: every tracked entry advanced its impressions only; a search is not a retrieval or usage.
     for (const id of tracked) {
       const c = countOf(id);
-      expect(c.retrieved).toBe(1);
+      expect(c.impressions).toBe(1);
+      expect(c.retrieved).toBe(0);
       expect(c.applied).toBe(0);
-      expect(c.usage).toBe(1);
+      expect(c.usage).toBe(0);
     }
   });
 
@@ -78,12 +80,12 @@ describe('issue #418 auto-track scope', () => {
     const search = getHandler('index_search')!;
     await Promise.resolve(search({ keywords: [`${TOKEN}only`], mode: 'keyword', limit: 50 }));
 
-    const tracked = ids.filter(id => countOf(id).retrieved > 0);
+    const tracked = ids.filter(id => countOf(id).impressions > 0);
     expect(tracked.length).toBeGreaterThanOrEqual(1);
     expect(tracked.length).toBeLessThanOrEqual(2);
   });
 
-  it('dispatch query auto-tracks top-3 result ids as retrieved', async () => {
+  it('dispatch query auto-tracks top-3 result ids, as impressions (#679)', async () => {
     const ids = ['atq_1', 'atq_2', 'atq_3', 'atq_4'];
     for (const id of ids) writeEntry({ ...makeEntry(id), categories: ['workspace-unit', 'queryscope'] });
     invalidate();
@@ -93,8 +95,9 @@ describe('issue #418 auto-track scope', () => {
     const items = (res.items as Array<{ id: string }>) || [];
     expect(items.length).toBe(4);
 
-    const tracked = ids.filter(id => countOf(id).retrieved > 0);
+    const tracked = ids.filter(id => countOf(id).impressions > 0);
     expect(tracked.length).toBe(3);
+    for (const id of ids) expect(countOf(id).retrieved, id).toBe(0);
   });
 
   it('dispatch export auto-tracks explicitly requested ids as retrieved', async () => {

@@ -258,3 +258,4 @@ findings-triage.csv
 # the server or the suite runs from here. Untracked and unignored, it was
 # getting swept into commits by `git add -A`, publishing agent message traffic.
 index-messaging/
+.cache/

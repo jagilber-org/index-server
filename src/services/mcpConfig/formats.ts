@@ -1,9 +1,9 @@
 import fs from 'fs';
 import path from 'path';
 import child_process from 'child_process';
-import { applyJsoncEdit, parseJsonc } from './jsoncEdit';
+import { applyJsoncEdit, parseJsonc, parseStrictJson } from './jsoncEdit';
 import { activeEnvFromCatalog, buildEnvCatalog, McpDataPaths, McpProfileConfig, toForwardSlashes } from './flagCatalog';
-import type { McpConfigFormat } from './paths';
+import type { McpClientTarget, McpConfigFormat } from './paths';
 
 export interface McpServerEntry {
   type?: string;
@@ -16,10 +16,29 @@ export interface McpServerEntry {
 
 export interface ServerBuildConfig extends McpProfileConfig {
   serverName: string;
+  /**
+   * The setup wizard will deploy the runtime into `root` before writing (#872).
+   * Plan with `<root>/dist/server/index-server.js` even though it does not
+   * exist yet, so the plan shows the path the apply writes.
+   */
+  assumeDeployed?: boolean;
 }
 
 export function rootKeyForFormat(format: McpConfigFormat): 'servers' | 'mcpServers' {
   return format === 'vscode' || format === 'vscode-global' ? 'servers' : 'mcpServers';
+}
+
+/**
+ * The other client's root key. Its presence means the file was written for the
+ * wrong client: Copilot CLI ignores `servers` ("unsupported top-level key"), and
+ * VS Code's `mcp.json` uses `servers`, not `mcpServers`.
+ */
+export function wrongRootKeyForFormat(format: McpConfigFormat): 'servers' | 'mcpServers' {
+  return rootKeyForFormat(format) === 'servers' ? 'mcpServers' : 'servers';
+}
+
+function isJsoncFormat(format: McpConfigFormat): boolean {
+  return format === 'vscode' || format === 'vscode-global';
 }
 
 export function emptyConfigForFormat(format: McpConfigFormat): Record<string, unknown> {
@@ -31,9 +50,13 @@ export function emptyConfigForFormat(format: McpConfigFormat): Record<string, un
 
 export function parseConfigText(format: McpConfigFormat, text: string): Record<string, unknown> {
   if (text.trim().length === 0) return emptyConfigForFormat(format);
-  return format === 'vscode' || format === 'vscode-global'
-    ? parseJsonc(text)
-    : JSON.parse(text) as Record<string, unknown>;
+  if (isJsoncFormat(format)) return parseJsonc(text);
+  // Position only on a parse error: a malformed file's bytes never reach output (#755).
+  const parsed = parseStrictJson(text);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid MCP config: expected a JSON object at the root');
+  }
+  return parsed as Record<string, unknown>;
 }
 
 export function readConfigFile(format: McpConfigFormat, filePath: string): Record<string, unknown> {
@@ -49,6 +72,105 @@ export function getServerMap(config: Record<string, unknown>, format: McpConfigF
     throw new Error(`Invalid MCP config: ${rootKey} must be an object`);
   }
   return servers as Record<string, McpServerEntry>;
+}
+
+/** Reported by list/get/validate for a bare-format workspace file. */
+export const BARE_FORMAT_NOTE = 'bare format (server entries at the top level, no "mcpServers" wrapper); edits keep it bare';
+
+/** Per non-server top-level key of a bare file: what the Copilot CLI does with it. */
+export const BARE_INVALID_ENTRY_WARNING = 'invalid entry, skipped by the Copilot CLI';
+
+/** A bare user file: Copilot CLI reads the bare layout only from the workspace files. */
+export const BARE_USER_FILE_ERROR =
+  'the user file must use "mcpServers": Copilot CLI reads the bare format only from .mcp.json and .github/mcp.json, ' +
+  'and a bare user file makes `copilot mcp list` fail with "mcpServers: Required"';
+
+function looksLikeServerEntry(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entry = value as Record<string, unknown>;
+  return typeof entry.command === 'string' || typeof entry.url === 'string' || typeof entry.type === 'string';
+}
+
+/** The project files where Copilot CLI accepts the bare layout. */
+export function isCopilotWorkspaceTarget(target: McpClientTarget | undefined): boolean {
+  return target === 'copilot-cli-workspace' || target === 'copilot-cli-github';
+}
+
+/**
+ * Copilot CLI also reads a BARE project file, `.mcp.json` or `.github/mcp.json`
+ * where each top-level key is a server name with no `mcpServers` wrapper
+ * (https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers).
+ * Measured on Copilot CLI 1.0.89-4 and 1.0.105 (#754): with no `mcpServers` key
+ * every top-level key is a server, invalid ones are skipped with a warning, and
+ * valid ones load. Any `mcpServers` key makes the file wrapped, even when its
+ * value is itself server-shaped.
+ *
+ * Bare means: a Copilot CLI format, no `mcpServers` key, and at least one
+ * top-level value shaped like a server entry (an object with command, url or
+ * type). `servers` means nothing special to the CLI: a server-shaped `servers`
+ * is a server with that name, and any other `servers` value is an invalid entry
+ * it skips. A file with no server entry (`{}`, a VS Code `servers` wrapper
+ * alone) is not bare. Only the workspace targets may be bare; a bare user file
+ * is invalid.
+ */
+export function isBareFormat(format: McpConfigFormat, config: Record<string, unknown>): boolean {
+  if (format !== 'copilot-cli') return false;
+  if (Object.hasOwn(config, 'mcpServers')) return false;
+  return Object.values(config).some(looksLikeServerEntry);
+}
+
+/**
+ * `{}`: an empty config with no form to preserve. Copilot CLI loads nothing from
+ * an empty workspace file and no warning, so an upsert into one writes the
+ * format's own wrapper (#754). An empty USER file still fails `copilot mcp list`
+ * ("mcpServers: Required", measured on 1.0.105), so validation reports it.
+ */
+export function isEmptyConfigObject(config: Record<string, unknown>): boolean {
+  return Object.keys(config).length === 0;
+}
+
+/** An empty Copilot CLI user file: the CLI fails on it until the wrapper is written. */
+export const EMPTY_USER_FILE_ERROR =
+  'the user file must have "mcpServers": Copilot CLI fails `copilot mcp list` on an empty {} user file with "mcpServers: Required"; --mcp-upsert writes the wrapper';
+
+/** The warning for one non-server top-level key of a bare file. */
+export function bareInvalidEntryWarning(key: string): string {
+  const hint = key === 'servers'
+    ? ' (this looks like a VS Code "servers" wrapper; Copilot CLI reads servers at the top level or under "mcpServers")'
+    : '';
+  return `"${key}": ${BARE_INVALID_ENTRY_WARNING}${hint}`;
+}
+
+/** After a remove from a bare file: what the CLI makes of a file left with no server entry. */
+export function bareEmptiedWarnings(config: Record<string, unknown>): string[] {
+  if (Object.values(config).some(looksLikeServerEntry)) return [];
+  return [isEmptyConfigObject(config)
+    ? 'no servers left; the Copilot CLI loads nothing from this file'
+    : 'no servers left; the Copilot CLI reports this file as malformed (mcpServers: Required) until a server is added or the file is removed by hand'];
+}
+
+/** The bare file's server entries, keyed by name; non-server keys are left out. */
+export function getBareServerMap(config: Record<string, unknown>): Record<string, McpServerEntry> {
+  return Object.fromEntries(Object.entries(config).filter(([, value]) => looksLikeServerEntry(value))) as Record<string, McpServerEntry>;
+}
+
+/** The bare file's top-level keys that are not server entries: the CLI skips each with a warning. */
+export function getBareInvalidKeys(config: Record<string, unknown>): string[] {
+  return Object.entries(config).filter(([, value]) => !looksLikeServerEntry(value)).map(([key]) => key);
+}
+
+/**
+ * A MIXED file: an `mcpServers` key plus top-level server entries. The CLI
+ * loads only `mcpServers` and ignores the top-level entries without a warning
+ * (measured, #754), so validation fails and upsert/remove refuse to edit it.
+ */
+export function getMixedTopLevelServers(format: McpConfigFormat, config: Record<string, unknown>): string[] {
+  if (format !== 'copilot-cli' || !Object.hasOwn(config, 'mcpServers')) return [];
+  return Object.entries(config).filter(([key, value]) => key !== 'mcpServers' && looksLikeServerEntry(value)).map(([key]) => key);
+}
+
+export function mixedTopLevelMessage(name: string): string {
+  return `top-level server "${name}" sits beside "mcpServers": Copilot CLI loads only "mcpServers" and silently ignores it; move it into "mcpServers" or remove it`;
 }
 
 /**
@@ -86,17 +208,17 @@ export function isNpxReachable(): boolean {
   }
 }
 
-export function resolveServerLaunch(config: { root: string }): { command: string; args: string[]; cwd?: string; source: 'local' | 'packaged' | 'npx' } {
+export function resolveServerLaunch(config: { root: string; assumeDeployed?: boolean }): { command: string; args: string[]; cwd?: string; source: 'local' | 'packaged' | 'npx' } {
   const packageRoot = path.resolve(__dirname, '..', '..', '..');
   const entryRelative = path.join('dist', 'server', 'index-server.js');
   const localEntry = path.join(config.root, entryRelative);
   const packagedEntry = path.join(packageRoot, entryRelative);
-  if (fs.existsSync(localEntry)) {
+  if (config.assumeDeployed || fs.existsSync(localEntry)) {
     return { command: 'node', args: [toForwardSlashes(entryRelative)], cwd: config.root, source: 'local' };
   }
   // Reject npx ephemeral cache locations — those paths are not durable. Fall
   // through to the `npx` launch form, which re-resolves the package on each
-  // start. See setup-wizard RCA: https://github.com/jagilber-dev/index-server
+  // start (the wizard once wrote such a path, and the server then failed to start).
   if (fs.existsSync(packagedEntry) && !isEphemeralNpxPath(packagedEntry)) {
     return { command: 'node', args: [toForwardSlashes(packagedEntry)], source: 'packaged' };
   }
@@ -127,6 +249,11 @@ export function buildServerEntry(format: McpConfigFormat, config: ServerBuildCon
   };
   if (format === 'vscode' || format === 'vscode-global') entry.type = 'stdio';
   if (format === 'vscode' && launch.cwd) entry.cwd = toForwardSlashes(launch.cwd);
+  // Native Copilot (CLI and the VS Code Copilot harness): VS Code documents only
+  // `stdio` for a command server (the CLI also accepts `local`), and the CLI
+  // reference lists `tools` as required. `["*"]` exposes this server's own
+  // tools; it does not bypass tool approvals (#872).
+  // Applied last, below, so `type` leads the entry as in the vendor examples.
   // Every non-workspace format must carry an ABSOLUTE node entry path. Only the
   // repo-scoped `vscode` format has a workspace `cwd` to anchor a relative
   // `dist/server/index-server.js`; for `vscode-global`, `copilot-cli`, and
@@ -137,7 +264,7 @@ export function buildServerEntry(format: McpConfigFormat, config: ServerBuildCon
   // install root), never to __dirname — under npx __dirname resolves into the
   // ephemeral `_npx/<hash>/` cache. See setup-wizard RCA.
   if (
-    (format === 'vscode-global' || format === 'copilot-cli' || format === 'claude') &&
+    (format === 'vscode-global' || format === 'copilot-cli' || format === 'claude' || format === 'codex') &&
     launch.command === 'node'
   ) {
     const firstArg = launch.args[0] ?? '';
@@ -159,6 +286,7 @@ export function buildServerEntry(format: McpConfigFormat, config: ServerBuildCon
     // absolute args path (self-sufficient regardless of client cwd support).
     if (format === 'vscode-global') entry.cwd = toForwardSlashes(config.root);
   }
+  if (format === 'copilot-cli') return { type: 'stdio', ...entry, tools: ['*'] };
   return entry;
 }
 
@@ -171,28 +299,50 @@ export function renderConfig(format: McpConfigFormat, serverName: string, entry:
     : `${JSON.stringify(config, null, 2)}\n`;
 }
 
-export function upsertConfigText(format: McpConfigFormat, existingText: string, serverName: string, entry: McpServerEntry): string {
-  if (format === 'vscode' || format === 'vscode-global') {
-    const base = existingText.trim().length > 0 ? existingText : JSON.stringify(emptyConfigForFormat(format), null, 2);
-    return applyJsoncEdit(base, [rootKeyForFormat(format), serverName], entry);
+/**
+ * Every format is edited at the text level through jsonc-parser, touching only
+ * the bytes of `<rootKey>.<serverName>`. Other servers, unknown top-level keys,
+ * key order, indentation, comments (JSONC formats) and the trailing newline all
+ * survive untouched (#704). Strict-JSON formats are parsed with `JSON.parse`
+ * first, so a commented or trailing-comma file is rejected rather than
+ * silently accepted and written back as non-strict JSON.
+ *
+ * A bare file keeps its own form (#754): the edit is the top-level
+ * `<serverName>` key, `mcpServers` is never introduced, and the top-level keys
+ * that are not server entries are never touched.
+ */
+function editServerText(format: McpConfigFormat, existingText: string, serverName: string, entry: McpServerEntry | undefined): string {
+  if (existingText.trim().length === 0) {
+    if (entry) return renderConfig(format, serverName, entry);
+    const empty = JSON.stringify(emptyConfigForFormat(format), null, 2);
+    return isJsoncFormat(format) ? empty : `${empty}\n`;
   }
+  // Parses (strictly, for non-JSONC formats) and rejects a non-object root key.
   const config = parseConfigText(format, existingText);
-  const rootKey = rootKeyForFormat(format);
-  const servers = getServerMap(config, format);
-  servers[serverName] = entry;
-  config[rootKey] = servers;
-  return `${JSON.stringify(config, null, 2)}\n`;
+  if (isBareFormat(format, config)) return editBareServerText(format, existingText, config, serverName, entry);
+  getServerMap(config, format);
+  return applyJsoncEdit(existingText, [rootKeyForFormat(format), serverName], entry);
+}
+
+function editBareServerText(format: McpConfigFormat, existingText: string, config: Record<string, unknown>, serverName: string, entry: McpServerEntry | undefined): string {
+  // An `mcpServers` key would turn the whole file into a wrapped one for the CLI.
+  if (serverName === 'mcpServers') {
+    throw new Error('a bare MCP config file cannot hold a server named "mcpServers": Copilot CLI would read the file as wrapped');
+  }
+  if (Object.hasOwn(config, serverName) && getBareInvalidKeys(config).includes(serverName)) {
+    throw new Error(`top-level key "${serverName}" is not a server entry (${BARE_INVALID_ENTRY_WARNING}); index-server leaves it unchanged`);
+  }
+  const nextText = applyJsoncEdit(existingText, [serverName], entry);
+  if (entry && !isBareFormat(format, parseConfigText(format, nextText))) {
+    throw new Error(`editing "${serverName}" would change the file's bare format; left unchanged`);
+  }
+  return nextText;
+}
+
+export function upsertConfigText(format: McpConfigFormat, existingText: string, serverName: string, entry: McpServerEntry): string {
+  return editServerText(format, existingText, serverName, entry);
 }
 
 export function removeConfigText(format: McpConfigFormat, existingText: string, serverName: string): string {
-  if (format === 'vscode' || format === 'vscode-global') {
-    const base = existingText.trim().length > 0 ? existingText : JSON.stringify(emptyConfigForFormat(format), null, 2);
-    return applyJsoncEdit(base, [rootKeyForFormat(format), serverName], undefined);
-  }
-  const config = parseConfigText(format, existingText);
-  const rootKey = rootKeyForFormat(format);
-  const servers = getServerMap(config, format);
-  delete servers[serverName];
-  config[rootKey] = servers;
-  return `${JSON.stringify(config, null, 2)}\n`;
+  return editServerText(format, existingText, serverName, undefined);
 }

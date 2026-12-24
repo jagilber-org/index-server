@@ -118,7 +118,7 @@ describe('AdminPanel.restoreBackup refreshes the live index', () => {
   beforeEach(() => {
     delete process.env.INDEX_SERVER_DIR;
     delete process.env.INDEX_SERVER_BACKUPS_DIR;
-    delete process.env.INDEX_SERVER_STORAGE_BACKEND;
+    process.env.INDEX_SERVER_STORAGE_BACKEND = 'json'; // 1.50: unset now means the new-install default
     delete process.env.INDEX_SERVER_SQLITE_PATH;
     delete process.env.INDEX_SERVER_AUTO_SEED;
     delete process.env.INDEX_SERVER_SQLITE_MIGRATE_ON_START;
@@ -131,7 +131,7 @@ describe('AdminPanel.restoreBackup refreshes the live index', () => {
     }
   });
 
-  it('JSON backend: getIndexState reflects restored entries (5), not pre-restore (2)', () => {
+  it('JSON backend: getIndexState reflects restored entries (5), not pre-restore (2)', async () => {
     env = makeTempEnv('json');
     applyEnv(env, 'json');
 
@@ -145,7 +145,7 @@ describe('AdminPanel.restoreBackup refreshes the live index', () => {
 
     // Act.
     const panel = new AdminPanel();
-    const result = panel.restoreBackup(backupId);
+    const result = await panel.restoreBackup(backupId);
 
     // Disk side-effect succeeded.
     expect(result.success).toBe(true);
@@ -162,7 +162,7 @@ describe('AdminPanel.restoreBackup refreshes the live index', () => {
     }
   });
 
-  it('SQLite backend: getIndexState reflects restored entries (5) after restore', () => {
+  it('SQLite backend: getIndexState reflects restored entries (5) after restore', async () => {
     env = makeTempEnv('sqlite');
     applyEnv(env, 'sqlite');
 
@@ -186,7 +186,7 @@ describe('AdminPanel.restoreBackup refreshes the live index', () => {
 
     // Act.
     const panel = new AdminPanel();
-    const result = panel.restoreBackup(backupId);
+    const result = await panel.restoreBackup(backupId);
     expect(result.success).toBe(true);
     expect(result.restored).toBe(5);
 
@@ -200,7 +200,7 @@ describe('AdminPanel.restoreBackup refreshes the live index', () => {
     }
   });
 
-  it('SQLite backend: cleans up extracted per-instruction JSON files after successful ingest', () => {
+  it('SQLite backend: cleans up extracted per-instruction JSON files after successful ingest', async () => {
     // RCA 2026-05-08: dashboard restore in sqlite mode left ~700 .json files
     // permanently in instructions/ after a successful ingest. They are dead
     // weight (sqlite is the source of truth) and tripped ensureLoaded()'s
@@ -213,7 +213,7 @@ describe('AdminPanel.restoreBackup refreshes the live index', () => {
     // Build a 3-entry backup zip and restore it.
     const { backupId } = buildBackupZip(env, ['c1', 'c2', 'c3']);
     const panel = new AdminPanel();
-    const result = panel.restoreBackup(backupId);
+    const result = await panel.restoreBackup(backupId);
     expect(result.success).toBe(true);
     expect(result.restored).toBe(3);
 
@@ -230,7 +230,7 @@ describe('AdminPanel.restoreBackup refreshes the live index', () => {
     }
   });
 
-  it('JSON backend: extracted per-instruction JSON files are preserved (no sqlite cleanup)', () => {
+  it('JSON backend: extracted per-instruction JSON files are preserved (no sqlite cleanup)', async () => {
     // Inverse guard: the cleanup is sqlite-specific. JSON backend depends on
     // those files for the live index — they must NOT be deleted.
     env = makeTempEnv('json-no-cleanup');
@@ -238,7 +238,7 @@ describe('AdminPanel.restoreBackup refreshes the live index', () => {
 
     const { backupId } = buildBackupZip(env, ['j1', 'j2']);
     const panel = new AdminPanel();
-    const result = panel.restoreBackup(backupId);
+    const result = await panel.restoreBackup(backupId);
     expect(result.success).toBe(true);
     expect(result.restored).toBe(2);
 

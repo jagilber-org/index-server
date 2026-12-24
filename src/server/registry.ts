@@ -4,15 +4,45 @@ import { log, newCorrelationId } from '../services/logger';
 import { wrapResponse } from '../services/responseEnvelope';
 import { logToolAudit, runWithCorrelation } from '../services/auditLog';
 import { getRuntimeConfig } from '../config/runtimeConfig';
+import { assertMutationAllowed, catalogWriteRefusal } from '../services/mutationGate';
+import { thrownMessage } from './toolCallResult';
+import { CatalogPreparingError, catalogPreparingRpcError, catalogReadWarning, isCatalogReady, waitForCatalogReady } from '../services/storage/catalogPreparation';
+// Side effect: installs the reference-mode / first-write probe the catalog gate reads (#867).
+import '../services/bootstrapGating';
 // Dashboard metrics integration: bridge per-tool execution to global MetricsCollector
 // so the admin panel performance & tool counters reflect live activity. Previously the
 // dashboard showed zeros because recordToolCall was never invoked along the runtime path.
 import { getMetricsCollector } from '../dashboard/server/MetricsCollector.js';
 export type Handler<TParams=unknown> = (params: TParams) => Promise<unknown> | unknown;
 
+/**
+ * Tools that never read or write the instruction catalog, so they answer while
+ * it is being prepared (#867 round 3); health_check reports the preparation.
+ * Every other tool waits for it. One listed here by mistake still meets the
+ * gate inside the catalog accessors and gets the same retryable refusal.
+ */
+const CATALOG_FREE_TOOLS = new Set<string>(['health_check', 'feedback_submit', 'feedback_manage',
+  'messaging_ack', 'messaging_get', 'messaging_list_channels', 'messaging_manage', 'messaging_purge', 'messaging_read',
+  'messaging_reply', 'messaging_send', 'messaging_stats', 'messaging_thread', 'messaging_update']);
+
+/**
+ * Tools that read the catalog and answer with an object. While the catalog is
+ * served from its read-only fallback (its database cannot be used), each answer
+ * carries `catalogWarning` (review R4-1): an agent must not take an incomplete
+ * result for "nothing is known". Attached here, once, for every transport.
+ */
+const CATALOG_READ_TOOLS = new Set<string>(['index_search', 'index_dispatch', 'index_inspect', 'index_health', 'usage_hotset', 'graph_export']);
+
+function withCatalogWarning(name: string, result: unknown): unknown {
+  if (!CATALOG_READ_TOOLS.has(name) || !result || typeof result !== 'object' || Array.isArray(result)) return result;
+  const warning = catalogReadWarning();
+  return warning ? { ...(result as Record<string, unknown>), catalogWarning: warning } : result;
+}
+
 interface MetricRecord { count: number; totalMs: number; maxMs: number }
 const handlers: Record<string, Handler> = {};
-// Raw (unwrapped) handlers that always execute locally - never go through proxy.
+// Unwrapped (no metrics/audit/proxy) handlers that always execute locally.
+// They are still wrapped by the read-only gate (#673) — "raw" never means ungated.
 // Used by HttpTransport so the leader always runs handlers locally even when
 // a proxy is installed in this process (e.g., same-process test scenarios).
 const localHandlers: Record<string, Handler> = {};
@@ -35,10 +65,33 @@ export function registerHandler<TParams=unknown>(name: string, fn: Handler<TPara
   // Lazily resolve singleton (avoid throwing if dashboard disabled – metrics collector module
   // still exports a singleton even when dashboard not started).
   const collector = (()=>{ try { return getMetricsCollector(); } catch { return null; } })();
+  // Read-only gate (#673). Applied here — the one place every handler is
+  // stored — so no transport or internal caller can reach a writer without it:
+  // stdio (getHandler), POST /mcp/rpc and POST /api/tools/:name
+  // (getLocalHandler) all see the gated function. See services/mutationGate.ts.
+  const gated: Handler<TParams> = async (params: TParams) => {
+    assertMutationAllowed(name, params);
+    // #867 round 3: catalog preparation. Every transport reaches handlers here, so no
+    // tool reads or writes a catalog before it is prepared: wait a moment, then refuse
+    // with a retryable error that says how far the preparation is (catalogPreparation.ts).
+    if (!CATALOG_FREE_TOOLS.has(name) && !isCatalogReady() && !(await waitForCatalogReady())) throw catalogPreparingRpcError();
+    try {
+      // #867: reference mode and first-write confirmation, for every catalog
+      // write and every transport. Returned, not thrown, as the dispatcher's
+      // refusal always was, so it carries the next steps in the tool result.
+      const refusal = catalogWriteRefusal(name);
+      if (refusal) return refusal;
+      return withCatalogWarning(name, await fn(params));
+    } catch (err) {
+      if (err instanceof CatalogPreparingError) throw catalogPreparingRpcError();
+      throw err;
+    }
+  };
   const wrapped: Handler<TParams> = async (params: TParams) => {
   const corr = newCorrelationId();
     // If a proxy is installed (follower mode), forward to leader instead of running locally
     if (proxyFn) {
+      assertMutationAllowed(name, params);
       try { log('INFO',`[registry] → ${name} (proxy)`,{ tool: name, correlationId: corr }); } catch { /* ignore */ }
       const startNs = typeof process.hrtime === 'function' ? process.hrtime.bigint() : BigInt(Date.now()) * 1_000_000n;
       try {
@@ -67,7 +120,7 @@ export function registerHandler<TParams=unknown>(name: string, fn: Handler<TPara
     let success = false;
     let errorType: string | undefined;
     try {
-      const result = await runWithCorrelation(corr, () => Promise.resolve(fn(params)));
+      const result = await runWithCorrelation(corr, () => Promise.resolve(gated(params)));
       if(timingEnabled && phaseMarks){ phaseMarks.push({ p:'afterFn', t: Date.now() }); }
       success = true;
       const wrappedResp = wrapResponse(result) as { result?: unknown };
@@ -81,7 +134,18 @@ export function registerHandler<TParams=unknown>(name: string, fn: Handler<TPara
       }
       return wrappedResp;
     } catch(e){
-      try { log('ERROR',`[registry] Tool error: ${name}`,{ tool: name, correlationId: corr, detail: e instanceof Error ? e.stack : String(e) }); } catch { /* ignore */ }
+      try {
+        // #867: a JSON-RPC coded refusal (invalid params, missing/unknown
+        // action, read-only runtime) is the caller's mistake, not a server
+        // fault, so it is INFO with its real message. It was ERROR with the
+        // detail "[object Object]" because the thrown value is a plain object.
+        const code = (e && typeof e === 'object') ? (e as { code?: unknown }).code : undefined;
+        if (typeof code === 'number' && Number.isSafeInteger(code)) {
+          log('INFO', `[registry] Tool refused: ${name}`, { tool: name, correlationId: corr, detail: JSON.stringify({ code, message: thrownMessage(e) }) });
+        } else {
+          log('ERROR', `[registry] Tool error: ${name}`, { tool: name, correlationId: corr, detail: e instanceof Error ? e.stack : thrownMessage(e) });
+        }
+      } catch { /* ignore */ }
       // Best-effort classification for dashboard error breakdown
       try {
         const errObj: unknown = e;
@@ -122,7 +186,7 @@ export function registerHandler<TParams=unknown>(name: string, fn: Handler<TPara
     }
   };
   handlers[name] = wrapped as Handler;
-  localHandlers[name] = fn as Handler;
+  localHandlers[name] = gated as Handler;
 }
 
 /**

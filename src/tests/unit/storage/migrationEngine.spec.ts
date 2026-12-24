@@ -12,6 +12,17 @@ import { JsonFileStore } from '../../../services/storage/jsonFileStore.js';
 import { SqliteStore } from '../../../services/storage/sqliteStore.js';
 import { migrateJsonToSqlite, migrateSqliteToJson } from '../../../services/storage/migrationEngine.js';
 import type { InstructionEntry } from '../../../models/instruction.js';
+import { ClassificationService } from '../../../services/classificationService.js';
+import { computeGovernanceHashFromEntries } from '../../../services/storage/hashUtils.js';
+
+/** The semanticSummary the JSON loader serves for `e` (ClassificationService.normalize derives one when missing). */
+function loaderSummary(e: InstructionEntry): string | undefined {
+  return new ClassificationService().normalize(e).semanticSummary;
+}
+/** Governance hash of the served view: the stored entries with the loader's summary (#791 F1). */
+function servedHash(entries: InstructionEntry[]): string {
+  return computeGovernanceHashFromEntries(entries.map(e => ({ ...e, semanticSummary: loaderSummary(e) })));
+}
 
 function makeEntry(overrides: Partial<InstructionEntry> & { id: string }): InstructionEntry {
   const now = new Date().toISOString();
@@ -23,7 +34,7 @@ function makeEntry(overrides: Partial<InstructionEntry> & { id: string }): Instr
     requirement: 'recommended',
     categories: ['test'],
     contentType: 'instruction',
-    sourceHash: 'abc123',
+    sourceHash: 'a'.repeat(64),
     schemaVersion: '4',
     createdAt: now,
     updatedAt: now,
@@ -74,7 +85,9 @@ describe('Migration Engine', () => {
       const jsonStore = new JsonFileStore(jsonDir);
       jsonStore.write(makeEntry({ id: 'hash-1', version: '1.0.0', owner: 'team-a' }));
       jsonStore.write(makeEntry({ id: 'hash-2', version: '2.0.0', owner: 'team-b' }));
-      const jsonHash = jsonStore.computeHash();
+      // #791 F1: lossless means the SERVED state: the hash the JSON loader's view (with its derived summary) gives.
+      const jsonHash = servedHash(jsonStore.list());
+      expect(jsonHash, 'precondition: the files have no summary, so the served view differs from the raw files').not.toBe(jsonStore.computeHash());
       jsonStore.close();
 
       migrateJsonToSqlite(jsonDir, dbPath);
@@ -232,7 +245,9 @@ describe('Migration Engine', () => {
       const jsonStore = new JsonFileStore(jsonDir);
       jsonStore.write(makeEntry({ id: 'rt-1', title: 'Round Trip', categories: ['a', 'b'], priority: 15 }));
       jsonStore.write(makeEntry({ id: 'rt-2', title: 'Second Entry', categories: ['c'], priority: 75 }));
-      const originalHash = jsonStore.computeHash();
+      // #791 F1: lossless means the SERVED state; the export holds the summary the JSON loader derives anyway.
+      const originalHash = servedHash(jsonStore.list());
+      const original = new Map(jsonStore.list().map(e => [e.id, e]));
       jsonStore.close();
 
       // JSON → SQLite
@@ -251,6 +266,13 @@ describe('Migration Engine', () => {
         expect(entry!.title).toBe('Round Trip');
         expect(entry!.categories).toEqual(['a', 'b']);
         expect(entry!.priority).toBe(15);
+        // Every stored field round-trips unchanged; the derived summary is the only addition.
+        for (const e of roundTripStore.list()) {
+          const src = original.get(e.id)!;
+          expect(src.semanticSummary, 'precondition: the source file has no summary').toBeUndefined();
+          expect(e.semanticSummary).toBe(loaderSummary(src));
+          for (const [k, v] of Object.entries(src)) expect((e as unknown as Record<string, unknown>)[k], `field ${k}`).toEqual(v);
+        }
         roundTripStore.close();
       } finally {
         fs.rmSync(exportDir, { recursive: true, force: true });

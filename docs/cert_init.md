@@ -39,6 +39,15 @@ After successful generation, the cert and key files are written to
 `<cert-dir>/index-server.crt` and `<cert-dir>/index-server.key` (or the paths
 you specified via `--cert-file` / `--key-file`).
 
+The setup wizard and `docker-compose.yml` use different names,
+`server.crt` / `server.key`. For the compose `tls` service, generate into
+`./certs` with those names:
+`index-server --init-cert --cert-dir ./certs --cert-file ./certs/server.crt --key-file ./certs/server.key`.
+
+Like every start of `index-server`, `--init-cert` also loads the catalog
+configuration and creates the seed entries in `INDEX_SERVER_DIR` if they are
+missing.
+
 ## Prerequisites
 
 - **`openssl` on `PATH`.** The switch invokes the system `openssl` binary via
@@ -224,4 +233,4 @@ The new cert will have a different serial number and `notBefore` timestamp.
 - [`docs/configuration.md`](./configuration.md) — full CLI flag and env-var
   reference.
 - [`docs/security_guards.md`](./security_guards.md) — security guard catalog.
-- [`docs/network-privacy.md`](./network-privacy.md) — network/privacy posture.
+- [`docs/network_privacy.md`](./network_privacy.md) — network/privacy posture.

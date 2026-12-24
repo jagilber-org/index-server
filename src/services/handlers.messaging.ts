@@ -12,7 +12,7 @@
 import { registerHandler as _registerHandler } from '../server/registry';
 import { logAudit } from './auditLog';
 import { logInfo } from './logger';
-import { AgentMailbox } from './messaging/agentMailbox';
+import { type AgentMailbox, getSharedMailbox, _resetSharedMailboxes } from './messaging/agentMailbox';
 import { getRuntimeConfig } from '../config/runtimeConfig';
 import {
   SendMessageOptionsSchema,
@@ -34,23 +34,15 @@ function registerHandler<P = unknown>(
   _registerHandler<P>(...args);
 }
 
-// Singleton mailbox instance (lazy init)
-let _mailbox: AgentMailbox | null = null;
-
+// The process's one mailbox for the configured dir, shared with the dashboard
+// routes (#708): two instances on one store served each other stale edits.
 function getMailbox(): AgentMailbox {
-  if (!_mailbox) {
-    const config = getRuntimeConfig().messaging;
-    _mailbox = new AgentMailbox(config);
-  }
-  return _mailbox;
+  return getSharedMailbox(getRuntimeConfig().messaging);
 }
 
 /** Reset mailbox (for testing). */
 export function _resetMailbox(): void {
-  if (_mailbox) {
-    _mailbox.destroy();
-    _mailbox = null;
-  }
+  _resetSharedMailboxes();
 }
 
 // ── messaging_send (MUTATION) ────────────────────────────────────────────────

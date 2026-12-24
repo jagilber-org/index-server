@@ -10,6 +10,7 @@ import { Router, Request, Response } from 'express';
 import { MetricsCollector, ToolMetrics } from '../MetricsCollector.js';
 import { listRegisteredMethods } from '../../../server/registry.js';
 import { logError } from '../../../services/logger.js';
+import { getRevisionMetrics } from '../../../services/storage/revisionMetrics.js';
 
 export function createMetricsRoutes(metricsCollector: MetricsCollector): Router {
   const router = Router();
@@ -47,12 +48,13 @@ export function createMetricsRoutes(metricsCollector: MetricsCollector): Router 
   });
 
   /**
-   * GET /api/metrics - Current metrics snapshot
+   * GET /api/metrics - Current metrics snapshot, plus the revision-history
+   * metrics (Epic #668 S10: counts, bytes and durations; no id, actor or body).
    */
   router.get('/metrics', (_req: Request, res: Response) => {
     try {
       const snapshot = metricsCollector.getCurrentSnapshot();
-      res.json(snapshot);
+      res.json({ ...snapshot, revisions: getRevisionMetrics() });
     } catch (error) {
       logError('[API] Metrics error:', error);
       res.status(500).json({

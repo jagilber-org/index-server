@@ -54,7 +54,7 @@ function runWizard(args: string[], tmpHome: string): { status: number | null; st
     [WIZARD_SCRIPT, '--non-interactive', ...args],
     {
       cwd: ROOT,
-      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData },
+      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, APPDATA: tmpAppData, COPILOT_HOME: path.join(tmpHome, '.copilot'), CLAUDE_CONFIG_DIR: tmpHome, CODEX_HOME: path.join(tmpHome, '.codex') },
       encoding: 'utf8',
       timeout: 90_000,
     },
@@ -76,8 +76,9 @@ describe('Setup wizard --verify flag (issue #387)', () => {
         stageLocalDist(tmpRoot);
         const { status, stdout, stderr } = runWizard(
           [
-            '--target', 'vscode',
-            '--scope', 'repo',
+            '--target', 'copilot',
+            '--scope', 'workspace',
+            '--workspace', tmpRoot,
             '--root', tmpRoot,
             '--write',
             '--no-preview',
@@ -159,8 +160,9 @@ describe('Setup wizard --verify flag (issue #387)', () => {
         stageLocalDist(tmpRoot);
         const { status, stdout, stderr } = runWizard(
           [
-            '--target', 'vscode',
-            '--scope', 'repo',
+            '--target', 'copilot',
+            '--scope', 'workspace',
+            '--workspace', tmpRoot,
             '--root', tmpRoot,
             '--write',
             '--no-preview',

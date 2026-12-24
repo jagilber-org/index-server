@@ -8,6 +8,7 @@
  */
 import { findPackageVersion } from '../utils/version';
 import { getToolRegistry } from '../services/toolRegistry';
+import { toToolsListPayload } from '../services/toolSchemaBudget';
 import '../services/toolHandlers';
 import { getHandler } from './registry';
 import { guardToolInvocation } from './toolInvocationGuard';
@@ -15,6 +16,7 @@ import { z } from 'zod';
 import { getRuntimeConfig } from '../config/runtimeConfig';
 import { registerMcpServer } from '../services/mcpLogBridge';
 import { logInfo, logError } from '../services/logger';
+import { toToolCallResult, thrownMessage } from './toolCallResult';
 import {
   isHandshakeFallbacksEnabled,
   record,
@@ -38,6 +40,7 @@ import {
   listReadOnlyResources,
   readReadOnlyResource,
 } from './mcpReadOnlySurfaces';
+import { MCP_AGENT_INSTRUCTIONS } from './handshake/fallbackFrames';
 
 // ESM dynamic import used below for SDK modules.
 // We'll lazy-load ESM exports via dynamic import when starting.
@@ -113,7 +116,7 @@ export function createSdkServer(ServerClass: any) {
         protocolVersion: negotiated,
         serverInfo: { name: 'index-server', version: versionDeclared },
         capabilities: serverCapabilities,
-        instructions: 'Use initialize -> tools/list -> tools/call { name, arguments }. Prompts: prompts/list and prompts/get. Resources: resources/list and resources/read. Health: tools/call health_check. Metrics: tools/call metrics_snapshot. Ping: ping.'
+        instructions: MCP_AGENT_INSTRUCTIONS
       };
       initFrameLog('handler_return', { negotiated });
       setImmediate(() => {
@@ -145,7 +148,7 @@ export function createSdkServer(ServerClass: any) {
         const negotiated = negotiateProtocolVersion(request?.params?.protocolVersion);
         (result as any).protocolVersion = negotiated;
         if(result && typeof result === 'object' && !('instructions' in result)){
-          (result as any).instructions = 'Use initialize -> tools/list -> tools/call { name, arguments }. Prompts: prompts/list and prompts/get. Resources: resources/list and resources/read. Health: tools/call health_check. Metrics: tools/call metrics_snapshot. Ping: ping.';
+          (result as any).instructions = MCP_AGENT_INSTRUCTIONS;
         }
         (this as any).__sawInitializeRequest = true;
       } catch { /* ignore */ }
@@ -155,8 +158,7 @@ export function createSdkServer(ServerClass: any) {
 
   server.setRequestHandler(requestSchema('tools/list'), async () => {
     record('tools_list_request', { afterReady: !!(server as any).__readyNotified, sawInit: !!(server as any).__sawInitializeRequest });
-    const registry = getToolRegistry();
-    return { tools: registry.map(r => ({ name: r.name, description: r.description, inputSchema: r.inputSchema as Record<string,unknown> })) };
+    return { tools: toToolsListPayload(getToolRegistry()) };
   });
 
   server.setRequestHandler(requestSchema('prompts/list'), async () => {
@@ -170,7 +172,7 @@ export function createSdkServer(ServerClass: any) {
     params: z.object({
       _meta: z.any().optional(),
       name: z.string(),
-      arguments: z.record(z.string()).optional(),
+      arguments: z.record(z.string(), z.string()).optional(),
     }),
   }), async (req: { params: { name: string; arguments?: Record<string, string> } }) => {
     const prompt = getReadOnlyPrompt(req.params.name, req.params.arguments);
@@ -232,14 +234,18 @@ export function createSdkServer(ServerClass: any) {
       const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
       logInfo('[rpc] tools/call ok', { tool: name, ms: Date.now() - __callStart, bytes });
       try { if(getRuntimeConfig().logging.verbose) process.stderr.write(`[rpc] tool_result tool=${name} bytes=${bytes}\n`); } catch { /* ignore */ }
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return toToolCallResult(result);
     } catch(e){
       const code = (e as any)?.code;
       const sem = (e as any)?.__semantic === true;
-      const msgRaw = e instanceof Error ? e.message : String(e);
+      const msgRaw = thrownMessage(e);
       const stack = e instanceof Error ? e.stack : undefined;
       if(Number.isSafeInteger(code)){
-        logError('[rpc] tools/call error', { tool: name, ms: Date.now() - __callStart, code, semantic: sem, message: msgRaw, stack });
+        // A JSON-RPC coded refusal (missing/unknown action, invalid params,
+        // read-only runtime) is the caller's to fix, not a server fault: log it
+        // at INFO with its real message and no stack. It used to be an ERROR
+        // with a stack and "[object Object]" (#867), which buried real errors.
+        logInfo('[rpc] tools/call refused', { tool: name, ms: Date.now() - __callStart, code, semantic: sem, message: msgRaw });
         try { if(getRuntimeConfig().logging.verbose) process.stderr.write(`[rpc] tool_error_passthru tool=${name} code=${code} semantic=${sem?'1':'0'} msg=${(e as any)?.message || ''}\n`); } catch { /* ignore */ }
         throw e;
       }

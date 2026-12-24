@@ -1,18 +1,31 @@
 import { InstructionEntry, RequirementLevel, PriorityTier } from '../models/instruction';
 import { SCHEMA_VERSION } from '../versioning/schemaVersion';
-import crypto from 'crypto';
+import { computeBodyIntegrityHash } from './bodyHash';
 
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type -- extends InstructionEntry with potential future fields
 export interface NormalizedInstruction extends InstructionEntry {}
+
+export interface NormalizeOptions {
+  /**
+   * Keep a stored 64-char `sourceHash` instead of recomputing it (#684).
+   *
+   * For the LOAD path only (IndexLoader). `integrity_verify` compares the
+   * stored hash with the body, so a loader that recomputed would silently
+   * vouch for a body that was edited on disk. Every write path leaves this
+   * off, so a caller-supplied hash is never trusted.
+   */
+  preserveStoredSourceHash?: boolean;
+}
 
 export class ClassificationService {
   /**
    * Normalize an instruction entry by filling governance defaults, deriving scope fields,
    * computing hashes, and canonicalizing text fields.
    * @param entry - Raw instruction entry to normalize
+   * @param options - See {@link NormalizeOptions}; omit on every write path
    * @returns A fully normalized {@link NormalizedInstruction} with all governance defaults applied
    */
-  normalize(entry: InstructionEntry): NormalizedInstruction {
+  normalize(entry: InstructionEntry, options: NormalizeOptions = {}): NormalizedInstruction {
     const now = new Date().toISOString();
   const trimmedTitle = entry.title.trim();
   const trimmedBody = entry.body.trim();
@@ -60,8 +73,19 @@ export class ClassificationService {
   // would cause silent write rejection. Migration of legacy fields runs
   // separately via migrateInstructionRecord on the write path.
   schemaVersion: SCHEMA_VERSION,
-  // Compute hash from canonical (trimmed) body to ensure stability across innocuous whitespace differences
-  sourceHash: entry.sourceHash && entry.sourceHash.length === 64 ? entry.sourceHash : this.computeHash(trimmedBody),
+  // #643: this comment used to claim the hash was "canonical (trimmed)" and
+  // "stable across innocuous whitespace differences" while computeHash only
+  // trimmed -- CRLF and per-line trailing whitespace still changed the digest,
+  // so entries normalized here were born disagreeing with integrity_verify.
+  // Now genuinely canonical via the single shared definition.
+  // #684: always recomputed from the body being written. Trusting any 64-char
+  // input let the dashboard POST/PUT (and a metadata-only update carrying an
+  // old hash forward) store a hash that did not match the body. Only the
+  // loader keeps the stored value, so integrity_verify can still see a
+  // mismatch on disk; existing mismatches are repaired by index_groom.
+  sourceHash: options.preserveStoredSourceHash && entry.sourceHash && entry.sourceHash.length === 64
+    ? entry.sourceHash
+    : computeBodyIntegrityHash(trimmedBody),
       // Honor caller-supplied riskScore when provided (#350). Only fall back to
       // the derived risk when the entry has no explicit value. The schema and
       // tool registry both advertise riskScore as caller-settable, so silently
@@ -122,12 +146,10 @@ export class ClassificationService {
     }
   }
 
-  /**
-   * Compute a SHA-256 hex digest of the given content string.
-   * @param content - UTF-8 string to hash
-   * @returns 64-character hex-encoded SHA-256 digest
-   */
-  computeHash(content: string): string { return crypto.createHash('sha256').update(content,'utf8').digest('hex'); }
+  // #643: `computeHash` (a bare raw sha256) was removed along with its last
+  // caller. Leaving an unused raw hasher on this class is how the next body
+  // hash quietly diverges again -- use computeBodyIntegrityHash from
+  // ./bodyHash, which is the single definition.
 
   private computePriorityTier(priority: number, requirement: RequirementLevel): PriorityTier {
     // Lower numeric is higher importance
@@ -157,6 +179,17 @@ export class ClassificationService {
   }
 
   private deriveSummary(body: string, title?: string): string {
+    return deriveSemanticSummary(body, title);
+  }
+}
+
+/**
+ * The summary derived from a body when none is supplied: its first prose line
+ * (headings and lines that restate the title skipped), at most 160 chars.
+ * Exported so promote_from_repo can tell a derived summary from a curated one
+ * (#701): a derived summary is re-derived when the body changes.
+ */
+export function deriveSemanticSummary(body: string, title?: string): string {
     const trimmed = body.trim();
     const lines = trimmed.split(/\r?\n/);
     const normalizeText = (s: string) => s.replace(/[^a-z0-9]/gi, '').toLowerCase();
@@ -184,5 +217,4 @@ export class ClassificationService {
     // Absolute fallback: first line trimmed
     const firstLine = lines[0]?.trim() || '';
     return firstLine.length > 160 ? firstLine.slice(0, 157) + '...' : firstLine;
-  }
 }

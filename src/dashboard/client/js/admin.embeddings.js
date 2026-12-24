@@ -511,7 +511,7 @@
       }
       if (pre.state === 'will-download') {
         var ok2 = window.confirm(
-          'Model "' + (pre.model || '?') + '" is not cached. Compute will download ~25MB to:\n\n' + (pre.cacheDir || '?') + '\n\nProceed?'
+          'Model "' + (pre.model || '?') + '" is not cached. Compute will download the model (about 90 MB) to:\n\n' + (pre.cacheDir || '?') + '\n\nProceed?'
         );
         if (!ok2) {
           if (statusEl) statusEl.textContent = 'Cancelled.';

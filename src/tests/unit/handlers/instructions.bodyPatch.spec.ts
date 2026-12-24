@@ -6,7 +6,8 @@
  *
  * Coverage per TS-12 (normal / edge / error / boundary / concurrent):
  *  - positive: append, prepend, splice (replace + pure insert), replace, replaceAll,
- *              version bump + changeLog, dryRun, no-op, dispatcher routing
+ *              version bump + changeLog (default patch bump on a body change (#735)),
+ *              dryRun, no-op, dispatcher routing
  *  - negative: notFound, precondition_failed (lost update), body limit (A-6),
  *              empty body, find_not_found, invalid op, missing operands
  *  - boundary: offset clamping, surrogate-pair snapping (DI-4 read/write symmetry)
@@ -17,6 +18,7 @@ import path from 'path';
 import { getHandler } from '../../../server/registry.js';
 import { reloadRuntimeConfig } from '../../../config/runtimeConfig.js';
 import { forceBootstrapConfirmForTests } from '../../../services/bootstrapGating.js';
+import { computeBodyIntegrityHash } from '../../../services/bodyHash.js';
 
 const TMP_DIR = path.join(process.cwd(), 'tmp', 'index-patch-body-test');
 
@@ -182,13 +184,18 @@ describe('#486 index_patch — instruction body patching', () => {
       expect(String(log[log.length - 1].summary)).toContain('add bang');
     });
 
-    it('leaves version untouched when no bump is requested', async () => {
-      seed('alpha', 'Hello', { version: '1.2.3' });
+    it('leaves version and changeLog untouched when bump:"none" is passed (#735 opt-out)', async () => {
+      // Seeded with a changeLog: without one, the loader adds an "initial import" line
+      // (classificationService normalize) that any write persists, bump or no bump.
+      seed('alpha', 'Hello', { version: '1.2.3', changeLog: [{ version: '1.2.3', changedAt: '2026-01-01T00:00:00.000Z', summary: 'seed' }] });
       await refreshIndex();
+      const before = readFromDisk('alpha');
 
-      await patch({ id: 'alpha', op: 'append', text: '!' });
+      await patch({ id: 'alpha', op: 'append', text: '!', bump: 'none' });
 
+      expect(readFromDisk('alpha').body).toBe('Hello!');
       expect(readFromDisk('alpha').version).toBe('1.2.3');
+      expect(readFromDisk('alpha').changeLog).toEqual(before.changeLog);
     });
 
     it('dryRun reports the result without writing', async () => {
@@ -482,7 +489,9 @@ describe('#486 index_patch — instruction body patching', () => {
   // ── #538: metadata op ─────────────────────────────────────────────────
   describe('metadata op (#538)', () => {
     it('updates title without touching body or sourceHash', async () => {
-      seed('meta1', 'Unchanged body', { title: 'Old Title', semanticSummary: 'old summary' });
+      // Seeded with the body's real hash: a metadata write recomputes the hash
+      // (#684), so a forged seed value would legitimately change.
+      seed('meta1', 'Unchanged body', { title: 'Old Title', semanticSummary: 'old summary', sourceHash: computeBodyIntegrityHash('Unchanged body') });
       await refreshIndex();
       const before = readFromDisk('meta1');
 
@@ -583,33 +592,10 @@ describe('#486 index_patch — instruction body patching', () => {
     });
   });
 
-    it('marks embedding stale when title changes (#538-B2)', async () => {
-      const { setEmbeddingEvictionHook } = await import('../../../services/indexContext.js');
-      const staleIds: string[] = [];
-      setEmbeddingEvictionHook({ markStale: (id) => staleIds.push(id) });
-
-      seed('meta-embed1', 'body text', { title: 'Old Title', semanticSummary: 'old summary' });
-      await refreshIndex();
-
-      await patch({ id: 'meta-embed1', op: 'metadata', title: 'New Title' });
-      expect(staleIds).toContain('meta-embed1');
-
-      setEmbeddingEvictionHook(null);
-    });
-
-    it('marks embedding stale when semanticSummary changes (#538-B2)', async () => {
-      const { setEmbeddingEvictionHook } = await import('../../../services/indexContext.js');
-      const staleIds: string[] = [];
-      setEmbeddingEvictionHook({ markStale: (id) => staleIds.push(id) });
-
-      seed('meta-embed2', 'body text', { semanticSummary: 'old' });
-      await refreshIndex();
-
-      await patch({ id: 'meta-embed2', op: 'metadata', semanticSummary: 'new summary' });
-      expect(staleIds).toContain('meta-embed2');
-
-      setEmbeddingEvictionHook(null);
-    });
+    // #538-B2's "marks embedding stale" checks were removed with the hook in
+    // #675: re-embedding on title/semanticSummary change (and NOT on a
+    // category-only change) is now asserted end to end against real stores in
+    // src/tests/embeddingTextHashKey.seam.spec.ts.
 
     it('rejects primaryCategory not in categories (#538-advisory)', async () => {
       seed('meta-pc-guard', 'body text', { categories: ['alpha', 'beta'], primaryCategory: 'alpha' });
@@ -620,20 +606,6 @@ describe('#486 index_patch — instruction body patching', () => {
       expect(r.error).toBe('invalid_params');
       expect(r.reason).toMatch(/member of categories/);
       expect(readFromDisk('meta-pc-guard').primaryCategory).toBe('alpha');
-    });
-
-        it('does not mark embedding stale for category-only changes (#538-B2)', async () => {
-      const { setEmbeddingEvictionHook } = await import('../../../services/indexContext.js');
-      const staleIds: string[] = [];
-      setEmbeddingEvictionHook({ markStale: (id) => staleIds.push(id) });
-
-      seed('meta-embed3', 'body text', { categories: ['old-cat'], primaryCategory: 'old-cat' });
-      await refreshIndex();
-
-      await patch({ id: 'meta-embed3', op: 'metadata', categories: ['new-cat'] });
-      expect(staleIds).not.toContain('meta-embed3');
-
-      setEmbeddingEvictionHook(null);
     });
 
     // ── #538: metadata schema registration ────────────────────────────────

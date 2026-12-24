@@ -1,12 +1,10 @@
 # Mandatory PR Review Checklist — AI Agent-Generated Code & Tests
 
-> Policy reference: internal policy tracker #152
->
 > **Status:** Active — this document is the authoritative source for AI-agent PR review requirements.
 
 ## Purpose
 
-AI agents (GitHub Copilot, squad agents, other LLM-based tooling) have repeatedly introduced defective code and tests that passed CI but delivered no real coverage. This checklist defines the **minimum verification a human reviewer must complete** before approving any PR that contains AI-generated or AI-edited code or tests.
+AI agents (GitHub Copilot, coding agents, other LLM-based tooling) have repeatedly introduced defective code and tests that passed CI but delivered no real coverage. This checklist defines the **minimum verification a human reviewer must complete** before approving any PR that contains AI-generated or AI-edited code or tests.
 
 This policy is enforceable under constitution rules TS-5 (all tests must pass before commit), TS-6 (new features must include test coverage), TS-10 (tests must exercise real production code), and AG-4 (agent attestation metadata required).
 
@@ -15,7 +13,7 @@ This policy is enforceable under constitution rules TS-5 (all tests must pass be
 Applies to **every PR where any code or test was generated or materially edited by an AI agent**, including:
 
 - Copilot completions and suggestions accepted into committed code
-- Squad agent (`Trinity`, `Tank`, `Mouse`, etc.) authored changes
+- Changes authored by autonomous coding agents
 - GitHub Copilot coding agent (`@copilot`) draft PRs
 - Any other AI-assisted generation (ChatGPT, Cursor, etc.)
 
@@ -115,7 +113,7 @@ expect(raw.body).toBe(payload.entry.body);
 
 Prefer Option B (raw filesystem) when testing mutation handlers where the server itself is the component under suspicion. Use Option A when testing higher-level workflows where a server read-back is sufficient.
 
-**Context:** The `index_add` handler previously returned `verified: true` without actually checking disk (commit 65afc0d, issue #119). This pattern prevents recurrence.
+**Context:** The `index_add` handler previously returned `verified: true` without actually checking disk (commit 65afc0d). This pattern prevents recurrence.
 
 **Constitution basis:** TS-7 — functional tests must validate full pipeline round-trips.
 
@@ -270,8 +268,8 @@ Squash-merging a non-conformant series is not a workaround — squash merging is
 
 If the PR modifies `constitution.json`, the reviewer **must** verify:
 
-- [ ] `constitution.md` and `.specify/memory/constitution.md` were regenerated via `pwsh -File scripts/sync-constitution.ps1`
-- [ ] `pwsh -File scripts/sync-constitution.ps1 -Check` exits 0 (the `Check` mode confirms the rendered docs match the JSON source)
+- [ ] `constitution.md` and `.specify/memory/constitution.md` were regenerated via `pwsh -File scripts/build/sync-constitution.ps1`
+- [ ] `pwsh -File scripts/build/sync-constitution.ps1 -Check` exits 0 (the `Check` mode confirms the rendered docs match the JSON source)
 - [ ] Version, `Ratified` date, and any changed rule IDs are coherent across all three files
 
 A `constitution.json` change with stale `.md` renderings is a **blocking reject**.
@@ -280,13 +278,13 @@ A `constitution.json` change with stale `.md` renderings is a **blocking reject*
 
 Changes that touch any of the following surfaces require **explicit consensus from security and testing reviewers** before merge:
 
-- Pre-commit, pre-push, or commit-msg hook logic (`hooks/`, `.pre-commit-config.yaml`, `scripts/test-hook-regressions.ps1`)
+- Pre-commit, pre-push, or commit-msg hook logic (`hooks/`, `.pre-commit-config.yaml`, `scripts/testing/test-hook-regressions.ps1`)
 - Secret-scanning, PII, or env-leak rule sets and their allowlists
 - Authentication, authorization, audit-log, or attestation code paths
 - Forbidden-file blocklists and protected-remote enforcement
 - Anything classified `security` or that modifies `SECURITY.md` / `CODE_SECURITY_REVIEW.md`
 
-Consensus must be recorded as PR review approvals from both agents (or a `.squad/decisions/inbox/` decision record cross-linked from the PR description). A single-agent approval on a security-sensitive change is a **blocking reject**.
+Consensus must be recorded as PR review approvals from both a security reviewer and a testing reviewer. A single approval on a security-sensitive change is a **blocking reject**.
 
 **Constitution basis:** SH-1 through SH-10 (security and secret hygiene).
 
@@ -333,18 +331,17 @@ These automated gates catch **some** checklist violations before code reaches PR
 
 > **Disclaimer:** This checklist is a process control — it improves the likelihood of catching defective AI-generated code but does not guarantee the absence of defects. Human judgment remains the final quality gate. The checklist is maintained on a best-effort basis and may not cover every possible failure mode.
 
-## Coordination Notes
+## Related
 
-- **Compliance wording** — coordinated with Briggs (Legal & Compliance) to ensure policy language is enforceable and aligned with the repo's contribution agreement.
-- **Test policy implications** — coordinated with Tank (Tester) to ensure checklist items are compatible with the existing TDD red-green-refactor workflow (TS-8) and the layered testing strategy in `docs/testing_strategy.md`.
-- **Security alignment** — checklist items reference and build on existing pre-commit/pre-push hooks documented in `docs/security_guards.md` and `.pre-commit-config.yaml`.
+- [testing.md](testing.md): how tests are organized and run.
+- [security_guards.md](security_guards.md): the pre-commit and pre-push hooks these items build on, with `.pre-commit-config.yaml`.
 
-## Related Issues
+## Problems this checklist was written to prevent
 
-- Internal tracker #147 — 18 placeholder test files that test nothing
-- Internal tracker #148 — 12 tests skipped instead of reported
-- Internal tracker #149 — `expect(true).toBe(true)` in 9+ files
-- Internal tracker #150 — Zero negative tests in entire codebase
-- Internal tracker #151 — No body size validation on core add handler
-- Internal tracker #119 — `index_add` noop path returns `verified: true` without verifying
-- Internal tracker #129 — 10+ skipped tests document known broken functionality
+- Placeholder test files that tested nothing
+- Tests skipped instead of reported
+- `expect(true).toBe(true)` assertions
+- No negative tests
+- No body size validation on the core add handler
+- An `index_add` path that returned `verified: true` without verifying
+- Skipped tests that documented known broken functionality

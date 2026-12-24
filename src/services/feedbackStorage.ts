@@ -128,6 +128,26 @@ export function saveFeedbackStorage(storage: FeedbackStorage): void {
   }
 }
 
+/**
+ * Copy the feedback store aside before a destructive bulk mutation.
+ *
+ * Mirrors the pre-mutation backup the instruction bulk-delete paths take via
+ * `backupInstructionsDir()`. Returns the absolute path of the backup written, or
+ * `null` when there is no store on disk yet (nothing to lose, so nothing to back
+ * up — the caller should treat that as success, not as a failed backup).
+ *
+ * Throws on a real copy failure so the caller can abort the delete rather than
+ * proceed unprotected.
+ */
+export function backupFeedbackFile(): string | null {
+  const file = getFeedbackFile();
+  if (!fs.existsSync(file)) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const target = path.join(getFeedbackDir(), `feedback-entries.${stamp}.backup.json`);
+  fs.copyFileSync(file, target);
+  return target;
+}
+
 export function generateFeedbackId(type: string, timestamp: string): string {
   const hash = createHash('sha256');
   hash.update(`${type}-${timestamp}-${randomBytes(8).toString('hex')}`);

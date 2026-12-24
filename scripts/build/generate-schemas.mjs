@@ -210,12 +210,23 @@ function normalizePath(value) {
   return value.replace(/\\/g, '/');
 }
 
+function normalizeGeneratedValue(value) {
+  if (typeof value === 'string') return value.replace(/\r\n?/g, '\n');
+  if (Array.isArray(value)) return value.map(normalizeGeneratedValue);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, child]) => [key, normalizeGeneratedValue(child)]),
+    );
+  }
+  return value;
+}
+
 function writeMirroredJson(relativeOutputPath, value) {
   const trackedFile = join(TRACKED_SCHEMAS_DIR, relativeOutputPath);
   const distFile = join(DIST_SCHEMAS_DIR, relativeOutputPath);
   mkdirSync(dirname(trackedFile), { recursive: true });
   mkdirSync(dirname(distFile), { recursive: true });
-  const content = `${JSON.stringify(value, null, 2)}\n`;
+  const content = `${JSON.stringify(normalizeGeneratedValue(value), null, 2)}\n`;
   writeFileSync(trackedFile, content);
   writeFileSync(distFile, content);
 }

@@ -141,6 +141,21 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # --- URL normalization: SSH ↔ HTTPS, trailing slash, .git suffix ---
+function Write-NpmPublishWarning {
+    # #867 (SR-11): a tag on the public mirror runs release.yml, which publishes
+    # to npm @latest on purpose (owner decision 2026-09-16, 0c75900d). Say so at
+    # the moment the tag is about to be created, not only in the docs.
+    param([Parameter(Mandatory)][string]$ReleaseTag, [Parameter(Mandatory)][string]$Where)
+    Write-Host ''
+    Write-Host ('!' * 72) -ForegroundColor Red
+    Write-Host " About to create tag $ReleaseTag on $Where." -ForegroundColor Red
+    Write-Host ' That starts release.yml, which PUBLISHES TO NPM: npmjs.org @latest' -ForegroundColor Red
+    Write-Host ' (prerelease versions go to @next), plus the GitHub Release, the Docker' -ForegroundColor Red
+    Write-Host ' image and MCP Registry metadata. An npm version cannot be reused.' -ForegroundColor Red
+    Write-Host ('!' * 72) -ForegroundColor Red
+    Write-Host ''
+}
+
 function Normalize-GitUrl {
     param([string]$Url)
     $u = $Url.Trim()
@@ -298,8 +313,10 @@ Write-Host "Manifest loaded: source=$($manifest.sourceRepo), prepared=$($manifes
 # --- Verify content hash integrity ---
 if (-not $SkipHashCheck) {
     Write-Host 'Verifying content hash integrity...'
-    $allFiles = Get-ChildItem -Path $SourcePath -Recurse -File |
+    $allFiles = Get-ChildItem -Path $SourcePath -Recurse -File -Force |
         Where-Object { $_.Name -ne '.publish-manifest.json' } |
+        # -Force is needed for dot-files on Linux and macOS; it also shows .git, which is not content.
+        Where-Object { $_.FullName.Substring($SourcePath.Length) -notmatch '(^|[\\/])\.git([\\/]|$)' } |
         Sort-Object { $_.FullName.Substring($SourcePath.Length) }
 
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
@@ -751,6 +768,20 @@ try {
     $commitMsg += "`n`nContent-Hash: $($manifest.contentHash)"
     Invoke-Git -Arguments @('commit', '-m', $commitMsg, '--allow-empty') -WorkingDirectory $publishWorkspace
 
+    # #867 (SR-14): what is committed must be exactly what was reviewed. The
+    # clean room holds $manifest.fileCount hashed files plus the manifest
+    # itself; a .gitignore rule that drops a reviewed file, or a stray file in
+    # the clean-room folder, makes the counts differ.
+    if ($manifest.fileCount) {
+        $committedFiles = @((Invoke-Git -Arguments @('ls-files') -WorkingDirectory $publishWorkspace -CaptureOutput) -split "`r?`n" | Where-Object { $_ })
+        $expectedFiles = [int]$manifest.fileCount + 1
+        if ($committedFiles.Count -ne $expectedFiles) {
+            Write-Error "Commit holds $($committedFiles.Count) files, which does not match the reviewed clean room ($expectedFiles = manifest fileCount $($manifest.fileCount) + .publish-manifest.json). Nothing was pushed."
+            return
+        }
+        Write-Host "Committed file count matches the reviewed clean room: $($committedFiles.Count)." -ForegroundColor Green
+    }
+
     if ($DirectPublish) {
         if (-not $PSCmdlet.ShouldProcess($RemoteUrl, 'Force-push to public mirror')) {
             Write-Host 'Aborted.'
@@ -814,6 +845,7 @@ try {
             -Environment $publishEnv
 
         if ($Tag) {
+            Write-NpmPublishWarning -ReleaseTag $Tag -Where $RemoteUrl
             $tagPushArgs = @('push', 'public')
             if ($AllowTagOverwrite) { $tagPushArgs += '--force' }
             $tagPushArgs += "refs/tags/$Tag"
@@ -1008,6 +1040,7 @@ try {
                                 & gh api -X DELETE "repos/$prRepo/git/refs/tags/$Tag" 2>&1 | Out-Null
                             }
 
+                            Write-NpmPublishWarning -ReleaseTag $Tag -Where $prRepo
                             $tagPayload = @{
                                 ref = "refs/tags/$Tag"
                                 sha = $mergeCommitSha
@@ -1064,7 +1097,8 @@ try {
                     else {
                         Write-Host "       `$sha = gh api repos/$prRepo/commits/main --jq .sha" -ForegroundColor Yellow
                     }
-                    Write-Host '  2. Create the release tag at that exact commit:' -ForegroundColor White
+                    Write-Host '  2. Create the release tag at that exact commit. THIS PUBLISHES TO NPM @latest' -ForegroundColor White
+                    Write-Host '     (release.yml runs on the tag; prerelease versions go to @next):' -ForegroundColor White
                     Write-Host "       gh api -X POST repos/$prRepo/git/refs -f ref='refs/tags/$Tag' -f sha=`$sha" -ForegroundColor Yellow
                     Write-Host '  3. Watch the tag-triggered Release workflow:' -ForegroundColor White
                     Write-Host "       `$runId = gh run list --repo $prRepo --workflow Release --limit 1 --json databaseId --jq '.[0].databaseId'" -ForegroundColor Yellow

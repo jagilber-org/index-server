@@ -285,7 +285,7 @@ function extractListItems(payload) {
 
     // ── STEP 4: index_dispatch action=query with contentType filter ───────────
     // action=query is a relevance-ranked full-text query (not exact keyword).
-    // q/keywords params are for action=search only (per TOOLS-GENERATED.md).
+    // q/keywords params are for action=search only (per tools_generated.md).
     // We assert no type leakage across all returned items. Finding our specific
     // probe entry is already verified in steps 2 (get) and 3 (search+filter).
     log('info', 'phase', { phase: '4-dispatch-query-contentType-filter' });

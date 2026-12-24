@@ -76,4 +76,27 @@ describe('checkModelReadiness', () => {
     expect(result.ready).toBe(false);
     expect(result.message).toContain('not found in cache');
   });
+
+  // #867: transformers.js (what this server downloads with) caches at <cacheDir>/<org>/<name>/,
+  // not the Python hub layout, so a model it had downloaded was reported missing.
+  it('recognises the transformers.js cache layout <cacheDir>/<org>/<name>/', () => {
+    const modelDir = path.join(tmpDir, 'Xenova', 'all-MiniLM-L6-v2');
+    fs.mkdirSync(path.join(modelDir, 'onnx'), { recursive: true });
+    fs.writeFileSync(path.join(modelDir, 'config.json'), '{}');
+    const result = checkModelReadiness('Xenova/all-MiniLM-L6-v2', tmpDir, true);
+    expect(result.cached, 'a model transformers.js downloaded is reported missing').toBe(true);
+    expect(result.ready).toBe(true);
+    expect(result.modelPath).toBe(modelDir);
+  });
+
+  it('an empty transformers.js directory is not a cached model', () => {
+    fs.mkdirSync(path.join(tmpDir, 'Xenova', 'all-MiniLM-L6-v2'), { recursive: true });
+    expect(checkModelReadiness('Xenova/all-MiniLM-L6-v2', tmpDir, true).cached).toBe(false);
+  });
+
+  it('states the measured download size (90,387,606 bytes for model.onnx), not 25 MB', () => {
+    const result = checkModelReadiness('Xenova/all-MiniLM-L6-v2', tmpDir, false);
+    expect(result.message).toContain('~90 MB');
+    expect(result.message).not.toContain('25 MB');
+  });
 });

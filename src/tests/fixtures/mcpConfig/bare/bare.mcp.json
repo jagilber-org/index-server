@@ -1,0 +1,8 @@
+{
+    "playwright": {"type": "local", "command": "npx", "args": ["@playwright/mcp@latest"], "tools": ["*"]},
+    "remote-docs": {
+        "type": "http",
+        "url": "https://example.com/mcp"
+    },
+    "x-note": "not a server entry; must not be listed"
+}

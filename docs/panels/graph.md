@@ -73,4 +73,4 @@ The graph data is produced by the `graph_export` tool:
 
 ---
 
-**Related docs:** [architecture.md](/api/docs/overview), [tools.md](../tools.md)
+**Related docs:** [Overview panel](overview.md), [tools.md](../tools.md)

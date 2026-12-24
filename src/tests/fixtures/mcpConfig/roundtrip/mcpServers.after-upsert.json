@@ -1,0 +1,21 @@
+{
+    "x-unknown-top-level": {"keep": true},
+    "mcpServers": {
+        "foreign-local": {"type": "local", "command": "npx", "args": ["@playwright/mcp@latest"], "tools": ["browser_navigate", "browser_click"]},
+        "index-server": {
+            "command": "<NODE>",
+            "args": [
+                "<ROOT>/dist/server/index-server.js"
+            ],
+            "env": {
+                "INDEX_SERVER_PROFILE": "default"
+            }
+        },
+        "foreign-http": {
+            "type": "http",
+            "url": "https://example.com/mcp",
+            "tools": ["*"]
+        }
+    },
+    "trailing-unknown": [1, 2, 3]
+}

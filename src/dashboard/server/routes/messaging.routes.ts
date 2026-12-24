@@ -14,26 +14,23 @@
  */
 
 import { Router, Request, Response } from 'express';
-import { AgentMailbox } from '../../../services/messaging/agentMailbox.js';
+import { type AgentMailbox, getSharedMailbox } from '../../../services/messaging/agentMailbox.js';
 import { getRuntimeConfig } from '../../../config/runtimeConfig.js';
 import { SendMessageOptionsSchema } from '../../../services/messaging/messagingTypes.js';
 import { getWebSocketManager } from '../WebSocketManager.js';
 import { dashboardAdminAuth } from './adminAuth.js';
 import { logError } from '../../../services/logger.js';
 
-let _mailbox: AgentMailbox | null = null;
-
+// Same instance the MCP messaging tools use (#708): a second mailbox on the
+// same store served the tools' edits stale, and vice versa.
 function getMailbox(): AgentMailbox {
-  if (!_mailbox) {
-    _mailbox = new AgentMailbox(getRuntimeConfig().messaging);
-  }
-  return _mailbox;
+  return getSharedMailbox(getRuntimeConfig().messaging);
 }
 
 /** Format Zod issues with field paths for actionable error messages. */
-function formatZodIssues(issues: { path: (string | number)[]; message: string; code: string }[]): string[] {
+function formatZodIssues(issues: { path: PropertyKey[]; message: string; code: string }[]): string[] {
   return issues.map(i => {
-    const field = i.path.length ? i.path.join('.') : 'body';
+    const field = i.path.length ? i.path.map(String).join('.') : 'body';
     return `${field}: ${i.message}`;
   });
 }

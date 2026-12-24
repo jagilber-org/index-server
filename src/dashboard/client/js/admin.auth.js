@@ -40,6 +40,15 @@
     return headers;
   }
 
+  async function isMutationDisabled(response) {
+    try {
+      var body = await response.clone().json();
+      return !!body && body.error === 'mutation_disabled';
+    } catch (_e) {
+      return false; // not JSON: treat as an ordinary 403
+    }
+  }
+
   // Drop-in replacement for fetch() that injects auth and handles 401/403.
   async function adminFetch(url, options) {
     options = Object.assign({}, options);
@@ -47,6 +56,14 @@
       ? new Headers(options.headers)
       : Object.assign({}, options.headers);
     applyAuthHeader(options.headers, getToken());
+    // #672: the server requires Origin, a same-origin Referer, or this header
+    // on state-changing requests. Browsers send Origin already; this makes the
+    // UI independent of browser Origin/Referer policy.
+    if (options.headers instanceof Headers) {
+      options.headers.set('X-Index-Server', '1');
+    } else {
+      options.headers['X-Index-Server'] = '1';
+    }
 
     var response = await fetch(url, options);
 
@@ -64,6 +81,11 @@
     }
 
     if (response.status !== 401 && response.status !== 403) return response;
+
+    // A read-only runtime (INDEX_SERVER_MUTATION=0) refuses writes with
+    // 403 { error: 'mutation_disabled' } (readOnlyMutationGate.ts). That is not
+    // an auth failure and no key can change it, so return it without a prompt.
+    if (response.status === 403 && await isMutationDisabled(response)) return response;
 
     // Deduplicate: if login prompt is already showing, wait for the same promise
     if (!_loginPromise) {
@@ -83,7 +105,14 @@
       ? new Headers(options.headers)
       : Object.assign({}, options.headers);
     applyAuthHeader(retryOpts.headers, getToken());
-    return fetch(url, retryOpts);
+    var retried = await fetch(url, retryOpts);
+    // The entered key was refused too: drop it, so the header does not show
+    // "Authenticated" for a key the server rejects, and the next request asks again.
+    if (retried.status === 401 || (retried.status === 403 && !(await isMutationDisabled(retried)))) {
+      clearToken();
+      updateAuthIndicator();
+    }
+    return retried;
   }
 
   // ── Login modal ────────────────────────────────────────────────────────

@@ -16,6 +16,7 @@ import { execSync, execFile } from 'child_process';
 import { promisify } from 'util';
 import { createDashboardServer, DashboardServer } from '../dashboard/server/DashboardServer.js';
 import fs from 'fs';
+import { assertNoWeakCipherSuites, assertNoWeakProtocols, parseSslEnumCiphers } from './helpers/sslEnumCiphers';
 import path from 'path';
 
 const execFileAsync = promisify(execFile);
@@ -216,18 +217,17 @@ describe.skipIf(!hasNmap || !hasOpenssl)('Nmap TLS Security', () => { // SKIP_OK
   it.skipIf(!hasSslEnumCiphersScript)('should not support SSLv3 or TLS 1.0/1.1 (weak protocols)', async () => { // SKIP_OK: environment-gated: requires nmap ssl-enum-ciphers script
     if (!hasNmap || !server) return;
     const output = await runNmap(`--script ssl-enum-ciphers -p ${activeTlsPort} ${NMAP_HOST}`);
-    const lower = output.toLowerCase();
-    expect(lower).not.toMatch(/sslv3.*accepted/);
-    expect(lower).not.toMatch(/tlsv1\.0.*accepted/);
+    // Parsed per protocol (#707). nmap never prints "accepted", so the old
+    // "tlsv1.0 ... accepted" regex could not fail. See helpers/sslEnumCiphers.ts.
+    assertNoWeakProtocols(parseSslEnumCiphers(output));
   });
 
   it.skipIf(!hasSslEnumCiphersScript)('should not have weak ciphers enabled', async () => { // SKIP_OK: environment-gated: requires nmap ssl-enum-ciphers script
     if (!hasNmap || !server) return;
     const output = await runNmap(`--script ssl-enum-ciphers -p ${activeTlsPort} ${NMAP_HOST}`);
-    const lower = output.toLowerCase();
-    expect(lower).not.toContain('rc4');
-    expect(lower).not.toContain('des-cbc3');
-    expect(lower).not.toContain('null');
+    // Only the cipher-suite entries count (#707). A substring search over the
+    // whole output matched `compressors: NULL`, which means compression is off.
+    assertNoWeakCipherSuites(parseSslEnumCiphers(output));
   });
 
   it('should have HSTS header when TLS is enabled', async () => {

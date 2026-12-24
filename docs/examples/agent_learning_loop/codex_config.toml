@@ -1,0 +1,4 @@
+# Add to ~/.codex/config.toml (or .codex/config.toml in a trusted project).
+[mcp_servers.index-server]
+command = "npx"
+args = ["-y", "@jagilber-org/index-server@latest"]

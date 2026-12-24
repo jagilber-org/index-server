@@ -1,17 +1,48 @@
 // Shared utilities used across instruction handler submodules.
-import crypto from 'crypto';
 import { InstructionEntry, InstructionLink, LINK_RELS, LinkRel } from '../../models/instruction';
-import { ensureLoaded } from '../indexContext';
+import { ensureLoaded, getInstructionsDir } from '../indexContext';
 import { getRuntimeConfig } from '../../config/runtimeConfig';
+import { computeBodyIntegrityHash } from '../bodyHash';
 import { emitTrace, traceEnabled } from '../tracing';
+import { isMutationEnabled, mutationDisabledError } from '../mutationGate';
+import { revisionIdDir } from '../storage/revisionPaths';
 
 export function looksLikeInstruction(raw: Record<string, unknown>): boolean {
   return typeof raw.id === 'string' && typeof raw.title === 'string' && typeof raw.body === 'string';
 }
 
-export function isMutationEnabled() {
-  return getRuntimeConfig().mutation.enabled;
+/** Why a caller's id was refused. Never names the id or a path. */
+export const INVALID_ID_REASON = 'id is not a valid instruction id ([a-z0-9-_], at most 120 chars, starting and ending with [a-z0-9])';
+
+/**
+ * Whether a caller-supplied id may address the catalog: the §6.1 id regex and
+ * containment check (revisionIdDir), the one the S6 read actions apply.
+ * Every handler that turns a caller's id into a file path checks it first.
+ * @param id - Untrusted id.
+ * @param dir - Instructions directory; defaults to the configured one.
+ */
+export function isCallerInstructionId(id: unknown, dir: string = getInstructionsDir()): id is string {
+  if (typeof id !== 'string') return false;
+  try { revisionIdDir(dir, id); return true; } catch { return false; }
 }
+
+/**
+ * The invalid_params refusal for a batch of caller ids, or null when every id
+ * passes {@link isCallerInstructionId}. Entries the handlers already ignore
+ * (non-strings, blank strings) are skipped. The refusal is all-or-nothing, so
+ * nothing is touched, and it reports positions in `ids`, never the ids.
+ * @param action - Tool or action name, echoed as `action`.
+ * @param ids - The caller's ids, as given.
+ */
+export function refuseInvalidIds(action: string, ids: unknown): Record<string, unknown> | null {
+  if (!Array.isArray(ids)) return null;
+  const invalidIndexes: number[] = [];
+  ids.forEach((id, i) => { if (typeof id === 'string' && id.trim() && !isCallerInstructionId(id)) invalidIndexes.push(i); });
+  return invalidIndexes.length ? { error: 'invalid_params', reason: INVALID_ID_REASON, action, invalidIndexes } : null;
+}
+
+// Single definition lives in the read-only gate (#673); re-exported for existing importers.
+export { isMutationEnabled };
 
 export function isCI(): boolean {
   const ctx = getRuntimeConfig().instructions.ciContext;
@@ -175,7 +206,7 @@ export interface ImportEntry {
 export function guard<TParams, TResult>(name: string, fn: (p: TParams) => TResult) {
   return (p: TParams) => {
     if (!isMutationEnabled()) {
-      throw { code: -32601, message: `Mutations are disabled: this server was started with INDEX_SERVER_MUTATION=0 (explicit read-only runtime). ${name} is refused, and so is every other write path including index_dispatch. Restart the server without INDEX_SERVER_MUTATION=0 to re-enable writes.`, data: { method: name, reason: 'mutation_disabled' } };
+      throw mutationDisabledError(name);
     }
     return fn(p);
   };
@@ -245,9 +276,28 @@ export function normalizeCategories(cats: unknown[]): string[] {
 }
 
 // ── Shared source hash computation (#135) ─────────────────────────
-/** Compute SHA-256 hash of an instruction body. */
+/**
+ * Compute the integrity hash of an instruction body.
+ *
+ * #642/#643: this was a RAW sha256 while `integrity_verify`
+ * (handlers.integrity.ts), `index_add`, `index_patch` and `index_normalize`
+ * all hashed the CANONICAL body. The #514/#515 canonicalization migration
+ * converted the integrity READERS and missed the writer-side repair paths that
+ * route through here, so `index_repair` and `index_groom` rewrote correct
+ * canonical hashes into raw ones -- actively fighting `index_add`. The visible
+ * symptoms were: entries whose stored raw hash made repair consider them
+ * already correct while verify flagged them forever, and a "repair" that
+ * increased the mismatch count by converting a passing entry to a failing one.
+ *
+ * Retained as a thin alias over `computeBodyIntegrityHash` because it is the
+ * name the handler modules (and a source-text assertion in bugfixBatch1.spec)
+ * already reference. New code should import `computeBodyIntegrityHash` from
+ * `../bodyHash` directly -- that module is the single definition, and it reads
+ * the canonicalDisable flag per call so the verifier and the repairer can never
+ * disagree about which mode is in force.
+ */
 export function computeSourceHash(body: string): string {
-  return crypto.createHash('sha256').update(body, 'utf8').digest('hex');
+  return computeBodyIntegrityHash(body);
 }
 
 // ── Shared version bump logic (#135) ──────────────────────────────
@@ -298,6 +348,47 @@ export interface RepairChangeLogOptions {
   trailingSummary: string;
 }
 
+/** A changeLog entry after the per-entry rule; `changedAt` is absent when the write would stamp it. */
+export interface NormalizedChangeLogEntry { version: string; changedAt?: string; summary: string }
+
+/**
+ * The per-entry changeLog rule: drop entries without a non-empty string `version`
+ * and `summary`, trim both, and keep `changedAt` only when it is an ISO string.
+ * {@link repairChangeLog} stamps a dropped `changedAt` with `now`; the `index_add`
+ * no-op check uses the same rule so it compares what the write would store (#816).
+ */
+export function normalizeChangeLogEntries(cl: unknown): NormalizedChangeLogEntry[] {
+  interface CLRaw { version?: unknown; changedAt?: unknown; summary?: unknown }
+  const out: NormalizedChangeLogEntry[] = [];
+  if (!Array.isArray(cl)) return out;
+  for (const entry of cl) {
+    if (!entry || typeof entry !== 'object') continue;
+    const { version: v, changedAt: ca, summary: sum } = entry as CLRaw;
+    if (typeof v === 'string' && v.trim() && typeof sum === 'string' && sum.trim()) {
+      out.push({ version: v.trim(), changedAt: typeof ca === 'string' && /T/.test(ca) ? ca : undefined, summary: sum.trim() });
+    }
+  }
+  return out;
+}
+
+/**
+ * True when an incoming `changeLog` would store the same list as `stored` (#816,
+ * Morpheus ruling on #814 R3a). Both sides get the per-entry rule, then entries
+ * compare in order on `version` and `summary`; `changedAt` compares only when the
+ * incoming entry carries an ISO string, since otherwise the write stamps `now` and
+ * that alone must not defeat a no-op. The trailing `finalVersion` append that
+ * {@link repairChangeLog} may add is not simulated.
+ */
+export function changeLogEquals(incoming: unknown, stored: unknown): boolean {
+  const inc = normalizeChangeLogEntries(incoming);
+  const cur = normalizeChangeLogEntries(stored);
+  if (inc.length !== cur.length) return false;
+  return inc.every((i, k) => {
+    const s = cur[k];
+    return i.version === s.version && i.summary === s.summary && (i.changedAt === undefined || i.changedAt === s.changedAt);
+  });
+}
+
 /**
  * Repair a changelog array: drop malformed entries, ensure non-empty,
  * and ensure the last entry's version matches `finalVersion`.
@@ -306,18 +397,8 @@ export interface RepairChangeLogOptions {
  * other handler that needs to normalize a user-supplied changeLog.
  */
 export function repairChangeLog(cl: unknown, options: RepairChangeLogOptions): ChangeLogArr {
-  interface CLRaw { version?: unknown; changedAt?: unknown; summary?: unknown }
-  const out: ChangeLogArr = [];
-  if (Array.isArray(cl)) {
-    for (const entry of cl) {
-      if (!entry || typeof entry !== 'object') continue;
-      const { version: v, changedAt: ca, summary: sum } = entry as CLRaw;
-      if (typeof v === 'string' && v.trim() && typeof sum === 'string' && sum.trim()) {
-        const caIso = typeof ca === 'string' && /T/.test(ca) ? ca : options.now;
-        out.push({ version: v.trim(), changedAt: caIso, summary: sum.trim() });
-      }
-    }
-  }
+  const out: ChangeLogArr = normalizeChangeLogEntries(cl)
+    .map(c => ({ version: c.version, changedAt: c.changedAt ?? options.now, summary: c.summary }));
   if (!out.length) {
     out.push({ ...options.fallback });
   }

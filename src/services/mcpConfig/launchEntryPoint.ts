@@ -189,20 +189,26 @@ export async function verifyServerLaunch(
   const started = Date.now();
   try {
     await withTimeout(client.connect(transport), timeoutMs, 'connect (MCP initialize)');
-    const resp = await withTimeout(
-      client.callTool({ name: 'health_check', arguments: {} }) as Promise<{ content?: Array<{ text?: string }> }>,
-      timeoutMs,
-      'health_check tool call',
-    );
-    const text = resp?.content?.[0]?.text;
-    if (!text) {
-      throw new Error(`health_check returned no text content (raw: ${JSON.stringify(resp)})`);
-    }
-    let health: { status?: string; version?: string };
-    try {
-      health = JSON.parse(text) as { status?: string; version?: string };
-    } catch (parseErr) {
-      throw new Error(`health_check returned non-JSON text: ${text.slice(0, 200)} (${(parseErr as Error).message})`);
+    let health: { status?: string; version?: string; catalog?: { reason?: string } };
+    for (;;) {
+      const resp = await withTimeout(
+        client.callTool({ name: 'health_check', arguments: {} }) as Promise<{ content?: Array<{ text?: string }> }>,
+        timeoutMs,
+        'health_check tool call',
+      );
+      const text = resp?.content?.[0]?.text;
+      if (!text) {
+        throw new Error(`health_check returned no text content (raw: ${JSON.stringify(resp)})`);
+      }
+      try {
+        health = JSON.parse(text) as typeof health;
+      } catch (parseErr) {
+        throw new Error(`health_check returned non-JSON text: ${text.slice(0, 200)} (${(parseErr as Error).message})`);
+      }
+      // #867 round 3: right after start a new catalog is prepared in the background, and health_check
+      // says 'degraded' with catalog.reason 'catalog_preparing' until it is done: wait for it, within the timeout.
+      if (health.status !== 'degraded' || health.catalog?.reason !== 'catalog_preparing' || Date.now() - started > timeoutMs) break;
+      await new Promise(r => setTimeout(r, 250));
     }
     if (health.status !== 'ok') {
       throw new Error(`health_check status="${String(health.status)}", expected "ok"`);

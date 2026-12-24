@@ -14,15 +14,13 @@ const CORE_TOOLS = new Set([
   'feedback_submit',
   'index_dispatch',
   'index_search',
-  'prompt_review',
   'help_overview',
-  'bootstrap',
+  'usage_track',
 ]);
 
 // Extended = core + extended-tier tools
 const EXTENDED_ONLY_TOOLS = new Set([
   'graph_export',
-  'usage_track',
   'usage_hotset',
   'index_add',
   'index_import',
@@ -35,6 +33,9 @@ const EXTENDED_ONLY_TOOLS = new Set([
   'metrics_snapshot',
   'promote_from_repo',
   'index_schema',
+  'bootstrap',
+  // #867: moved from core; no review criteria ship with the package.
+  'prompt_review',
 ]);
 
 describe('RED: Tool tier filtering (002-tool-consolidation Phase 1)', () => {

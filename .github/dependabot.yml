@@ -40,3 +40,24 @@ updates:
         applies-to: version-updates
         patterns:
           - '*'
+  # #867 F012: the pre-commit workflow installs its policy tooling (pre-commit,
+  # detect-secrets, ggshield and their dependencies) from this hashed,
+  # pip-compile'd requirements file. Dependabot recompiles it from
+  # requirements.in, so pins and hashes move together in one reviewed PR.
+  # When detect-secrets moves, also bump the hook `rev` in
+  # .pre-commit-config.yaml and the version in .secrets.baseline;
+  # src/tests/unit/workflowPinRules.spec.ts fails until all three agree.
+  - package-ecosystem: pip
+    directory: /.github/precommit-tooling
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+    groups:
+      precommit-tooling:
+        applies-to: version-updates
+        patterns:
+          - '*'

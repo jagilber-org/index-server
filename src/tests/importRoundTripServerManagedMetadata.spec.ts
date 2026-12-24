@@ -39,7 +39,7 @@ function configure() {
   process.env.INDEX_SERVER_MUTATION = '1';
   process.env.INDEX_SERVER_DIR = instructionsDir;
   process.env.INDEX_SERVER_WORKSPACE = 'roundtrip-test-workspace';
-  delete process.env.INDEX_SERVER_STORAGE_BACKEND;
+  process.env.INDEX_SERVER_STORAGE_BACKEND = 'json'; // 1.50: unset now means the new-install default
   delete process.env.INDEX_SERVER_SQLITE_PATH;
   reloadRuntimeConfig();
   invalidate();

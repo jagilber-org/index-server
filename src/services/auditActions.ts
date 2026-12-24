@@ -20,7 +20,7 @@ export const AUDIT_ACTIONS = {
   RESTORE: 'restore',
   /** Archived entry edited in place without restore round-trip (dashboard PUT /api/instructions_archived/:name). */
   ARCHIVE_EDIT: 'archive_edit',
-  /** Archived entry permanently purged (`index_purgeArchive`, `index_groom` mode.purgeArchive, `index_remove` mode='purge'). */
+  /** Archived entry purged with its revision history (`index_purgeArchive`, `index_groom` mode.purgeArchive, `index_remove` mode='purge'). Logical deletion only (design_668 §11.5). */
   PURGE: 'purge',
   /** Bootstrap mutation-gate or bulk-limit denied a purge attempt. */
   PURGE_BLOCKED: 'purge_blocked',
@@ -30,11 +30,15 @@ export const AUDIT_ACTIONS = {
   PURGE_BACKUP_FAILED: 'purge_backup_failed',
   /** `index_remove` invoked without explicit `mode`; informational only this release. */
   REMOVE_DEFAULT_CHANGE_WARNING: 'remove_default_change_warning',
+  /** `restoreRevision`: a kept revision restored as a new forward revision (Epic #668 S7). */
+  RESTORE_REVISION: 'restore_revision',
+  /** `pruneRevisions`: a real prune or purgeAll of revision history (Epic #668 S7). Never written for a dry run. */
+  PRUNE_REVISIONS: 'prune_revisions',
 } as const;
 
 export type ArchiveAuditAction = typeof AUDIT_ACTIONS[keyof typeof AUDIT_ACTIONS];
 
-/** Frozen list of all archive-lifecycle audit action names (for iteration / assertions). */
+/** Frozen list of the archive-lifecycle audit action names (for iteration / assertions); the S7 revision actions are not archive lifecycle. */
 export const ARCHIVE_AUDIT_ACTIONS: readonly ArchiveAuditAction[] = Object.freeze([
   AUDIT_ACTIONS.ARCHIVE,
   AUDIT_ACTIONS.RESTORE,

@@ -1,8 +1,34 @@
+import type { Express } from 'express';
 import type { RuntimeConfig } from '../config/runtimeConfig';
 import { installHandlerProxy } from './registry';
 import { LeaderElection } from '../dashboard/server/LeaderElection.js';
-import { createMcpTransportRoutes } from '../dashboard/server/HttpTransport.js';
+import { createMcpTransportRoutes, type HttpTransportOptions } from '../dashboard/server/HttpTransport.js';
+import { createRequestOriginGuard } from '../dashboard/server/middleware/requestOriginGuard.js';
 import { ThinClient } from '../dashboard/server/ThinClient.js';
+
+/**
+ * Build the leader's MCP HTTP app (#713). Both leader paths, initial election
+ * and post-promotion, get their app here and only here, so they cannot drift.
+ *
+ * The #672 Host/Origin guard runs ahead of every `/mcp` route. Without it a
+ * DNS-rebound page reached `POST /mcp/rpc` from a loopback socket, which
+ * `mcpTransportAuth` admits without a key, and could call any tool. The guard
+ * is the dashboard's, unchanged: Host must be loopback, an IP literal, the
+ * bind host, or listed in INDEX_SERVER_DASHBOARD_ALLOWED_HOSTS (the leader
+ * binds the dashboard host, so the dashboard allow-list is the right knob);
+ * a state-changing request needs a same-origin Origin/Referer or, with
+ * neither, the `X-Index-Server` header (followers send it; see ThinClient).
+ *
+ * @param leaderHost - Host the leader listens on; trusted as a Host header value.
+ * @param transport - Passed to createMcpTransportRoutes (tests inject a handler lookup).
+ */
+export async function createLeaderMcpApp(leaderHost: string, transport: HttpTransportOptions = {}): Promise<Express> {
+  const express = (await import('express')).default;
+  const app = express();
+  app.use(createRequestOriginGuard({ bindHost: leaderHost }));
+  app.use('/mcp', createMcpTransportRoutes(transport));
+  return app;
+}
 
 /**
  * Start multi-instance leader or follower behavior when enabled by runtime config.
@@ -34,9 +60,7 @@ export async function startMultiInstanceMode(dashboardHost: string, runtime: Run
     process.stderr.write(`[startup] Instance mode=${instanceMode} elected=${role} pid=${process.pid}\n`);
 
     if (role === 'leader') {
-      const express = (await import('express')).default;
-      const mcpApp = express();
-      mcpApp.use('/mcp', createMcpTransportRoutes());
+      const mcpApp = await createLeaderMcpApp(leaderHost);
       const transportLocation = `${leaderHost}:${leaderPort}/mcp`;
 
       const mcpServer = mcpApp.listen(leaderPort, leaderHost, () => {
@@ -69,7 +93,10 @@ export async function startMultiInstanceMode(dashboardHost: string, runtime: Run
     process.stderr.write(`[startup] Follower proxy target: ${leaderUrl ?? 'pending discovery'}\n`);
 
     installHandlerProxy(async (tool: string, params: unknown) => {
-      const response = await thinClient.sendRpc(tool, params) as { result?: unknown; error?: { code: number; message: string } };
+      const response = await thinClient.sendRpc(tool, params) as { result?: unknown; error?: { code: number; message: string; data?: { reason?: string } } };
+      // #867 round 3: the leader's "catalog still being prepared" refusal reaches the follower's
+      // client as it is (code, message, progress), so the agent knows to retry.
+      if (response.error?.data?.reason === 'catalog_preparing') throw { ...response.error, __semantic: true };
       if (response.error) {
         throw new Error(`Leader error [${response.error.code}]: ${response.error.message}`);
       }
@@ -86,9 +113,7 @@ export async function startMultiInstanceMode(dashboardHost: string, runtime: Run
 
       (async () => {
         try {
-          const express = (await import('express')).default;
-          const mcpApp = express();
-          mcpApp.use('/mcp', createMcpTransportRoutes());
+          const mcpApp = await createLeaderMcpApp(leaderHost);
           const transportLocation = `${leaderHost}:${leaderPort}/mcp`;
           const mcpServer = mcpApp.listen(leaderPort, leaderHost, () => {
             installHandlerProxy(null);

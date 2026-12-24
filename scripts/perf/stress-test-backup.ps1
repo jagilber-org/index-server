@@ -95,7 +95,7 @@ function Invoke-Admin {
     if ($SkipCertCheck -and $PSVersionTable.PSVersion.Major -ge 7) {
         $splat['SkipCertificateCheck'] = $true
     }
-    $headers = @{}
+    $headers = @{ 'X-Index-Server' = '1' }  # CSRF proof required by the dashboard (#672)
     if ($AdminKey) { $headers['Authorization'] = "Bearer $AdminKey" }
     if ($Body -and $Method -in @('POST','PUT','PATCH')) {
         $splat['ContentType'] = 'application/json'
@@ -133,7 +133,7 @@ function Invoke-AdminRaw {
     if ($SkipCertCheck -and $PSVersionTable.PSVersion.Major -ge 7) {
         $splat['SkipCertificateCheck'] = $true
     }
-    $headers = @{}
+    $headers = @{ 'X-Index-Server' = '1' }  # CSRF proof required by the dashboard (#672)
     if ($AdminKey) { $headers['Authorization'] = "Bearer $AdminKey" }
     if ($headers.Count -gt 0) { $splat['Headers'] = $headers }
     try {
@@ -157,7 +157,7 @@ function Invoke-AdminDownload {
     if ($SkipCertCheck -and $PSVersionTable.PSVersion.Major -ge 7) {
         $splat['SkipCertificateCheck'] = $true
     }
-    $headers = @{}
+    $headers = @{ 'X-Index-Server' = '1' }  # CSRF proof required by the dashboard (#672)
     if ($AdminKey) { $headers['Authorization'] = "Bearer $AdminKey" }
     if ($headers.Count -gt 0) { $splat['Headers'] = $headers }
     try {

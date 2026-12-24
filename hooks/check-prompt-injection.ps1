@@ -154,19 +154,40 @@ $repoRoot = git rev-parse --show-toplevel 2>$null
 if (-not $repoRoot) { $repoRoot = (Get-Location).Path }
 
 $allowlistFile = Join-Path $repoRoot '.prompt-injection-allowlist'
-$allowlistPatterns = @()
+# Each entry is a regex tested against the MATCHED VALUE of a finding, never the
+# whole line (#867): a line-level match hid any other injection on the same
+# line. Optional path scope: `@<path-regex> <value-regex>` (forward slashes).
+$allowlistEntries = @()
 if (Test-Path $allowlistFile) {
-    $allowlistPatterns = Get-Content $allowlistFile -ErrorAction SilentlyContinue |
+    $allowlistEntries = @(Get-Content $allowlistFile -ErrorAction SilentlyContinue |
         Where-Object { $_ -and $_.Trim() -and -not $_.TrimStart().StartsWith('#') } |
         ForEach-Object {
-            $pat = $_.Trim()
-            if (Test-IsOverlyBroadPattern $pat) {
-                Write-Host "  WARNING: Skipping overly broad allowlist pattern: '$pat'" -ForegroundColor Yellow
+            $entry = $_.Trim()
+            $pathRegex = $null
+            $valueRegex = $entry
+            if ($entry -match '^@(\S+)\s+(.+)$') {
+                $pathRegex = $Matches[1]
+                $valueRegex = $Matches[2].Trim()
+            }
+            if (Test-IsOverlyBroadPattern $valueRegex) {
+                Write-Host "  WARNING: Skipping overly broad allowlist pattern: '$entry'" -ForegroundColor Yellow
                 return
             }
-            $pat
-        } |
-        Where-Object { $_ }
+            [PSCustomObject]@{ PathRegex = $pathRegex; ValueRegex = $valueRegex }
+        })
+}
+
+function Test-FindingAllowlisted {
+    param([string]$File, [string]$Value)
+    $normalized = ($File -replace '\\', '/') -replace '^\./', ''
+    foreach ($e in $allowlistEntries) {
+        try {
+            if ($e.PathRegex -and -not ($normalized -match $e.PathRegex)) { continue }
+            if ($Value -match $e.ValueRegex) { return $true }
+        }
+        catch { }
+    }
+    return $false
 }
 
 # --- detection patterns ---
@@ -183,6 +204,15 @@ $patterns = @(
 )
 # --- main scan ---
 $findings = [System.Collections.Generic.List[PSObject]]::new()
+
+# Fail closed on an empty file list (#867 F003): with pass_filenames:false this
+# hook used to receive nothing and report Passed in every mode.
+$Files = @($Files | Where-Object { $_ })
+if ($Files.Count -eq 0) {
+    Write-Host '[PROMPT-INJECTION SCAN] FAIL: no files were passed, so nothing would be scanned. Configure the hook with pass_filenames: true, or pass file paths.' -ForegroundColor Red
+    exit 1
+}
+$scannedCount = 0
 
 foreach ($file in $Files) {
     if (-not (Test-Path $file)) { continue }
@@ -203,6 +233,7 @@ foreach ($file in $Files) {
 
     $inlineAllowed = Test-InlineAllowlistPermitted $file
     $lines = @(Get-Content $file -ErrorAction SilentlyContinue)
+    $scannedCount++
     if ($lines.Count -eq 0) { continue }
 
     $commentBuffer = @()
@@ -219,16 +250,6 @@ foreach ($file in $Files) {
                 continue
             }
         }
-
-        # Check repo-level allowlist
-        $allowlisted = $false
-        foreach ($pattern in $allowlistPatterns) {
-            try {
-                if ($rawLine -match $pattern) { $allowlisted = $true; break }
-            }
-            catch { }
-        }
-        if ($allowlisted) { continue }
 
         # Apply NFKC normalization
         $normalizedLine = ConvertTo-NfkcNormalized $rawLine
@@ -247,12 +268,13 @@ foreach ($file in $Files) {
                 $normalizedComment = ConvertTo-NfkcNormalized $joinedComment
                 foreach ($p in $patterns) {
                     if ($p.Regex) {
-                        if ($normalizedComment -match $p.Regex) {
+                        foreach ($cm in @([regex]::Matches($normalizedComment, $p.Regex) | ForEach-Object { $_.Value } | Select-Object -Unique)) {
                             $findings.Add([PSCustomObject]@{
                                 File = $file
                                 Line = $commentStartLine
                                 Type = "$($p.Name) (multi-line comment)"
                                 Match = ($joinedComment.Substring(0, [Math]::Min($joinedComment.Length, 120)))
+                                Value = $cm
                             })
                         }
                     }
@@ -261,28 +283,26 @@ foreach ($file in $Files) {
             $commentBuffer = @()
         }
 
-        # Single-line pattern matching
+        # Single-line pattern matching. Every match is its own finding (#867):
+        # the allowlist judges matched values, so a benign first match must not
+        # hide a later one on the same line.
         foreach ($p in $patterns) {
-            $matched = $false
-            $matchText = ''
+            $matchTexts = @()
 
             if ($p.Test) {
-                $matched = & $p.Test -Line $normalizedLine
-                if ($matched) { $matchText = $normalizedLine.Trim() }
+                if (& $p.Test -Line $normalizedLine) { $matchTexts = @($normalizedLine.Trim()) }
             }
             elseif ($p.Regex) {
-                if ($normalizedLine -match $p.Regex) {
-                    $matched = $true
-                    $matchText = $Matches[0]
-                }
+                $matchTexts = @([regex]::Matches($normalizedLine, $p.Regex) | ForEach-Object { $_.Value })
             }
 
-            if ($matched) {
+            foreach ($matchText in ($matchTexts | Select-Object -Unique)) {
                 $findings.Add([PSCustomObject]@{
                     File  = $file
                     Line  = $displayLineNum
                     Type  = $p.Name
                     Match = ($matchText.Substring(0, [Math]::Min($matchText.Length, 120)))
+                    Value = $matchText
                 })
             }
         }
@@ -294,12 +314,13 @@ foreach ($file in $Files) {
         $normalizedComment = ConvertTo-NfkcNormalized $joinedComment
         foreach ($p in $patterns) {
             if ($p.Regex) {
-                if ($normalizedComment -match $p.Regex) {
+                foreach ($cm in @([regex]::Matches($normalizedComment, $p.Regex) | ForEach-Object { $_.Value } | Select-Object -Unique)) {
                     $findings.Add([PSCustomObject]@{
                         File = $file
                         Line = $commentStartLine
                         Type = "$($p.Name) (multi-line comment)"
                         Match = ($joinedComment.Substring(0, [Math]::Min($joinedComment.Length, 120)))
+                        Value = $cm
                     })
                 }
             }
@@ -307,8 +328,11 @@ foreach ($file in $Files) {
     }
 }
 # --- output ---
+$suppressed = @($findings | Where-Object { Test-FindingAllowlisted -File $_.File -Value $_.Value })
+$findings = [System.Collections.Generic.List[PSObject]]@($findings | Where-Object { -not (Test-FindingAllowlisted -File $_.File -Value $_.Value) })
+Write-Host "[PROMPT-INJECTION SCAN] Scanned $scannedCount file(s) of $($Files.Count) passed; $($suppressed.Count) finding(s) matched .prompt-injection-allowlist."
 if ($findings.Count -gt 0) {
-    $uniqueFindings = $findings | Sort-Object File, Line, Type -Unique
+    $uniqueFindings = $findings | Sort-Object File, Line, Type, Value -Unique
 
     Write-Host "`n[PROMPT-INJECTION SCAN] Found $($uniqueFindings.Count) potential prompt-injection pattern(s):" -ForegroundColor Red
     foreach ($f in $uniqueFindings) {

@@ -1,5 +1,8 @@
 # Security & Governance Guards
 
+The repository's commit, push and CI checks for secrets, personal data and vulnerable dependencies,
+and which of them block.
+
 ## Goals
 
 - Prevent accidental commit of secrets, PII, large artifacts.
@@ -27,7 +30,7 @@
    - repo-wide curated PII scan aligned with the pre-commit rules, excluding generated runtime artifact directories, backups, internal metadata directories, and known generated instruction manifests
 5. CI security workflows:
     - .github/workflows/precommit.yml replays pre-commit policy and the dedicated security pre-push hooks in CI, and uploads a ggshield JSON report artifact
-    - .github/workflows/security-tier1.yml runs GGShield alongside the tier-1 security checks. (There is no `ggshield-secret-scans.yml`; this document named one until #591.)
+    - .github/workflows/security-tier1.yml runs GGShield alongside the tier-1 security checks. (There is no `ggshield-secret-scans.yml`; an earlier version of this document named one.)
     - .github/workflows/gitleaks-secret-scans.yml runs PR range, manual repo/history, and scheduled history secret scans and uploads SARIF
     - .github/workflows/semgrep.yml runs supplemental workflow and CI/config analysis and uploads SARIF
 
@@ -48,12 +51,6 @@ release. Use the workflow/script exit behavior as the source of truth:
 | Release workflow Trivy image scan | Advisory (`exit-code: 0`). |
 | Tier 2 ZAP baseline and Trivy container scan | Advisory; reports are uploaded for triage. |
 | Tier 3 ZAP full scan, testssl, and nikto | Advisory by default; server startup and security-header validation remain blocking. |
-
-## Future Enhancements
-
-- Add commit-msg hook enforcing Conventional Commits.
-- Integrate trufflehog for deeper secret scanning.
-- Add dependency review / license allow list.
 
 ## Runtime Guards
 

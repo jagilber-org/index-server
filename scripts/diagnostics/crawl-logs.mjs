@@ -87,7 +87,7 @@ for (let i = 0; i < args.length; i++) {
 const KNOWN_PATTERNS = [
   { tag: 'AUTO_MIGRATION_FAIL', regex: /\[storage\] Auto-migration failed/, hint: 'ensureLoaded() is retrying a failing migration on every reload tick. Check process-scoped latch in indexContext.ts.' },
   { tag: 'INVARIANT_REPAIR_EXHAUSTED', regex: /repair exhausted .* no source found/, hint: 'firstSeenTs unrecoverable. WARN must dedupe per-id (firstSeenExhaustedReported latch).' },
-  { tag: 'SQLITE_EXPERIMENTAL', regex: /EXPERIMENTAL: SQLite (storage )?backend/, hint: 'SQLite warn-once latch fired. Should appear at most once per process.' },
+  { tag: 'SQLITE_EXPERIMENTAL', regex: /EXPERIMENTAL: SQLite (storage )?backend/, hint: 'The SQLite backend is stable and this notice was removed. Any occurrence is a regression (see sqliteStable.spec.ts).' },
   { tag: 'PORT_COLLISION', regex: /EADDRINUSE|address already in use/i, hint: 'Port already bound. Tests should use ephemeral ports or guard via PortReservation.' },
   { tag: 'BROKEN_PIPE', regex: /EPIPE|broken pipe/i, hint: 'Stderr/stdout pipe closed prematurely. Check stderr drain on child processes.' },
   { tag: 'UNCAUGHT_EXCEPTION', regex: /uncaught exception|unhandledRejection/i, hint: 'Top-level handler caught an error. Check the test that caused it.' },
@@ -181,14 +181,16 @@ for (const file of files) {
     const level = (obj.level || 'OTHER').toString().toUpperCase();
     if (level in counts) counts[level]++; else counts.OTHER++;
 
-    if (sinceTs && obj.ts) {
-      const t = Date.parse(obj.ts);
+    const timestamp = obj.ts ?? obj.timestamp;
+    if (sinceTs && timestamp) {
+      const t = typeof timestamp === 'number' ? timestamp : Date.parse(timestamp);
       if (!Number.isNaN(t) && t < sinceTs) continue;
     }
 
     if (level !== 'WARN' && level !== 'ERROR') continue;
 
-    const msg = typeof obj.msg === 'string' ? obj.msg : JSON.stringify(obj.msg);
+    const message = obj.msg ?? obj.message;
+    const msg = typeof message === 'string' ? message : JSON.stringify(message);
     const sig = fingerprint(msg);
     const allow = isAllowlisted(msg) || (typeof obj.detail === 'string' && isAllowlisted(obj.detail));
     let bucket = sigBuckets.get(sig);

@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "index-server": {
+      "type": "stdio",
+      "command": "<NODE>",
+      "args": [
+        "<ROOT>/dist/server/index-server.js"
+      ],
+      "env": "<ENV>",
+      "tools": [
+        "*"
+      ]
+    }
+  }
+}

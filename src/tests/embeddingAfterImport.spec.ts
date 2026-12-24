@@ -324,7 +324,10 @@ describe('Embedding After Import: E2E Search Verification', () => {
       }
       // All files in instructions dir should be .json instruction files or known infra
       const ALLOWED_INFRA_FILES = ['.index-version', '.gitkeep'];
-      if (!file.startsWith('_') && !ALLOWED_INFRA_FILES.includes(file)) {
+      // .revisions/ holds the per-id CAS locks and purge high-water marks (#682, #793 T1).
+      // It must be a directory: a dot-dir the loader never reads.
+      const isRevisionsDir = file === '.revisions' && fs.statSync(path.join(instructionsDir, file)).isDirectory();
+      if (!file.startsWith('_') && !ALLOWED_INFRA_FILES.includes(file) && !isRevisionsDir) {
         expect(file.endsWith('.json'),
           `Non-JSON file "${file}" found in INDEX_SERVER_DIR`
         ).toBe(true);

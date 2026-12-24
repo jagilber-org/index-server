@@ -17,7 +17,7 @@ pipeline. Most are wired to `npm run` tasks or called by `Invoke-ReleaseWorkflow
 | `generate-drift-report.mjs` | Compare current schema vs last snapshot; report drift |
 | `generate-manifest.mjs` | Regenerate `schemas/manifest.json` from source |
 | `generate-schemas.mjs` | Regenerate all JSON schemas from TypeScript types |
-| `generate-tools-doc.mjs` | Regenerate `docs/TOOLS-GENERATED.md` from tool registry |
+| `generate-tools-doc.mjs` | Regenerate `docs/tools_generated.md` from tool registry |
 | `generate-tools-snapshot.mjs` | Capture current tool-registry snapshot for drift checks |
 | `Invoke-ReleaseWorkflow.ps1` | End-to-end release: bump → build → publish → tag |
 | `publish-direct-to-remote.cjs` | Publish build artifacts directly to the remote mirror |

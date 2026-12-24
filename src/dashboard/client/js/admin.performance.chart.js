@@ -39,6 +39,34 @@
   var READOUT_ID = 'catalog-history-readout';
   var TABLE_ID = 'catalog-history-table';
   var TOGGLE_ID = 'catalog-history-table-toggle';
+  var COVERAGE_ID = 'catalog-history-coverage';
+
+  var MINUTE_MS = 60000;
+  var HOUR_MS = 60 * MINUTE_MS;
+  var DAY_MS = 24 * HOUR_MS;
+  // Windows at or under this span label the axis with time of day: a 1d
+  // window whose ends both read "10/14"..."10/15" says nothing about which
+  // hours it covers.
+  var TIME_OF_DAY_SPAN_MS = 2 * DAY_MS;
+
+  // Missing-observation detection (#770). The stock series is sparse: each
+  // point is one sampler observation, nominally every 5 minutes. A longer
+  // interval with none is missing coverage — the server was down, the host
+  // slept, the sampler skipped. Threshold: three expected intervals, where a
+  // downsampled window's interval is its bucket width, and never below 30 min
+  // so a skipped settling sample or two is not reported as an outage.
+  //
+  // Across such a gap the band is CARRIED FORWARD (#849, owner decision): the
+  // last observation is held flat (a step, never a slope towards the next
+  // observation, so no value between two observations is invented) and drawn
+  // in a lighter tint of the same series hue, so the chart reads as continuous
+  // while a carried span is never mistaken for a measured one. Nothing is
+  // drawn before the first observation (no back-fill) or past now. The gap
+  // count and coverage notes from #770 stay, so how much was observed is
+  // still stated.
+  var DEFAULT_SAMPLE_INTERVAL_MS = 5 * MINUTE_MS;
+  var GAP_CADENCE_FACTOR = 3;
+  var GAP_MIN_MS = 30 * MINUTE_MS;
 
   // Layout (CSS px). Panel 2 is shorter: it is the drill-down, not the headline.
   var PAD_LEFT = 34;      // room for y-axis tick labels
@@ -70,18 +98,21 @@
   // (e.g. retrieved #1baf7a -> approx #19815d), so those numbers describe the
   // swatches, not the bands as painted. Re-run the dataviz validator against
   // the composited fills before relying on them for an accessibility claim.
+  //
+  // `carried` is the fill for a carried-forward span (#849): the same hue at
+  // 30% alpha (`4D`), under half the weight of an observed band.
   var COVERAGE_SERIES = [
-    { key: 'neverUsed',     label: 'never used',    color: '#12664fB3', swatch: '#12664f' },
-    { key: 'retrievedOnly', label: 'retrieved',     color: '#1baf7aB3', swatch: '#1baf7a' },
-    { key: 'signalCount',   label: 'signalled',     color: '#8fe0c2B3', swatch: '#8fe0c2' }
+    { key: 'neverUsed',     label: 'never used',    color: '#12664fB3', carried: '#12664f4D', swatch: '#12664f' },
+    { key: 'retrievedOnly', label: 'retrieved',     color: '#1baf7aB3', carried: '#1baf7a4D', swatch: '#1baf7a' },
+    { key: 'signalCount',   label: 'signalled',     color: '#8fe0c2B3', carried: '#8fe0c24D', swatch: '#8fe0c2' }
   ];
 
   // Panel 2: diverging, positive arm -> negative arm. Order is bottom-to-top.
   var SIGNAL_SERIES = [
-    { key: 'sigApplied',     label: 'applied',      color: '#2a78d6B3', swatch: '#2a78d6' },
-    { key: 'sigHelpful',     label: 'helpful',      color: '#9ec5f4B3', swatch: '#9ec5f4' },
-    { key: 'sigNotRelevant', label: 'not-relevant', color: '#e8a0a0B3', swatch: '#e8a0a0' },
-    { key: 'sigOutdated',    label: 'outdated',     color: '#c23434B3', swatch: '#c23434' }
+    { key: 'sigApplied',     label: 'applied',      color: '#2a78d6B3', carried: '#2a78d64D', swatch: '#2a78d6' },
+    { key: 'sigHelpful',     label: 'helpful',      color: '#9ec5f4B3', carried: '#9ec5f44D', swatch: '#9ec5f4' },
+    { key: 'sigNotRelevant', label: 'not-relevant', color: '#e8a0a0B3', carried: '#e8a0a04D', swatch: '#e8a0a0' },
+    { key: 'sigOutdated',    label: 'outdated',     color: '#c23434B3', carried: '#c234344D', swatch: '#c23434' }
   ];
 
   function num(v) { return typeof v === 'number' && isFinite(v) ? v : 0; }
@@ -183,6 +214,206 @@
     return d.toLocaleDateString() + ' ' + d.toLocaleTimeString();
   }
 
+  function pad2(n) { return n < 10 ? '0' + n : String(n); }
+
+  /** Axis/summary label: date, plus time of day for short spans. */
+  function formatTick(ts, spanMs) {
+    if (spanMs > TIME_OF_DAY_SPAN_MS) return formatDate(ts);
+    var d = new Date(ts);
+    return formatDate(ts) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  /** Human duration: "10 min", "2.5 h", "3 d". */
+  function formatDuration(ms) {
+    if (ms < HOUR_MS) return Math.max(1, Math.round(ms / MINUTE_MS)) + ' min';
+    if (ms < 2 * DAY_MS) {
+      var h = ms / HOUR_MS;
+      return (h < 10 ? Math.round(h * 10) / 10 : Math.round(h)) + ' h';
+    }
+    var d = ms / DAY_MS;
+    return (d < 10 ? Math.round(d * 10) / 10 : Math.round(d)) + ' d';
+  }
+
+  /**
+   * The x-domain: the REQUESTED window when the caller supplied one, else the
+   * span of the samples. Drawing the sample span made every window look the
+   * same whenever the server returned the same rows (#771), and hid how much of
+   * a window actually has observations.
+   *
+   * `range` (all optional): { days, since, until, window } where `window` is
+   * the server catalogWindow metadata. "All" (since null) starts at the
+   * oldest retained observation.
+   */
+  function resolveDomain(samples, range) {
+    var first = samples.length ? samples[0].timestamp : null;
+    var last = samples.length ? samples[samples.length - 1].timestamp : null;
+    var win = range && range.window;
+    var start = first;
+    var end = last;
+    if (range && typeof range.since === 'number') start = range.since;
+    else if (win && typeof win.oldestRetained === 'number') start = win.oldestRetained;
+    if (range && typeof range.until === 'number') end = range.until;
+    if (start === null || end === null) return null;
+    // Never clip a returned observation off either edge.
+    if (first !== null && first < start) start = first;
+    if (last !== null && last > end) end = last;
+    return { start: start, end: end };
+  }
+
+  /** Spacing between returned rows: the sampler interval, or the bucket when downsampled. */
+  function sampleCadence(range) {
+    var win = range && range.window;
+    return Math.max(
+      num(win && win.sampleIntervalMs) || DEFAULT_SAMPLE_INTERVAL_MS,
+      num(win && win.bucketMs));
+  }
+
+  /** Interval with no observation that counts as missing coverage. */
+  function gapThreshold(range) {
+    return Math.max(GAP_MIN_MS, GAP_CADENCE_FACTOR * sampleCadence(range));
+  }
+
+  /**
+   * Intervals of the domain with no observation, longer than `threshold`.
+   * Each gap runs from the last observation before it to the first after it,
+   * so a carried span meets the observed bands exactly. `edge` marks a gap at the start or end of the window
+   * (or the whole window when nothing was observed); `beforeRetention` marks
+   * a leading gap that predates the oldest retained row, which is a retention
+   * boundary rather than an outage; `retainedFrom` is where retention begins.
+   */
+  function findGaps(samples, domain, range, threshold) {
+    var gaps = [];
+    if (!domain || !(domain.end > domain.start)) return gaps;
+    if (!samples.length) {
+      gaps.push({ start: domain.start, end: domain.end, edge: 'all' });
+      return gaps;
+    }
+    var first = samples[0].timestamp;
+    var last = samples[samples.length - 1].timestamp;
+    if (first - domain.start > threshold) {
+      var win = range && range.window;
+      var oldest = win && typeof win.oldestRetained === 'number' ? win.oldestRetained : null;
+      // A downsampled window keeps the LATEST row per bucket, so the first
+      // sample trails oldestRetained by up to one bucket (#770). Retention that
+      // starts inside the gap and within one cadence of the first sample is a
+      // boundary; retention reaching further back means rows were expected and
+      // missing, so the gap stays an outage.
+      var boundary = oldest !== null && oldest > domain.start && first - oldest <= sampleCadence(range);
+      var gap = { start: domain.start, end: first, edge: 'start', beforeRetention: boundary };
+      if (boundary) gap.retainedFrom = Math.min(oldest, first);
+      gaps.push(gap);
+    }
+    for (var i = 1; i < samples.length; i++) {
+      var prev = samples[i - 1].timestamp;
+      var cur = samples[i].timestamp;
+      if (cur - prev > threshold) gaps.push({ start: prev, end: cur, edge: null });
+    }
+    if (domain.end - last > threshold) gaps.push({ start: last, end: domain.end, edge: 'end' });
+    return gaps;
+  }
+
+  /** Runs of consecutive samples not separated by an interior gap. */
+  function findSegments(samples, threshold) {
+    var segments = [];
+    if (!samples.length) return segments;
+    var from = 0;
+    for (var i = 1; i < samples.length; i++) {
+      if (samples[i].timestamp - samples[i - 1].timestamp > threshold) {
+        segments.push({ from: from, to: i - 1 });
+        from = i;
+      }
+    }
+    segments.push({ from: from, to: samples.length - 1 });
+    return segments;
+  }
+
+  /**
+   * Gaps the chart carries the last observation across (#849): every interior
+   * gap, and the trailing one up to `now`. `from` is the index of the
+   * observation being held. A leading gap (or an empty window) has no earlier
+   * observation to hold, so it is left blank rather than back-filled; a
+   * trailing gap stops at now, so a window whose end is in the future never
+   * shows a value for time that has not happened.
+   */
+  function findCarries(samples, gaps, now) {
+    var carries = [];
+    if (!samples.length || !gaps || !gaps.length) return carries;
+    var indexAt = {};
+    for (var i = 0; i < samples.length; i++) indexAt[samples[i].timestamp] = i;
+    for (var g = 0; g < gaps.length; g++) {
+      var gap = gaps[g];
+      if (gap.edge !== null && gap.edge !== 'end') continue;
+      var end = gap.edge === 'end' ? Math.min(gap.end, now) : gap.end;
+      if (!(end > gap.start)) continue;
+      var from = indexAt[gap.start];
+      if (from === undefined) continue;
+      carries.push({ start: gap.start, end: end, from: from, gap: gap });
+    }
+    return carries;
+  }
+
+  /** Readout and table text for a carried span: names the observation it holds. */
+  function carriedText(carry, source) {
+    var gap = carry.gap;
+    var span = carry.end - carry.start;
+    var when = gap.edge === 'end'
+      ? 'since ' + formatDateTime(carry.start)
+      : formatTick(carry.start, span) + '–' + formatTick(carry.end, span);
+    return 'Carried forward from ' + formatDateTime(source.timestamp) +
+      ', not observed: no observations ' + when + ' (' + formatDuration(span) + ')';
+  }
+
+  function gapText(gap) {
+    var span = gap.end - gap.start;
+    var when = formatTick(gap.start, span) + '–' + formatTick(gap.end, span);
+    if (gap.edge === 'all') return 'No observations in the selected window (' + when + ')';
+    if (gap.edge === 'start' && gap.beforeRetention) {
+      return 'No retained history before ' + formatDateTime(gap.retainedFrom);
+    }
+    var lead = gap.edge === 'end'
+      ? 'No observations since ' + formatDateTime(gap.start)
+      : gap.edge === 'start'
+        ? 'No observations before ' + formatDateTime(gap.end)
+        : 'No observations ' + when;
+    return lead + ' (' + formatDuration(span) + '); values in this interval are unknown, not zero';
+  }
+
+  /** Persistent coverage notes about missing observations. */
+  function gapNotes(gaps, domain, threshold) {
+    var notes = [];
+    if (!gaps.length || !domain) return notes;
+    if (gaps.length === 1 && gaps[0].edge === 'all') return notes; // the empty text says it
+    var missing = 0;
+    var longest = 0;
+    var counted = 0;
+    var unretained = 0;
+    for (var i = 0; i < gaps.length; i++) {
+      if (gaps[i].beforeRetention) { unretained += gaps[i].retainedFrom - gaps[i].start; continue; }
+      var span = gaps[i].end - gaps[i].start;
+      missing += span;
+      if (span > longest) longest = span;
+      counted++;
+    }
+    if (counted) {
+      notes.push(counted + (counted === 1 ? ' interval' : ' intervals') +
+        ' without observations (longest ' + formatDuration(longest) +
+        '; gaps over ' + formatDuration(threshold) + ' show the last observation carried forward, lighter, not interpolated)');
+    }
+    // Durations rather than a percentage: "cover 2.1 d of 7 d" names both the
+    // part and the whole, so it cannot be misread as a share of something else.
+    // Measured against the retained part of the window: time before the oldest
+    // retained row was never available to observe, so it is neither covered
+    // nor an outage.
+    var whole = domain.end - domain.start - unretained;
+    if (whole > 0 && missing > 0) {
+      notes.push('observations cover ' + formatDuration(Math.max(0, whole - missing)) + ' of ' + formatDuration(whole));
+    }
+    for (var k = 0; k < gaps.length; k++) {
+      if (gaps[k].beforeRetention) notes.push('no retained history before ' + formatDate(gaps[k].retainedFrom));
+    }
+    return notes;
+  }
+
   // ── DOM chrome ────────────────────────────────────────────────────────────
 
   function ensureMeta(canvas) {
@@ -198,6 +429,8 @@
     // Time window selector
     var twBar = document.createElement('div');
     twBar.className = 'catalog-chart-timewindow';
+    twBar.setAttribute('role', 'group');
+    twBar.setAttribute('aria-label', 'Time window');
     var windows = window.__catalogTimeWindows || [
       { label: '1d', days: 1 }, { label: '7d', days: 7 },
       { label: '30d', days: 30 }, { label: '90d', days: 90 },
@@ -216,15 +449,27 @@
         btn.className = 'catalog-chart-tw-btn' + (w.days === currentDays ? ' active' : '');
         btn.textContent = w.label;
         btn.setAttribute('data-days', String(w.days));
+        btn.setAttribute('aria-pressed', String(w.days === currentDays));
         btn.addEventListener('click', function () {
           if (window.__catalogTimeWindow) window.__catalogTimeWindow.days = w.days;
           var btns = twBar.querySelectorAll('.catalog-chart-tw-btn');
-          for (var b = 0; b < btns.length; b++) btns[b].classList.remove('active');
+          for (var b = 0; b < btns.length; b++) {
+            btns[b].classList.remove('active');
+            btns[b].setAttribute('aria-pressed', 'false');
+          }
           btn.classList.add('active');
+          btn.setAttribute('aria-pressed', 'true');
         });
         twBar.appendChild(btn);
       })(windows[wi]);
     }
+
+    // Persistent coverage note (window, downsampling, retention). Separate from
+    // the readout because hovering replaces the readout.
+    var coverage = document.createElement('p');
+    coverage.id = COVERAGE_ID;
+    coverage.className = 'catalog-chart-coverage';
+    coverage.hidden = true;
 
     var legend = document.createElement('div');
     legend.id = LEGEND_ID;
@@ -256,6 +501,7 @@
     });
 
     meta.appendChild(twBar);
+    meta.appendChild(coverage);
     meta.appendChild(legend);
     meta.appendChild(readout);
     meta.appendChild(toggle);
@@ -295,7 +541,7 @@
     legend.appendChild(group);
   }
 
-  function updateLegend(meta, samples) {
+  function updateLegend(meta, samples, carries) {
     if (!meta) return;
     var legend = meta.querySelector('#' + LEGEND_ID);
     if (!legend) return;
@@ -305,9 +551,25 @@
     var last = samples[samples.length - 1];
     addLegendGroup(legend, 'index ' + num(last.indexCount) + ':', COVERAGE_SERIES, last);
     addLegendGroup(legend, 'signals:', SIGNAL_SERIES, last);
+
+    // Key for the carried spans, shown only when the chart has one. Neutral
+    // ink, observed half then carried half: it keys a style shared by every
+    // series, so it must not wear any one series' hue.
+    if (carries && carries.length) {
+      var item = document.createElement('span');
+      item.className = 'catalog-chart-legend-item catalog-chart-legend-carried';
+      var swatch = document.createElement('span');
+      swatch.className = 'catalog-chart-swatch catalog-chart-swatch--carried';
+      swatch.setAttribute('aria-hidden', 'true');
+      var label = document.createElement('span');
+      label.textContent = 'carried forward (not observed)';
+      item.appendChild(swatch);
+      item.appendChild(label);
+      legend.appendChild(item);
+    }
   }
 
-  function updateTable(meta, samples) {
+  function updateTable(meta, samples, gaps, carries) {
     if (!meta) return;
     var host = meta.querySelector('#' + TABLE_ID);
     if (!host) return;
@@ -333,8 +595,38 @@
     table.appendChild(thead);
 
     // Most recent first, capped — the table is a reading aid, not an export.
+    // Missing-observation intervals get their own row in time order, so a
+    // reader moving down the table meets the gap where it happened instead of
+    // reading two distant rows as neighbours.
     var tbody = document.createElement('tbody');
     var rows = samples.slice(-40).reverse();
+    var gapList = gaps || [];
+    var gapsShown = 0;
+    var carryList = carries || [];
+    function noteRow(text, carried) {
+      var gtr = document.createElement('tr');
+      gtr.className = 'catalog-chart-gap-row' + (carried ? ' catalog-chart-carried-row' : '');
+      var gtd = document.createElement('td');
+      gtd.colSpan = cols.length;
+      gtd.textContent = text;
+      gtr.appendChild(gtd);
+      tbody.appendChild(gtr);
+    }
+    // A carried gap says which observation it holds; the source row sits
+    // directly below it (newest first), so the carried values are one row away.
+    function gapRow(gap) {
+      gapsShown++;
+      for (var c = 0; c < carryList.length; c++) {
+        if (carryList[c].gap === gap) {
+          noteRow(carriedText(carryList[c], samples[carryList[c].from]), true);
+          return;
+        }
+      }
+      noteRow(gapText(gap), false);
+    }
+    for (var g0 = 0; g0 < gapList.length; g0++) {
+      if (gapList[g0].edge === 'end') gapRow(gapList[g0]);
+    }
     for (i = 0; i < rows.length; i++) {
       var pt = rows[i];
       var tr = document.createElement('tr');
@@ -353,6 +645,18 @@
         tr.appendChild(td);
       }
       tbody.appendChild(tr);
+      // Interior or leading gap that ends at this observation: it is older,
+      // so it goes below this row.
+      for (var g1 = 0; g1 < gapList.length; g1++) {
+        if (gapList[g1].edge !== 'end' && gapList[g1].end === pt.timestamp) gapRow(gapList[g1]);
+      }
+    }
+    // Gaps that ended before the oldest row shown would otherwise vanish from
+    // the table while the chart still shades them; say they exist.
+    var omitted = gapList.length - gapsShown;
+    if (omitted > 0) {
+      noteRow('(' + omitted + ' older gap' + (omitted === 1 ? '' : 's') + ' omitted: before ' +
+        formatDateTime(rows[rows.length - 1].timestamp) + ')', false);
     }
     table.appendChild(tbody);
     host.appendChild(table);
@@ -362,6 +666,25 @@
     if (!meta) return;
     var el = meta.querySelector('#' + READOUT_ID);
     if (el) el.textContent = text;
+  }
+
+  function updateCoverage(meta, notes) {
+    if (!meta) return;
+    var el = meta.querySelector('#' + COVERAGE_ID);
+    if (!el) return;
+    el.textContent = notes.join(' · ');
+    el.hidden = notes.length === 0;
+  }
+
+  /** Active window button follows the rendered selection, not only clicks. */
+  function syncWindowButtons(meta, range) {
+    if (!meta || !range || typeof range.days !== 'number') return;
+    var btns = meta.querySelectorAll('.catalog-chart-tw-btn');
+    for (var b = 0; b < btns.length; b++) {
+      var on = btns[b].getAttribute('data-days') === String(range.days);
+      btns[b].classList.toggle('active', on);
+      btns[b].setAttribute('aria-pressed', String(on));
+    }
   }
 
   // ── Canvas ────────────────────────────────────────────────────────────────
@@ -398,22 +721,21 @@
     ctx.fillRect(0, 0, geom.cssW, geom.cssH);
   }
 
-  function drawEmpty(ctx, geom, palette) {
+  function drawEmpty(ctx, geom, palette, text) {
     ctx.save();
     ctx.fillStyle = palette.text;
     ctx.font = '11px system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(EMPTY_TEXT, geom.left + geom.width / 2, geom.cssH / 2);
+    ctx.fillText(text || EMPTY_TEXT, geom.left + geom.width / 2, geom.cssH / 2);
     ctx.restore();
   }
 
-  function xAt(geom, samples, i) {
-    var n = samples.length;
-    if (n <= 1) return geom.left + geom.width / 2;
-    var tMin = samples[0].timestamp;
-    var tSpan = samples[n - 1].timestamp - tMin || 1;
-    return geom.left + ((samples[i].timestamp - tMin) / tSpan) * geom.width;
+  /** x for a timestamp on the domain; a zero-width domain centres. */
+  function xAt(geom, domain, ts) {
+    var span = domain ? domain.end - domain.start : 0;
+    if (!(span > 0)) return geom.left + geom.width / 2;
+    return geom.left + ((ts - domain.start) / span) * geom.width;
   }
 
   /**
@@ -422,7 +744,7 @@
    * Every series in a panel shares `max`, so segment heights are comparable —
    * the defect in the previous chart was scaling each series independently.
    */
-  function drawPanel(ctx, samples, geom, palette, panel, series, max, title) {
+  function drawPanel(ctx, samples, segments, carries, domain, geom, palette, panel, series, max, title) {
     var n = samples.length;
     var i, j;
 
@@ -475,49 +797,83 @@
         tops[j] = base[j] + v;
       }
       if (hasArea) {
-        ctx.save();
-        if (n === 1) {
-          // A single observation has no width, so the area path collapses to a
-          // zero-width sliver and fills nothing — the panel renders as bare
-          // axes while the legend below shows real numbers, which reads as
-          // "no data" when the data is in fact known. Every fresh deploy and
-          // every restart hits this for the first sampling interval, so draw
-          // the lone sample as a centred bar instead.
-          var cx = xAt(geom, samples, 0);
-          var halfW = Math.min(28, geom.width / 6);
-          ctx.fillStyle = s.color;
-          ctx.fillRect(cx - halfW, yFor(tops[0]), halfW * 2, yFor(base[0]) - yFor(tops[0]));
-          if (i < series.length - 1) {
-            ctx.strokeStyle = palette.bg;
-            ctx.lineWidth = SEGMENT_GAP;
+        // One closed area per segment: the band stops at the last observation
+        // before a gap and resumes at the first after it, never bridging the
+        // interval in between (#770).
+        for (var g = 0; g < segments.length; g++) {
+          var from = segments[g].from;
+          var to = segments[g].to;
+          ctx.save();
+          if (from === to) {
+            // A single observation has no width, so the area path collapses to
+            // a zero-width sliver and fills nothing — the panel renders as bare
+            // axes while the legend shows real numbers, which reads as "no
+            // data" when the data is in fact known. Every fresh deploy and
+            // every restart hits this for the first sampling interval, so draw
+            // the lone sample as a bar instead: wide when it is the whole
+            // chart, a narrow tick when it is one island between gaps (a wide
+            // bar there would claim coverage it does not have).
+            var halfW = n === 1 ? Math.min(28, geom.width / 6) : 1.5;
+            // Kept inside the plot when the lone sample sits at a window edge.
+            var cx = Math.min(geom.left + geom.width - halfW,
+              Math.max(geom.left + halfW, xAt(geom, domain, samples[from].timestamp)));
+            ctx.fillStyle = s.color;
+            ctx.fillRect(cx - halfW, yFor(tops[from]), halfW * 2, yFor(base[from]) - yFor(tops[from]));
+            if (i < series.length - 1) {
+              ctx.strokeStyle = palette.bg;
+              ctx.lineWidth = SEGMENT_GAP;
+              ctx.beginPath();
+              ctx.moveTo(cx - halfW, yFor(tops[from]));
+              ctx.lineTo(cx + halfW, yFor(tops[from]));
+              ctx.stroke();
+            }
+          } else {
             ctx.beginPath();
-            ctx.moveTo(cx - halfW, yFor(tops[0]));
-            ctx.lineTo(cx + halfW, yFor(tops[0]));
-            ctx.stroke();
-          }
-        } else {
-          ctx.beginPath();
-          ctx.moveTo(xAt(geom, samples, 0), yFor(tops[0]));
-          for (j = 1; j < n; j++) ctx.lineTo(xAt(geom, samples, j), yFor(tops[j]));
-          for (j = n - 1; j >= 0; j--) ctx.lineTo(xAt(geom, samples, j), yFor(base[j]));
-          ctx.closePath();
-          ctx.fillStyle = s.color;
-          ctx.fill();
+            ctx.moveTo(xAt(geom, domain, samples[from].timestamp), yFor(tops[from]));
+            for (j = from + 1; j <= to; j++) ctx.lineTo(xAt(geom, domain, samples[j].timestamp), yFor(tops[j]));
+            for (j = to; j >= from; j--) ctx.lineTo(xAt(geom, domain, samples[j].timestamp), yFor(base[j]));
+            ctx.closePath();
+            ctx.fillStyle = s.color;
+            ctx.fill();
 
-          // 2px surface gap along the band's upper edge. Drawn in the surface
-          // colour rather than by insetting the fill so the separation survives
-          // bands that are only a pixel or two tall.
+            // 2px surface gap along the band's upper edge. Drawn in the surface
+            // colour rather than by insetting the fill so the separation
+            // survives bands that are only a pixel or two tall.
+            if (i < series.length - 1) {
+              ctx.beginPath();
+              ctx.moveTo(xAt(geom, domain, samples[from].timestamp), yFor(tops[from]));
+              for (j = from + 1; j <= to; j++) ctx.lineTo(xAt(geom, domain, samples[j].timestamp), yFor(tops[j]));
+              ctx.strokeStyle = palette.bg;
+              ctx.lineWidth = SEGMENT_GAP;
+              ctx.lineJoin = 'round';
+              ctx.stroke();
+            }
+          }
+          ctx.restore();
+        }
+
+        // Carried spans (#849): the held observation's band, flat from that
+        // observation to the next one (or now), in the series' lighter tint.
+        // A step, not a slope, so no value between two observations is drawn.
+        for (var c = 0; c < carries.length; c++) {
+          var k = carries[c].from;
+          if (!(tops[k] > base[k])) continue;
+          var x0 = Math.max(geom.left, xAt(geom, domain, carries[c].start));
+          var x1 = Math.min(geom.left + geom.width, xAt(geom, domain, carries[c].end));
+          if (!(x1 > x0)) continue;
+          ctx.save();
+          ctx.fillStyle = s.carried;
+          ctx.fillRect(x0, yFor(tops[k]), x1 - x0, yFor(base[k]) - yFor(tops[k]));
           if (i < series.length - 1) {
-            ctx.beginPath();
-            ctx.moveTo(xAt(geom, samples, 0), yFor(tops[0]));
-            for (j = 1; j < n; j++) ctx.lineTo(xAt(geom, samples, j), yFor(tops[j]));
             ctx.strokeStyle = palette.bg;
             ctx.lineWidth = SEGMENT_GAP;
-            ctx.lineJoin = 'round';
+            ctx.beginPath();
+            ctx.moveTo(x0, yFor(tops[k]));
+            ctx.lineTo(x1, yFor(tops[k]));
             ctx.stroke();
           }
+          ctx.restore();
         }
-        ctx.restore();
       }
       for (j = 0; j < n; j++) base[j] = tops[j];
     }
@@ -533,9 +889,14 @@
     ctx.restore();
   }
 
-  function drawXAxis(ctx, samples, geom, palette) {
-    var n = samples.length;
-    if (n < 2) return;
+  /**
+   * Labels the domain ends and its time midpoint — not the middle SAMPLE,
+   * which sits wherever observations happen to cluster.
+   */
+  function drawXAxis(ctx, domain, geom, palette) {
+    if (!domain) return;
+    var span = domain.end - domain.start;
+    if (!(span > 0)) return;
     var bottom = geom.panels[1].bottom;
     ctx.save();
     ctx.fillStyle = palette.text;
@@ -543,23 +904,22 @@
     ctx.textBaseline = 'top';
 
     ctx.textAlign = 'left';
-    ctx.fillText(formatDate(samples[0].timestamp), geom.left, bottom + 4);
+    ctx.fillText(formatTick(domain.start, span), geom.left, bottom + 4);
 
     ctx.textAlign = 'right';
-    ctx.fillText(formatDate(samples[n - 1].timestamp), geom.left + geom.width, bottom + 4);
+    ctx.fillText(formatTick(domain.end, span), geom.left + geom.width, bottom + 4);
 
     if (geom.width > 200) {
       ctx.textAlign = 'center';
-      var mid = samples[Math.floor(n / 2)];
-      ctx.fillText(formatDate(mid.timestamp), geom.left + geom.width / 2, bottom + 4);
+      ctx.fillText(formatTick(domain.start + span / 2, span), geom.left + geom.width / 2, bottom + 4);
     }
     ctx.restore();
   }
 
-  function drawCursor(ctx, samples, geom, palette, hoverIndex) {
+  function drawCursor(ctx, samples, domain, geom, palette, hoverIndex) {
     if (hoverIndex === null || hoverIndex === undefined) return;
     if (hoverIndex < 0 || hoverIndex >= samples.length) return;
-    var hx = Math.round(xAt(geom, samples, hoverIndex)) + 0.5;
+    var hx = Math.round(xAt(geom, domain, samples[hoverIndex].timestamp)) + 0.5;
     ctx.save();
     ctx.strokeStyle = palette.ink;
     ctx.lineWidth = 1;
@@ -601,27 +961,65 @@
     drawBackground(ctx, geom, palette);
 
     var samples = state.samples;
-    if (!samples.length) { drawEmpty(ctx, geom, palette); return; }
+    var domain = state.domain;
+    if (!samples.length) {
+      drawEmpty(ctx, geom, palette, emptyText(state.range));
+      drawXAxis(ctx, domain, geom, palette);
+      return;
+    }
 
     var maxes = computeMaxes(samples);
-    drawPanel(ctx, samples, geom, palette, geom.panels[0], COVERAGE_SERIES, maxes.index, 'index composition');
-    drawPanel(ctx, samples, geom, palette, geom.panels[1], SIGNAL_SERIES, maxes.signal, 'signals by type');
-    drawXAxis(ctx, samples, geom, palette);
-    drawCursor(ctx, samples, geom, palette, hoverIndex);
+    var carries = state.carries || [];
+    drawPanel(ctx, samples, state.segments, carries, domain, geom, palette, geom.panels[0], COVERAGE_SERIES, maxes.index, 'index composition');
+    drawPanel(ctx, samples, state.segments, carries, domain, geom, palette, geom.panels[1], SIGNAL_SERIES, maxes.signal, 'signals by type');
+    drawXAxis(ctx, domain, geom, palette);
+    drawCursor(ctx, samples, domain, geom, palette, hoverIndex);
   }
 
+  /**
+   * What the pointer is over: `{ carry }` inside a carried span, `{ gap }`
+   * inside a missing-observation interval nothing is carried across (before
+   * the first observation, past now), else `{ index }` of the nearest
+   * observation. Inside a gap the nearest observation can be hours away, and
+   * presenting it as a reading would pass an old value off as a measurement at
+   * the pointer's time (#770); a carried span names the observation it holds
+   * instead (#849). Within half an expected interval of a gap's bounding
+   * observation, that observation wins so the edges stay hoverable.
+   */
+  function hitFromEvent(canvas, state, event) {
+    var at = indexFromEvent(canvas, state, event);
+    if (at === null) return null;
+    var ts = at.ts;
+    var gaps = state.gaps || [];
+    var carries = state.carries || [];
+    var slack = (state.gapThreshold || GAP_MIN_MS) / (2 * GAP_CADENCE_FACTOR);
+    for (var g = 0; g < gaps.length; g++) {
+      // Slack keeps an observation at a gap's edge hoverable. A window edge is
+      // not an observation, so a leading or trailing gap reaches it.
+      var edge = gaps[g].edge;
+      var afterStart = edge === 'start' || edge === 'all' ? ts >= gaps[g].start : ts > gaps[g].start + slack;
+      var beforeEnd = edge === 'end' || edge === 'all' ? ts <= gaps[g].end : ts < gaps[g].end - slack;
+      if (!(afterStart && beforeEnd)) continue;
+      for (var c = 0; c < carries.length; c++) {
+        if (carries[c].gap === gaps[g] && ts <= carries[c].end) return { carry: carries[c] };
+      }
+      return { gap: gaps[g] };
+    }
+    return { index: at.idx };
+  }
+
+  /** `{ idx, ts }`: nearest observation, and the time under the pointer. */
   function indexFromEvent(canvas, state, event) {
     var geom = state.geom;
     var samples = state.samples;
     if (!geom || !samples.length) return null;
     var rect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
     var x = rect ? (event.clientX - rect.left) : 0;
-    var tMin = samples[0].timestamp;
-    var tMax = samples[samples.length - 1].timestamp;
-    var tSpan = tMax - tMin || 1;
+    var domain = state.domain || { start: samples[0].timestamp, end: samples[samples.length - 1].timestamp };
+    var tSpan = domain.end - domain.start || 1;
     var ratio = (x - geom.left) / geom.width;
     if (!isFinite(ratio)) return null;
-    var targetTs = tMin + ratio * tSpan;
+    var targetTs = domain.start + ratio * tSpan;
 
     var lo = 0, hi = samples.length - 1;
     while (lo < hi) {
@@ -629,12 +1027,21 @@
       if (samples[mid].timestamp < targetTs) lo = mid + 1; else hi = mid;
     }
     if (lo > 0 && Math.abs(samples[lo - 1].timestamp - targetTs) < Math.abs(samples[lo].timestamp - targetTs)) lo--;
-    return lo;
+    return { idx: lo, ts: targetTs };
   }
 
   function readoutText(pt) {
-    return formatDateTime(pt.timestamp) +
-      ' — index ' + num(pt.indexCount) +
+    return formatDateTime(pt.timestamp) + ' — ' + readoutValues(pt);
+  }
+
+  /** A carried span: the held values, led by where they were observed. */
+  function carriedReadout(carry, samples) {
+    var source = samples[carry.from];
+    return carriedText(carry, source) + ' — ' + readoutValues(source);
+  }
+
+  function readoutValues(pt) {
+    return 'index ' + num(pt.indexCount) +
       ' · never used ' + num(pt.neverUsed) +
       ' · retrieved ' + num(pt.retrievedOnly) +
       ' · signalled ' + num(pt.signalCount) +
@@ -644,27 +1051,75 @@
       ', outdated ' + num(pt.sigOutdated) + ')';
   }
 
-  function summaryText(samples) {
-    if (!samples.length) return EMPTY_TEXT;
+  function emptyText(range) {
+    return range && typeof range.days === 'number' ? 'No observations in the selected window' : EMPTY_TEXT;
+  }
+
+  /**
+   * Summary for the readout and the canvas aria-label. With a requested
+   * window the span is that window (time of day included for short ones), so
+   * a screen-reader user hears the same range a sighted user sees on the axis.
+   */
+  function summaryText(samples, domain, range, gaps, threshold) {
+    if (!samples.length) return emptyText(range);
     var last = samples[samples.length - 1];
-    var span = samples.length > 1
-      ? formatDate(samples[0].timestamp) + '–' + formatDate(last.timestamp)
-      : formatDate(last.timestamp);
-    return samples.length + ' samples (' + span + ') — index ' + num(last.indexCount) +
+    var span;
+    if (range && domain && domain.end > domain.start) {
+      var w = domain.end - domain.start;
+      span = formatTick(domain.start, w) + '–' + formatTick(domain.end, w);
+    } else {
+      span = samples.length > 1
+        ? formatDate(samples[0].timestamp) + '–' + formatDate(last.timestamp)
+        : formatDate(last.timestamp);
+    }
+    var text = samples.length + ' samples (' + span + ') — index ' + num(last.indexCount) +
       ', signalled ' + num(last.signalCount);
+    var notes = coverageNotes(samples, range, gaps, domain, threshold);
+    return notes.length ? text + '. ' + notes.join('. ') : text;
+  }
+
+  /** How the plotted points relate to what was stored for the window. */
+  function coverageNotes(samples, range, gaps, domain, threshold) {
+    var notes = gapNotes(gaps || [], domain, threshold || GAP_MIN_MS);
+    var win = range && range.window;
+    if (!win) return notes;
+    var observed = num(win.observedCount);
+    if (num(win.bucketMs) > 0 && observed > samples.length) {
+      notes.push('downsampled from ' + observed + ' observations (latest per ' + formatDuration(win.bucketMs) + ')');
+    }
+    if (range.days === 0) {
+      var retention = num(win.retentionDays);
+      notes.push(typeof win.oldestRetained === 'number'
+        ? 'all retained history since ' + formatDate(win.oldestRetained) + (retention ? ' (' + retention + '-day retention)' : '')
+        : 'no retained history');
+    }
+    if (win.source === 'memory') {
+      notes.push('durable history unavailable; showing this process only');
+    }
+    return notes;
   }
 
   function ensureListeners(canvas, state) {
     if (state.listenersBound) return;
     state.listenersBound = true;
     canvas.addEventListener('mousemove', function (event) {
-      var idx = indexFromEvent(canvas, state, event);
-      if (idx === null) return;
-      updateReadout(state.meta, readoutText(state.samples[idx]));
-      paint(canvas, state, idx);
+      var hit = hitFromEvent(canvas, state, event);
+      if (hit === null) return;
+      if (hit.carry) {
+        updateReadout(state.meta, carriedReadout(hit.carry, state.samples));
+        paint(canvas, state, null);
+        return;
+      }
+      if (hit.gap) {
+        updateReadout(state.meta, gapText(hit.gap));
+        paint(canvas, state, null);
+        return;
+      }
+      updateReadout(state.meta, readoutText(state.samples[hit.index]));
+      paint(canvas, state, hit.index);
     });
     canvas.addEventListener('mouseleave', function () {
-      updateReadout(state.meta, summaryText(state.samples));
+      updateReadout(state.meta, summaryText(state.samples, state.domain, state.range, state.gaps, state.gapThreshold));
       paint(canvas, state, null);
     });
   }
@@ -680,20 +1135,33 @@
     });
   }
 
-  window.renderCatalogChart = function renderCatalogChart(canvas, catalogHistory) {
+  /**
+   * @param range optional { days, since, until, window } describing the
+   *   requested window; without it the axis spans the samples (legacy).
+   */
+  window.renderCatalogChart = function renderCatalogChart(canvas, catalogHistory, range) {
     if (!canvas || typeof canvas.getContext !== 'function') return;
 
     var samples = normalize(Array.isArray(catalogHistory) ? catalogHistory : []);
     var state = getState(canvas);
     state.samples = samples;
+    state.range = range || null;
+    state.domain = resolveDomain(samples, state.range);
+    state.gapThreshold = gapThreshold(state.range);
+    state.gaps = findGaps(samples, state.domain, state.range, state.gapThreshold);
+    state.segments = findSegments(samples, state.gapThreshold);
+    state.carries = findCarries(samples, state.gaps, Date.now());
     state.palette = resolvePalette();
     state.meta = ensureMeta(canvas);
 
+    var summary = summaryText(samples, state.domain, state.range, state.gaps, state.gapThreshold);
     canvas.setAttribute('role', 'img');
-    canvas.setAttribute('aria-label', summaryText(samples));
-    updateLegend(state.meta, samples);
-    updateTable(state.meta, samples);
-    updateReadout(state.meta, summaryText(samples));
+    canvas.setAttribute('aria-label', summary);
+    syncWindowButtons(state.meta, state.range);
+    updateCoverage(state.meta, coverageNotes(samples, state.range, state.gaps, state.domain, state.gapThreshold));
+    updateLegend(state.meta, samples, state.carries);
+    updateTable(state.meta, samples, state.gaps, state.carries);
+    updateReadout(state.meta, summary);
 
     ensureListeners(canvas, state);
     ensureResizeBinding();
@@ -701,6 +1169,10 @@
     window.__catalogChartInstance = {
       canvas: canvas,
       sampleCount: samples.length,
+      domain: state.domain,
+      gaps: state.gaps,
+      segments: state.segments,
+      carries: state.carries,
       destroy: function () {
         state.samples = [];
         if (window.__catalogChartInstance && window.__catalogChartInstance.canvas === canvas) {

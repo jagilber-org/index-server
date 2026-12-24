@@ -27,10 +27,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
 
-      - name: Use Node.js 22
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+      - name: Use Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
-          node-version: 22
+          node-version: 24
           cache: 'npm'
 
       - name: Install dependencies
@@ -42,32 +42,32 @@ jobs:
       # --- Generate self-signed TLS certificate ---
       - name: Generate TLS certificate
         run: |
-          mkdir -p $CERT_DIR
+          mkdir -p "$CERT_DIR"
           openssl req -x509 -newkey rsa:2048 \
-            -keyout $CERT_DIR/key.pem \
-            -out $CERT_DIR/cert.pem \
+            -keyout "$CERT_DIR/key.pem" \
+            -out "$CERT_DIR/cert.pem" \
             -days 1 -nodes \
             -subj "/CN=localhost/O=CI-Security-Test" \
             -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
           echo "Certificate generated:"
-          openssl x509 -in $CERT_DIR/cert.pem -noout -subject -dates
+          openssl x509 -in "$CERT_DIR/cert.pem" -noout -subject -dates
 
       # --- Start dashboard with TLS ---
       - name: Start HTTPS dashboard server
         run: |
           export INDEX_SERVER_DASHBOARD=1
-          export INDEX_SERVER_DASHBOARD_PORT=$DASHBOARD_PORT
+          export INDEX_SERVER_DASHBOARD_PORT="$DASHBOARD_PORT"
           export INDEX_SERVER_DASHBOARD_HOST=127.0.0.1
           export INDEX_SERVER_DASHBOARD_TLS=1
-          export INDEX_SERVER_DASHBOARD_TLS_CERT=$CERT_DIR/cert.pem
-          export INDEX_SERVER_DASHBOARD_TLS_KEY=$CERT_DIR/key.pem
+          export INDEX_SERVER_DASHBOARD_TLS_CERT="$CERT_DIR/cert.pem"
+          export INDEX_SERVER_DASHBOARD_TLS_KEY="$CERT_DIR/key.pem"
           mkdir -p logs
           sleep infinity | node dist/server/index-server.js > logs/server-stdout.log 2> logs/server-stderr.log &
-          echo "SERVER_PID=$!" >> $GITHUB_ENV
+          echo "SERVER_PID=$!" >> "$GITHUB_ENV"
 
           # Wait for HTTPS server
           for i in $(seq 1 30); do
-            if curl -skf https://127.0.0.1:$DASHBOARD_PORT/health > /dev/null 2>&1; then
+            if curl -skf "https://127.0.0.1:$DASHBOARD_PORT/health" > /dev/null 2>&1; then
               echo "HTTPS server ready on port $DASHBOARD_PORT"
               break
             fi
@@ -75,14 +75,14 @@ jobs:
             sleep 1
           done
 
-          curl -skf https://127.0.0.1:$DASHBOARD_PORT/health || {
+          curl -skf "https://127.0.0.1:$DASHBOARD_PORT/health" || {
             echo "::error::HTTPS server failed to start within 30 seconds"
             exit 1
           }
 
       # --- Security header validation (HTTPS) ---
       - name: Validate security headers (HTTPS)
-        run: node scripts/governance/validate-security-headers.mjs https://127.0.0.1:$DASHBOARD_PORT
+        run: node scripts/governance/validate-security-headers.mjs "https://127.0.0.1:$DASHBOARD_PORT"
 
       # --- TLS cipher analysis ---
       - name: Install testssl.sh
@@ -94,7 +94,7 @@ jobs:
           /tmp/testssl/testssl.sh --quiet --color 0 \
             --protocols --ciphers --headers \
             --jsonfile /tmp/testssl-results.json \
-            127.0.0.1:$DASHBOARD_PORT || true
+            "127.0.0.1:$DASHBOARD_PORT" || true
           echo "--- TLS Summary ---"
           cat /tmp/testssl-results.json | python3 -c "
           import json, sys
@@ -121,24 +121,24 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq nikto 2>/dev/null || {
             echo "nikto not in apt — using Docker"
-            echo "NIKTO_DOCKER=1" >> $GITHUB_ENV
+            echo "NIKTO_DOCKER=1" >> "$GITHUB_ENV"
           }
 
       - name: nikto scan
         run: |
           if [ "${NIKTO_DOCKER:-}" = "1" ]; then
             docker run --net=host -v /tmp:/tmp frapsoft/nikto \
-              -h https://127.0.0.1:$DASHBOARD_PORT -ssl -nointeractive \
+              -h "https://127.0.0.1:$DASHBOARD_PORT" -ssl -nointeractive \
               -output /tmp/nikto-report.html -Format htm || true
           else
-            nikto -h https://127.0.0.1:$DASHBOARD_PORT -ssl -nointeractive \
+            nikto -h "https://127.0.0.1:$DASHBOARD_PORT" -ssl -nointeractive \
               -output /tmp/nikto-report.html -Format htm || true
           fi
 
       # --- Upload all reports ---
       - name: Upload security reports
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7 # pii-allowlist: pinned action SHA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 # pii-allowlist: pinned action SHA
         with:
           name: security-tier3-reports
           path: |
@@ -149,7 +149,7 @@ jobs:
 
       - name: Upload server logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7 # pii-allowlist: pinned action SHA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 # pii-allowlist: pinned action SHA
         with:
           name: security-tier3-server-logs
           path: |
@@ -164,7 +164,7 @@ jobs:
         if: always()
         run: |
           if [ -n "$SERVER_PID" ]; then
-            kill $SERVER_PID 2>/dev/null || true
+            kill "$SERVER_PID" 2>/dev/null || true
           fi
 
       # --- Auto-create issue on failure ---

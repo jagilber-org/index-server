@@ -3,11 +3,10 @@
  *
  * Coverage:
  *   - archiveEntry invalidates cache + bumps versionToken
- *   - archiveEntry emits embedding evict(id)
  *   - listArchivedEntries / getArchivedEntry do not invalidate
  *   - restoreEntry happy path, default 'reject' collision, 'overwrite' override
- *   - restoreEntry marks embedding stale (NOT evicted)
- *   - purgeEntry hard-removes + emits evict(id)
+ *   - purgeEntry hard-removes
+ *   (embedding coherence on archive/restore/purge: embeddingTextHashKey.seam.spec.ts, #675)
  *   - property-flavoured random sequence preserves invariants
  */
 
@@ -52,7 +51,6 @@ async function freshIndexContext(): Promise<typeof import('../../../services/ind
   mod.getInstructionsDir();
   mod._resetIndexContextStateForTests();
   mod._resetIndexContextProcessLatches();
-  mod.setEmbeddingEvictionHook(null);
   return mod;
 }
 
@@ -62,7 +60,6 @@ describe('IndexContext archive lifecycle (Phase C)', () => {
   });
 
   afterEach(() => {
-    try { ic.setEmbeddingEvictionHook(null); } catch { /* ignore */ }
     try { fs.rmSync(TEST_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
   });
 
@@ -91,30 +88,8 @@ describe('IndexContext archive lifecycle (Phase C)', () => {
       expect(after.versionToken.length).toBeGreaterThan(0);
     });
 
-    it('invokes embedding evict(id) exactly once', () => {
-      ic.writeEntry(makeEntry('gamma'));
-      const calls: { method: 'evict' | 'markStale'; id: string }[] = [];
-      ic.setEmbeddingEvictionHook({
-        evict: (id: string) => calls.push({ method: 'evict', id }),
-        markStale: (id: string) => calls.push({ method: 'markStale', id }),
-      });
-
-      ic.archiveEntry('gamma');
-
-      expect(calls).toEqual([{ method: 'evict', id: 'gamma' }]);
-    });
-
-    it('swallows embedding hook errors (best-effort)', () => {
-      ic.writeEntry(makeEntry('delta'));
-      ic.setEmbeddingEvictionHook({
-        evict: () => { throw new Error('boom'); },
-      });
-      expect(() => ic.archiveEntry('delta')).not.toThrow();
-    });
-
-    it('is a no-op signal when no hook is registered', () => {
+    it('archives without any embedding wiring registered', () => {
       ic.writeEntry(makeEntry('epsilon'));
-      // No hook set.
       expect(() => ic.archiveEntry('epsilon')).not.toThrow();
     });
   });
@@ -202,21 +177,6 @@ describe('IndexContext archive lifecycle (Phase C)', () => {
       expect(restored?.title).toBe('Active version');
       expect(ic.getArchivedEntry('r-3')).toBeNull();
     });
-
-    it('emits markStale(id) — NOT evict(id) — on restore', () => {
-      ic.writeEntry(makeEntry('r-4'));
-      ic.archiveEntry('r-4');
-
-      const calls: { method: 'evict' | 'markStale'; id: string }[] = [];
-      ic.setEmbeddingEvictionHook({
-        evict: (id: string) => calls.push({ method: 'evict', id }),
-        markStale: (id: string) => calls.push({ method: 'markStale', id }),
-      });
-
-      ic.restoreEntry('r-4');
-
-      expect(calls).toEqual([{ method: 'markStale', id: 'r-4' }]);
-    });
   });
 
   describe('purgeEntry', () => {
@@ -233,23 +193,6 @@ describe('IndexContext archive lifecycle (Phase C)', () => {
 
     it('is a no-op for an unknown id', () => {
       expect(() => ic.purgeEntry('does-not-exist')).not.toThrow();
-    });
-
-    it('emits embedding evict(id) on purge', () => {
-      ic.writeEntry(makeEntry('p-2'));
-      ic.archiveEntry('p-2');
-
-      const calls: { method: 'evict' | 'markStale'; id: string }[] = [];
-      ic.setEmbeddingEvictionHook({
-        evict: (id: string) => calls.push({ method: 'evict', id }),
-        markStale: (id: string) => calls.push({ method: 'markStale', id }),
-      });
-
-      ic.purgeEntry('p-2');
-
-      // archive happened before hook was registered, so only the purge should
-      // surface in calls — and it must be an evict, never a markStale.
-      expect(calls).toEqual([{ method: 'evict', id: 'p-2' }]);
     });
   });
 

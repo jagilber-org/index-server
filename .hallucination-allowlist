@@ -16,3 +16,14 @@
 #   dependency:my-internal-package
 #   import:src/utils/internal-helper
 #   test:tests/smoke/*.test.js
+
+# #867 F003: first scan with real files. These module paths have five or more
+# name segments, which the phantom-import heuristic treats as suspicious. Each
+# is a real subpath of a declared dependency (package.json "dependencies").
+# @modelcontextprotocol/sdk client entry points, used by test helpers that
+# drive the server over stdio:
+import:@modelcontextprotocol/sdk/client/index.js
+import:@modelcontextprotocol/sdk/client/stdio.js
+# ajv ships the JSON Schema draft-07 meta-schema at this path; the loaders and
+# schema specs register it so draft-07 schemas validate:
+import:ajv/dist/refs/json-schema-draft-07.json

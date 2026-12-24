@@ -12,9 +12,11 @@ import { MetricsSnapshot, getMetricsCollector } from './MetricsCollector.js';
 import { SessionPersistenceManager } from './SessionPersistenceManager';
 import { PersistedWebSocketConnection } from '../../models/SessionPersistence';
 import { getRuntimeConfig } from '../../config/runtimeConfig.js';
-import { logInfo, logError, logWarn } from '../../services/logger.js';
+import { log, logInfo, logError } from '../../services/logger.js';
 import { isLoopbackHost, constantTimeKeyMatch } from './routes/adminAuth.js';
+import { evaluateWebSocketOrigin } from './middleware/requestOriginGuard.js';
 import type { SeverityLevel } from '../types/severity.js';
+import { parseWsClientMessage, WS_INVALID_MESSAGE, WS_MAX_PAYLOAD_BYTES, type WsClientMessage } from './wsInboundSchema.js';
 
 export interface DashboardMessage {
   type: string;
@@ -144,7 +146,18 @@ export class WebSocketManager {
     this.wss = new WebSocketServer({
       server,
       path: this.options.path,
+      // #867 F013: the ws default is 100 MiB. Clients send small JSON control
+      // messages only; a larger frame closes the socket with 1009.
+      maxPayload: WS_MAX_PAYLOAD_BYTES,
       verifyClient: (info: { origin: string; secure: boolean; req: IncomingMessage }, callback: (result: boolean, code?: number, message?: string) => void) => {
+        // #672: refuse DNS-rebound Hosts and cross-site Origins before auth.
+        // Browsers apply no CORS to WebSockets, and a browser is a loopback
+        // socket, so the loopback check below cannot tell a hostile page apart.
+        const originVerdict = evaluateWebSocketOrigin(info.req.headers);
+        if (!originVerdict.ok) {
+          callback(false, 403, originVerdict.message);
+          return;
+        }
         const adminKey = getRuntimeConfig().dashboard.http.adminApiKey;
         if (!adminKey) {
           const addr = info.req.socket.remoteAddress || '';
@@ -307,11 +320,28 @@ export class WebSocketManager {
         // Update activity timestamp
         ws.lastActivity = Date.now();
 
-        const message = JSON.parse(data.toString());
-        this.handleClientMessage(ws, message);
+        let raw: unknown;
+        try {
+          raw = JSON.parse(data.toString());
+        } catch (error) {
+          logError('[WebSocketManager] Invalid message format', error);
+          this.sendError(ws, WS_INVALID_MESSAGE);
+          return;
+        }
+        // #867 F013: validate the parsed frame at runtime; the handler's
+        // parameter type is a compile-time claim only.
+        const parsed = parseWsClientMessage(raw);
+        if (!parsed.ok) {
+          // log('WARN') without detail: a rejected frame is client input, not a
+          // server fault, so it should not carry a call-site stack.
+          log('WARN', `[WebSocketManager] Rejected client message: ${parsed.error}`);
+          this.sendError(ws, parsed.error);
+          return;
+        }
+        this.handleClientMessage(ws, parsed.message);
       } catch (error) {
-        logError('[WebSocketManager] Invalid message format', error);
-        this.sendError(ws, 'Invalid message format');
+        logError('[WebSocketManager] Message handling error', error);
+        this.sendError(ws, 'Message handling error');
       }
     });
 
@@ -371,7 +401,7 @@ export class WebSocketManager {
   this.broadcastMetricsSnapshot();
   }
 
-  private handleClientMessage(client: ExtendedWebSocket, message: { type: string; data?: unknown }): void {
+  private handleClientMessage(client: ExtendedWebSocket, message: WsClientMessage): void {
     try {
       switch (message.type) {
         case 'ping':
@@ -384,7 +414,7 @@ export class WebSocketManager {
 
         case 'subscribe': {
           // Future: Handle subscription to specific events
-          const events = (message.data as { events?: string[] })?.events || ['all'];
+          const events = message.data?.events ?? ['all'];
           this.sendToClient(client, {
             type: 'subscribed',
             timestamp: Date.now(),
@@ -397,9 +427,11 @@ export class WebSocketManager {
           this.sendCurrentMetrics(client);
           break;
 
-        default:
-          logWarn('[WebSocketManager] Unknown message type', message.type);
-          this.sendError(client, `Unknown message type: ${message.type}`);
+        default: {
+          // Unreachable: parseWsClientMessage admits only the cases above.
+          const unhandled: never = message;
+          this.sendError(client, `Unknown message type: ${(unhandled as { type: string }).type}`);
+        }
       }
     } catch (error) {
       logError('[WebSocketManager] Message handling error', error);

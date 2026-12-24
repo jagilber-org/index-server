@@ -248,7 +248,8 @@ export function createHttpRpcClient(dashUrl: string, label: string): HttpRpcClie
 		try {
 			const resp = await fetch(`${dashUrl}/api/tools/${name}`, {
 				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
+				// X-Index-Server: CSRF proof for non-browser clients (#672).
+				headers: { 'Content-Type': 'application/json', 'X-Index-Server': '1' },
 				body: JSON.stringify(args),
 				signal: AbortSignal.timeout(15_000),
 			});

@@ -77,12 +77,22 @@ describe('createEmbeddingStore', () => {
     store.close();
   });
 
-  it('falls back to JsonEmbeddingStore when sqlite-vec is unavailable', () => {
-    // sqlite-vec won't be installed in test env, so it should fall back
-    const store = createEmbeddingStore('sqlite', path.join(tmpDir, 'embeddings.json'));
-    expect(store).toBeDefined();
-    expect(store.load).toBeTypeOf('function');
-    store.close();
+  it('falls back to JsonEmbeddingStore when sqlite-vec is unavailable', async () => {
+    // #853: sqlite-vec is installed, and this row used to pass only because the
+    // factory's lazy require never resolved under vitest. Make the extension
+    // missing on purpose, as sqlite-vec reports it when its platform package is absent.
+    vi.resetModules();
+    vi.doMock('sqlite-vec', () => ({
+      getLoadablePath: () => { throw new Error('Loadble extension for sqlite-vec not found.'); },
+    }));
+    try {
+      const { createEmbeddingStore: create } = await import('../../../services/storage/factory.js');
+      const store = create('sqlite', path.join(tmpDir, 'embeddings.db'));
+      expect(store.constructor.name).toBe('JsonEmbeddingStore');
+      store.close();
+    } finally {
+      vi.doUnmock('sqlite-vec');
+    }
   });
 
   it('returns JsonEmbeddingStore immediately when sqliteVecEnabled is explicitly false', async () => {
@@ -98,9 +108,8 @@ describe('createEmbeddingStore', () => {
     }));
     const { createEmbeddingStore: createStoreDisabled } = await import('../../../services/storage/factory.js');
     const store = createStoreDisabled('sqlite', path.join(tmpDir, 'embeddings.json'));
-    expect(store).toBeDefined();
     // When sqliteVecEnabled=false the factory skips sqlite-vec entirely and goes straight to JSON
-    expect(store.load).toBeTypeOf('function');
+    expect(store.constructor.name).toBe('JsonEmbeddingStore');
     expect(store.load()).toBeNull(); // JsonEmbeddingStore returns null for missing file
     store.close();
   });

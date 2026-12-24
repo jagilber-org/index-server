@@ -5,6 +5,7 @@ import { logAudit } from '../auditLog';
 import { attemptManifestUpdate } from '../manifestManager';
 import { incrementCounter } from '../features';
 import { guard, bumpVersion, createChangeLogEntry, normalizeInputCategories } from './instructions.shared';
+import { casRevisionFor, checkExpectedRevision, parseExpectedRevision, revisionConflictFromError, revisionFailureFromError } from './revisionPrecondition';
 
 registerHandler('index_governanceHash', () => {
   const reloadFailures: string[] = [];
@@ -56,7 +57,7 @@ registerHandler('index_governanceHash', () => {
   return { count: projections.length, governanceHash, items: projections };
 });
 
-registerHandler('index_governanceUpdate', guard('index_governanceUpdate', (p: { id: string; owner?: string; status?: string; lastReviewedAt?: string; nextReviewDue?: string; riskScore?: number; priority?: number; priorityTier?: string; requirement?: string; categories?: string[]; bump?: 'patch' | 'minor' | 'major' | 'none' }) => {
+registerHandler('index_governanceUpdate', guard('index_governanceUpdate', (p: { id: string; owner?: string; status?: string; lastReviewedAt?: string; nextReviewDue?: string; riskScore?: number; priority?: number; priorityTier?: string; requirement?: string; categories?: string[]; bump?: 'patch' | 'minor' | 'major' | 'none'; expectedRevision?: number }) => {
   const id = p.id;
   const st = ensureLoaded();
   const existing = st.byId.get(id);
@@ -74,6 +75,11 @@ registerHandler('index_governanceUpdate', guard('index_governanceUpdate', (p: { 
     logAudit('governanceUpdate', id, { changed: false, error, provided });
     return { id, error, provided };
   };
+  // #682: compare-and-swap on contentRevision; implicit (the revision read here) when not supplied.
+  const expected = parseExpectedRevision(p.expectedRevision);
+  if (expected.invalid) return reject('invalid expectedRevision', p.expectedRevision);
+  const revisionConflict = checkExpectedRevision('governanceUpdate', existing, expected.value);
+  if (revisionConflict) return revisionConflict;
   if (p.owner && p.owner !== record.owner) { record.owner = p.owner; changed = true; }
   if (p.status) {
     const allowed: readonly InstructionEntry['status'][] = STATUSES;
@@ -116,7 +122,10 @@ registerHandler('index_governanceUpdate', guard('index_governanceUpdate', (p: { 
   }
   if (!changed) return { id, changed: false };
   record.updatedAt = now;
-  try { writeEntry(record); } catch (err) {
+  let contentRevision: number;
+  try { ({ contentRevision } = writeEntry(record, { expectedRevision: casRevisionFor(existing, expected.value), mutation: 'governance' })); } catch (err) {
+    const conflict = revisionFailureFromError('governanceUpdate', err) ?? revisionConflictFromError('governanceUpdate', err);
+    if (conflict) return conflict;
     const detail = (err as Error).message || 'unknown';
     const errorType = err instanceof Error ? err.constructor.name : typeof err;
     const stack = err instanceof Error ? err.stack?.slice(0, 500) : undefined;
@@ -126,7 +135,7 @@ registerHandler('index_governanceUpdate', guard('index_governanceUpdate', (p: { 
     return { id, error: 'write-failed', detail: safeDetail, errorType };
   }
   touchIndexVersion(); invalidate(); ensureLoaded();
-  const resp = { id, changed: true, version: record.version, owner: record.owner, status: record.status, lastReviewedAt: record.lastReviewedAt, nextReviewDue: record.nextReviewDue, riskScore: record.riskScore, priority: record.priority, priorityTier: record.priorityTier, requirement: record.requirement, categories: record.categories };
+  const resp = { id, changed: true, version: record.version, contentRevision, owner: record.owner, status: record.status, lastReviewedAt: record.lastReviewedAt, nextReviewDue: record.nextReviewDue, riskScore: record.riskScore, priority: record.priority, priorityTier: record.priorityTier, requirement: record.requirement, categories: record.categories };
   logAudit('governanceUpdate', id, { changed: true, version: record.version, owner: record.owner, status: record.status, lastReviewedAt: record.lastReviewedAt, nextReviewDue: record.nextReviewDue, riskScore: record.riskScore, priority: record.priority, priorityTier: record.priorityTier, requirement: record.requirement, categories: record.categories });
   attemptManifestUpdate();
   return resp;

@@ -13,7 +13,9 @@ import type { InstructionEntry } from '../models/instruction';
 
 // Side-effect: register promote_from_repo handler
 import '../services/handlers.promote';
+import '../services/handlers.integrity';
 import { getHandler } from '../server/registry';
+import { hashBody } from '../services/canonical';
 
 const TMP_BASE = path.join(process.cwd(), 'tmp', `promote-test-${Date.now()}`);
 
@@ -160,7 +162,7 @@ describe('promote_from_repo', () => {
       expect(entry!.body).toBe(constitutionContent);
       expect(entry!.sourceWorkspace).toBe('map-repo');
       expect(entry!.categories).toContain('governance');
-      expect(entry!.categories).toContain('map-repo');
+      expect(entry!.categories, '#701: the repoId is provenance (sourceWorkspace), never a category').not.toContain('map-repo');
     });
 
     it('skips sources with missing files', async () => {
@@ -438,7 +440,7 @@ describe('promote_from_repo', () => {
   });
 
   describe('repoId override', () => {
-    it('uses custom repoId in categories and sourceWorkspace', async () => {
+    it('uses custom repoId as sourceWorkspace, never as a category (#701)', async () => {
       const repoDir = path.join(TMP_BASE, 'repoid-repo');
       ensureDir(repoDir);
 
@@ -455,7 +457,82 @@ describe('promote_from_repo', () => {
       const entry = st.byId.get('test-promote-repoid');
       expect(entry).toBeDefined();
       expect(entry!.sourceWorkspace).toBe('custom-repo-name');
-      expect(entry!.categories).toContain('custom-repo-name');
+      expect(entry!.categories).not.toContain('custom-repo-name');
+    });
+  });
+
+  describe('body hash correctness (#643)', () => {
+    // CRLF + per-line trailing whitespace, but no OUTER whitespace so the
+    // loader's body.trim() is the identity here.
+    const DIRTY = 'first line\r\nsecond line   \nthird line';
+
+    it('stores the canonical BODY hash, not a digest of the source file', async () => {
+      // Guard: without this the assertions below could pass with any rule.
+      expect(sha256(DIRTY)).not.toBe(hashBody(DIRTY));
+
+      const repoDir = path.join(TMP_BASE, 'hash-repo');
+      const filePath = path.join(repoDir, 'instructions', 'promote-dirty-body.json');
+      const fileContents = { ...makeMinimalInstruction('promote-dirty-body'), body: DIRTY };
+      writeJson(filePath, fileContents);
+
+      const result = await callPromote({ repoPath: repoDir });
+      expect(result.promoted).toContain('promote-dirty-body');
+      createdInstructionFiles.push(path.join(getInstructionsDir(), 'promote-dirty-body.json'));
+
+      const st = ensureLoaded();
+      const entry = st.byId.get('promote-dirty-body');
+      expect(entry).toBeDefined();
+
+      // The bug: sourceHash was sha256 of the entire raw JSON file, so it was
+      // neither the body's hash nor even a body-derived value, and every
+      // scan-promoted entry failed integrity_verify from birth.
+      expect(entry!.sourceHash).toBe(hashBody(DIRTY));
+      expect(entry!.sourceHash).not.toBe(sha256(JSON.stringify(fileContents, null, 2)));
+      expect(entry!.sourceHash).not.toBe(sha256(DIRTY));
+    });
+
+    it('promoted entries pass integrity_verify', async () => {
+      const repoDir = path.join(TMP_BASE, 'hash-repo-verify');
+      writeJson(
+        path.join(repoDir, 'instructions', 'promote-verify.json'),
+        { ...makeMinimalInstruction('promote-verify'), body: DIRTY },
+      );
+
+      await callPromote({ repoPath: repoDir });
+      createdInstructionFiles.push(path.join(getInstructionsDir(), 'promote-verify.json'));
+
+      invalidate();
+      ensureLoaded();
+      const verify = getHandler('integrity_verify') as () => Promise<{ issues: { id: string }[] }>;
+      const issues = (await verify()).issues.filter(i => i.id === 'promote-verify');
+      expect(issues).toEqual([]);
+    });
+
+    it('re-promoting an unchanged file skips instead of rewriting', async () => {
+      const repoDir = path.join(TMP_BASE, 'hash-repo-dedup');
+      writeJson(
+        path.join(repoDir, 'instructions', 'promote-dedup.json'),
+        { ...makeMinimalInstruction('promote-dedup'), body: DIRTY },
+      );
+
+      const first = await callPromote({ repoPath: repoDir });
+      expect(first.promoted).toContain('promote-dedup');
+      createdInstructionFiles.push(path.join(getInstructionsDir(), 'promote-dedup.json'));
+
+      // Dedup compared a raw file digest against a canonically-hashed stored
+      // value, so the two sides could never agree and nothing ever skipped.
+      const second = await callPromote({ repoPath: repoDir });
+      expect(second.skipped).toContain('promote-dedup');
+      expect(second.promoted).not.toContain('promote-dedup');
+
+      // FALSIFICATION: a genuine body change must still re-promote, or "skip"
+      // would just mean "never does anything".
+      writeJson(
+        path.join(repoDir, 'instructions', 'promote-dedup.json'),
+        { ...makeMinimalInstruction('promote-dedup'), body: DIRTY + '\nan actual change' },
+      );
+      const third = await callPromote({ repoPath: repoDir });
+      expect(third.promoted).toContain('promote-dedup');
     });
   });
 });

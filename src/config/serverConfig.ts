@@ -8,6 +8,7 @@ import {
   LogLevel,
   toAbsolute,
   toStateAbsolute,
+  refuseProductionPathDuringTestRun,
   numberFromEnv,
   floatFromEnv,
   optionalNumberFromEnv,
@@ -63,6 +64,24 @@ export interface LoggingConfig {
   file?: string;
   rawFileValue?: string;
   sentinelRequested: boolean;
+  /**
+   * Size-based rotation for the server log and the audit log (#689).
+   * Optional so partial config stubs in tests keep compiling; consumers fall
+   * back to {@link DEFAULT_LOG_ROTATION}.
+   */
+  rotation?: { maxBytes: number; maxFiles: number };
+}
+
+/**
+ * Rotation defaults (#689): 50 MiB per file and 5 rotated files, so each log
+ * stays under ~300 MiB on disk (the live state dir had a 394 MB server log).
+ */
+export const DEFAULT_LOG_ROTATION = Object.freeze({ maxBytes: 50 * 1024 * 1024, maxFiles: 5 });
+
+/** INDEX_SERVER_LOG_MAX_BYTES: only an explicit `0` disables rotation; a negative value keeps the default. */
+function logMaxBytesFromEnv(): number {
+  const value = numberFromEnv('INDEX_SERVER_LOG_MAX_BYTES', DEFAULT_LOG_ROTATION.maxBytes);
+  return value < 0 ? DEFAULT_LOG_ROTATION.maxBytes : value;
 }
 
 interface MetricsToolcallConfig {
@@ -149,6 +168,9 @@ function resolveLogFile(): { file?: string; raw?: string; sentinelRequested: boo
   const raw = process.env.INDEX_SERVER_LOG_FILE;
   if(!raw) return { raw: undefined, sentinelRequested: false };
   const normalized = raw.trim().toLowerCase();
+  // An off value turns file logging off. It used to be taken as a file name, so
+  // INDEX_SERVER_LOG_FILE=0 wrote a log file called `0`.
+  if(normalized === '' || ['0','false','no','off'].includes(normalized)) return { raw, sentinelRequested: false };
   const isSentinel = raw === '1' || ['true','yes','on'].includes(normalized);
   if(isSentinel){
     return {
@@ -172,12 +194,18 @@ export function parseLoggingConfig(level: LogLevel): LoggingConfig {
     file: fileInfo.file,
     rawFileValue: fileInfo.raw,
     sentinelRequested: fileInfo.sentinelRequested,
+    rotation: {
+      // 0 disables rotation; negative or non-numeric values fall back to the default.
+      maxBytes: logMaxBytesFromEnv(),
+      maxFiles: Math.max(1, Math.floor(numberFromEnv('INDEX_SERVER_LOG_MAX_FILES', DEFAULT_LOG_ROTATION.maxFiles))),
+    },
   };
 }
 
 export function parseMetricsConfig(): MetricsConfig {
   return {
-    dir: toStateAbsolute(process.env.INDEX_SERVER_METRICS_DIR, DIR.METRICS),
+    // #846: an absolute override bypasses STATE_ROOT, so it is checked on its own.
+    dir: refuseProductionPathDuringTestRun(toStateAbsolute(process.env.INDEX_SERVER_METRICS_DIR, DIR.METRICS), 'INDEX_SERVER_METRICS_DIR'),
     resourceCapacity: numberFromEnv('INDEX_SERVER_RESOURCE_CAPACITY', DEFAULT_THRESHOLDS.RESOURCE_CAPACITY),
     sampleIntervalMs: numberFromEnv('INDEX_SERVER_RESOURCE_SAMPLE_INTERVAL_MS', DEFAULT_THRESHOLDS.RESOURCE_SAMPLE_INTERVAL_MS),
     toolcall: {

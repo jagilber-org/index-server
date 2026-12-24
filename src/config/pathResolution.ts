@@ -34,16 +34,70 @@
  */
 import fs from 'fs';
 import path from 'path';
-import { CWD, toAbsolute, toStateAbsolute } from './configUtils';
+import { CWD, STATE_ROOT, toAbsolute, toStateAbsolute } from './configUtils';
+import { existingCatalogEvidence, userJsonIds, dbUserIds, countOf, entries } from './catalogEvidence';
 import { DIR } from './dirConstants';
 
 /**
- * Absolute instruction catalog directory. `INDEX_SERVER_DIR` when set,
- * otherwise `<cwd>/instructions`.
+ * Absolute instruction catalog directory: `INDEX_SERVER_DIR` when set,
+ * otherwise {@link defaultInstructionsDir}.
  */
 export function resolveInstructionsDir(): string {
-  return toAbsolute(process.env.INDEX_SERVER_DIR, path.join(CWD, DIR.INSTRUCTIONS));
+  const raw = process.env.INDEX_SERVER_DIR;
+  if (raw && raw.trim().length && raw !== 'undefined') return toAbsolute(raw);
+  return defaultInstructionsDir(CWD, STATE_ROOT).dir;
 }
+
+/** The catalog directory and why it is that one, for the startup line. */
+export function describeInstructionsDir(): { dir: string; reason: string; note?: string } {
+  const raw = process.env.INDEX_SERVER_DIR;
+  if (raw && raw.trim().length && raw !== 'undefined') return { dir: toAbsolute(raw), reason: 'INDEX_SERVER_DIR' };
+  return defaultInstructionsDir(CWD, STATE_ROOT);
+}
+
+const defaultDirMemo = new Map<string, { dir: string; reason: string; note?: string }>();
+
+/**
+ * The catalog directory when INDEX_SERVER_DIR is unset (1.50.0, D-S10).
+ *
+ * Up to 1.42.x this was always `<cwd>/instructions`. MCP clients start the
+ * server in whatever folder the user has open, so a new user got an
+ * `instructions/` folder in their repository, and each folder was a separate
+ * catalog. Now:
+ *  - `<cwd>/instructions` holding the user's own entries is still used, so
+ *    nobody's catalog moves; seed files (which 1.42.x wrote on every start)
+ *    and unrelated JSON files do not count (review round 2, F1);
+ *  - otherwise the catalog is `<STATE_ROOT>/instructions`, one per user.
+ * When `<cwd>/instructions` wins while the state-root catalog also holds
+ * entries, `note` says so. It is a note, not a warning (review round 2, N14):
+ * the state-root catalog is another catalog, not entries of this one, and a
+ * user who keeps one catalog per project would otherwise get a WARN on every
+ * start. The startup line logs it as a WARN on the first start of a catalog
+ * (no record yet: the moment a catalog appears where none was used before),
+ * and as INFO after that; health_check carries it as `storage.note`.
+ * Decided once per process; reads only.
+ */
+export function defaultInstructionsDir(cwd: string, stateRoot: string): { dir: string; reason: string; note?: string } {
+  const key = `${cwd}\u0000${stateRoot}`;
+  const hit = defaultDirMemo.get(key);
+  if (hit) return hit;
+  const legacy = path.join(cwd, DIR.INSTRUCTIONS);
+  const stateCatalog = path.join(stateRoot, DIR.INSTRUCTIONS);
+  const evidence = existingCatalogEvidence(legacy);
+  let out: { dir: string; reason: string; note?: string };
+  if (evidence && path.resolve(legacy) !== path.resolve(stateCatalog)) {
+    out = { dir: legacy, reason: `INDEX_SERVER_DIR unset; existing catalog in the working directory (${evidence})` };
+    const there = userJsonIds(stateCatalog).size + countOf(dbUserIds(path.join(stateRoot, DIR.DATA_CATALOGS, 'default', 'index.db')));
+    if (there) out.note = `The catalog in the working directory (${legacy}) is used, but the default catalog ${stateCatalog} also holds ${entries(there)}, which this server does not show. Set INDEX_SERVER_DIR to choose one.`;
+  } else {
+    out = { dir: stateCatalog, reason: 'INDEX_SERVER_DIR unset; no catalog of your own in the working directory, so the catalog lives under the state root' };
+  }
+  defaultDirMemo.set(key, out);
+  return out;
+}
+
+/** Test-only: forget the memoized default catalog directory. */
+export function resetDefaultInstructionsDirCache(): void { defaultDirMemo.clear(); }
 
 /**
  * Canonical filesystem identity of `p`, resolving symlinks, junctions, 8.3 short
@@ -59,7 +113,7 @@ export function resolveInstructionsDir(): string {
  * so walk up to the nearest existing ancestor, canonicalize that, and re-append
  * the non-existent tail. Falls back to the lexical form if nothing resolves.
  */
-function realpathNearest(p: string): string {
+export function realpathNearest(p: string): string {
   let cur = path.resolve(p);
   const tail: string[] = [];
   for (;;) {

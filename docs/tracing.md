@@ -1,6 +1,7 @@
-# Tracing & Diagnostics Guide
+# Logging, Tracing & Diagnostics
 
-Enhanced tracing provides deterministic, low‑overhead insight into Index CRUD, handshake, and test cross‑validation flows. This document describes the unified environment flag matrix and usage patterns introduced in v1.1.0+.
+How Index Server logs, how to turn on tracing for a short investigation, what the process does on
+a crash or a signal, and a triage checklist. Checked against 1.50.0.
 
 ## NDJSON Structured Logging
 
@@ -69,7 +70,7 @@ At TRACE level, use arrow prefixes for call-graph support:
 | Flag | Default | Description |
 |------|---------|-------------|
 | `INDEX_SERVER_LOG_LEVEL` | `info` | Minimum level: `trace`, `debug`, `info`, `warn`, `error` |
-| `INDEX_SERVER_LOG_FILE` | (none) | File path for log output (`1` → default `logs/mcp-server.log`) |
+| `INDEX_SERVER_LOG_FILE` | `1` (set by every profile) | File logging: `1` → `<STATE_ROOT>/logs/mcp-server.log`, `0` → off, anything else → that path |
 | `INDEX_SERVER_LOG_SYNC` | off | fsync after each write (deterministic for tests) |
 | `INDEX_SERVER_LOG_DIAG` | off | Include runtime diagnostics |
 | `INDEX_SERVER_LOG_PROTOCOL` | off | Log protocol-level messages |
@@ -105,11 +106,14 @@ The output channel doesn't have built-in filtering, but you can:
 
 1. **Use the search bar**: `Ctrl+F` in the output panel to search for specific terms
 2. **Copy and filter externally**: Click the copy icon to copy all output, then `grep`/`Select-String`
-3. **Use log files**: Set `INDEX_SERVER_LOG_FILE=1` for persistent NDJSON logs you can filter with any tool
+3. **Use log files**: file logging is on by default (`INDEX_SERVER_LOG_FILE=1`), so the same lines are in `<STATE_ROOT>/logs/mcp-server.log` as NDJSON
 
 ### Filtering NDJSON Log Files
 
-Log files are NDJSON (one JSON object per line), which makes them easy to filter:
+Log files are NDJSON (one JSON object per line), which makes them easy to filter. The examples run
+from the state root (`INDEX_SERVER_STATE_ROOT`; by default `%LOCALAPPDATA%\index-server` on Windows
+and `$XDG_STATE_HOME/index-server` elsewhere), where `INDEX_SERVER_LOG_FILE=1` writes
+`logs/mcp-server.log`:
 
 ```powershell
 # Show only errors
@@ -198,17 +202,17 @@ Explicit level via INDEX_SERVER_TRACE_LEVEL overrides convenience flags. Conveni
 * INDEX_SERVER_FILE_TRACE=1 -> at least files
 * INDEX_SERVER_TRACE_ALL=1 -> verbose
 
-## New Environment Flags
+## Trace Environment Flags
 
 | Flag | Purpose | Example |
 |------|---------|---------|
 | INDEX_SERVER_TRACE_LEVEL | Explicit base level (off/core/perf/files/verbose) | core |
 | INDEX_SERVER_TRACE_PERSIST | Enable JSONL persistent file logging (1 = on) | 1 |
-| INDEX_SERVER_TRACE_DIR | Directory for trace files (default logs/trace) | C:\logs\mcp |
+| INDEX_SERVER_TRACE_DIR | Directory for trace files (default `<STATE_ROOT>/logs/trace`) | C:\logs\mcp |
 | INDEX_SERVER_TRACE_FILE | Explicit file path override | C:\logs\trace.jsonl |
 | INDEX_SERVER_TRACE_MAX_FILE_SIZE | Rotate after N bytes (0=off) | 5000000 |
 | INDEX_SERVER_TRACE_FSYNC | fsync after each write (1 = on) | 1 |
-| INDEX_SERVER_TRACE_SESSION / INDEX_SERVER_TRACE_SESSION | Stable session id | repro123 |
+| INDEX_SERVER_TRACE_SESSION | Stable session id | repro123 |
 | INDEX_SERVER_TRACE_CATEGORIES | Inclusive filter tokens | list,get,add |
 | INDEX_SERVER_TRACE_CALLSITE | Capture function name (1 = on) | 1 |
 
@@ -239,10 +243,6 @@ When INDEX_SERVER_TRACE_MAX_FILE_SIZE > 0 the initial file (trace-TIMESTAMP.json
 
 With INDEX_SERVER_VERBOSE_LOGGING=1 server stderr now includes a `[startup] trace ...` line summarizing: level, session, file, categories, maxFileSize, rotationIndex.
 
-## Test Instrumentation
-
-`LIST_GET_CROSS_VALIDATION` emits `[trace:test:list_get_cross_validation:summary]` with metrics: totalIds, validated, sampled, concurrency, durationMs, stressMode.
-
 ## Reproducing Multi‑Client CRUD Anomalies
 
 1. Enable persistent tracing & categories:
@@ -252,8 +252,8 @@ $env:INDEX_SERVER_TRACE_PERSIST='1'
 $env:INDEX_SERVER_TRACE_CATEGORIES='ensureLoaded list get add test'
 ```
 
-1. Run multi‑client suites (e.g., feedbackReproduction.multiClient.spec.ts)
-2. Correlate events by `session` and wall clock order.
+2. Run the multi-client suites (for example `src/tests/feedbackReproduction.multiClient.spec.ts`).
+3. Correlate events by `session` and wall-clock order.
 
 ## Performance Guidance
 
@@ -261,11 +261,25 @@ $env:INDEX_SERVER_TRACE_CATEGORIES='ensureLoaded list get add test'
 * Escalate to files/verbose only for short targeted repro runs.
 * Use rotation + session id in CI to isolate parallel job traces.
 
-## Future Enhancements (Backlog)
+## Process-Level Diagnostics (Crashes, Rejections, Signals)
 
-* Structured tool to aggregate JSONL traces into summarized flake analysis.
-* Optional gzip post‑rotation.
-* Trace ingestion endpoint for centralized diagnostics.
+The server installs one set of process handlers at startup (`src/server/index-server.ts`, guarded so
+they register once). Each writes one NDJSON record to stderr, never to stdout, so the JSON-RPC
+stream is not corrupted:
+
+| Event | Record | What happens next |
+|-------|--------|-------------------|
+| Uncaught exception | `ERROR` `[indexServer] Uncaught exception`, stack in `detail` | Shutdown cleanup runs, then the process exits after `INDEX_SERVER_FATAL_EXIT_DELAY_MS` (default 15 ms) so the line can flush |
+| Unhandled promise rejection | `ERROR` `[indexServer] Unhandled rejection` | Logged; the process keeps running |
+| Node.js process warning | `WARN` `[indexServer] Process warning` | Logged |
+| `SIGINT` / `SIGTERM` | `INFO` `[indexServer] Signal received: <signal>` | Graceful shutdown |
+| stdin closed (the MCP client went away) | `INFO` `[indexServer] Parent disconnected (stdin closed)` | Graceful shutdown |
+| Parent process gone (checked every 30 s) | `WARN` `[indexServer] Parent pid=<pid> no longer exists` | Graceful shutdown |
+
+The last two stop orphaned servers: on Windows, a client that kills its child does not reliably
+deliver `SIGTERM`, and without them the dashboard's HTTP listener would keep the process alive.
+`INDEX_SERVER_DISABLE_PPID_WATCHDOG=1` turns the parent-process check off, for launchers that start
+the server through a short-lived shell.
 
 ---
 
@@ -285,7 +299,7 @@ Open **View → Output → select index-server channel**. Look for:
 
 ```powershell
 # In your mcp.json env block or shell:
-$env:INDEX_SERVER_LOG_FILE = '1'          # writes to logs/mcp-server.log
+$env:INDEX_SERVER_LOG_FILE = '1'          # writes to <STATE_ROOT>/logs/mcp-server.log
 $env:INDEX_SERVER_LOG_LEVEL = 'debug'     # capture debug-level detail
 ```
 
@@ -306,18 +320,19 @@ Get-Content logs/mcp-server.log | ConvertFrom-Json | Where-Object tool |
 ```powershell
 $env:INDEX_SERVER_TRACE = 'handshake'     # handshake-specific tracing
 $env:INDEX_SERVER_TRACE_LEVEL = 'verbose' # maximum detail
-$env:INDEX_SERVER_TRACE_PERSIST = '1'     # write to logs/trace/
+$env:INDEX_SERVER_TRACE_PERSIST = '1'     # write to <STATE_ROOT>/logs/trace/
 ```
 
 ### 4. Common Triage Patterns
 
 | What to Check | How |
 |---------------|-----|
-| Server started? | Look for `server_started` or `listening` in output |
-| Handshake completed? | Look for `activateMcpLogBridge` or `__readyNotified` |
-| Tool invocation failed? | Find `tool_error` with matching `tool` field |
+| Server started? | `[indexServer] Server started`; with the dashboard on, `[DashboardServer] Server started on <url>` |
+| Catalog loaded? | `[storage] Catalog prepared in <ms>`, `[seedBootstrap] Seed summary`, and the loader's `index-summary` event (scanned, accepted, skipped, salvage; see [index_normalization.md](index_normalization.md)) |
+| Handshake completed? | Log lines arrive in the client as `[info]`/`[debug]` rather than `[warning] [server stderr]` (the log bridge activates after the handshake) |
+| Tool invocation failed? | `[rpc] tools/call error` with matching `tool` field |
 | Slow operations? | Filter for `ms > 1000` in NDJSON logs |
-| Index loaded correctly? | Check `Index-summary` for scan/accept counts |
+| Process crashed or exited? | The `[indexServer]` records in [Process-Level Diagnostics](#process-level-diagnostics-crashes-rejections-signals) |
 | File I/O issues? | Filter for `ENOENT`, `EACCES`, `EPERM` in error details |
 
 ### 5. Cross-Reference Documentation
@@ -325,9 +340,5 @@ $env:INDEX_SERVER_TRACE_PERSIST = '1'     # write to logs/trace/
 | Topic | Document |
 |-------|----------|
 | MCP protocol logging fix | [mcp_stdio_logging.md](mcp_stdio_logging.md) |
-| Runtime diagnostics (crashes, signals) | [runtime_diagnostics.md](runtime_diagnostics.md) |
 | Environment variable reference | [configuration.md](configuration.md) |
 | Deployment & operational troubleshooting | [deployment.md](deployment.md) |
-
----
-Document generated alongside tracing enhancements (v1.1.0+). NDJSON logging section added for unified log format reference. VS Code output channel and triage cheat sheet added for logging troubleshooting.

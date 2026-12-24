@@ -1,0 +1,14 @@
+{
+  "servers": {
+    "index-server": {
+      "command": "<NODE>",
+      "args": [
+        "<ROOT>/dist/server/index-server.js"
+      ],
+      "env": "<ENV>",
+      "type": "stdio",
+      "cwd": "<ROOT>"
+    }
+  },
+  "inputs": []
+}

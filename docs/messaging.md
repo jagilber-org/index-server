@@ -2,6 +2,8 @@
 
 Inter-agent messaging for the MCP Index Server. Messages are **short-term and ephemeral** — they are NOT stored in the instruction index but persist across instances/sessions via JSONL files on disk.
 
+The 11 `messaging_*` tools are in the extended tool set: set `INDEX_SERVER_FLAG_TOOLS_EXTENDED=1` (the setup wizard does) to list them. `INDEX_SERVER_MESSAGING_ENABLED=0` removes them and the dashboard Messaging tab.
+
 ## Architecture
 
 ```
@@ -12,9 +14,11 @@ Dashboard UI   ←→  REST API      ←→  WebSocket (live updates)
 
 ### Cross-process synchronization
 
-Each `AgentMailbox` instance (one per standalone process, e.g. one per VS Code
-window) keeps its own in-memory `Map`, but stays in sync with other processes
-sharing the same messaging directory via a `.messages-version` token file:
+Each process holds **one** `AgentMailbox` per messaging directory, shared by the
+MCP `messaging_*` tools and the dashboard routes (`getSharedMailbox`).
+Every standalone process (e.g. one per VS Code window) has its own, with its
+own in-memory `Map`, and stays in sync with the others sharing the same
+messaging directory via a `.messages-version` token file:
 
 - Every successful write (`appendMessage`/`rewriteMessages`) touches
   `.messages-version` with a monotonically increasing token
@@ -24,17 +28,25 @@ sharing the same messaging directory via a `.messages-version` token file:
   only re-reads `messages.jsonl` from disk when the token has actually
   changed, avoiding unnecessary disk I/O and the reload-storm class of bug
   documented in `indexContext.ts`'s 2026-05-01 RCA.
-- Reloads **merge** disk-only messages into the in-memory store by message
-  ID — they never blind-overwrite it. This guarantees a process's own
-  in-flight writes are never clobbered by a reload racing against another
-  process's write.
-- **Known limitation:** the merge is additive only. Deletions, purges, and
-  TTL sweeps performed in one process are not currently propagated to
-  another already-loaded process's in-memory view (only new messages sync
-  cross-process). This preserves the no-data-loss guarantee above but means
-  a stale process may still show already-purged messages until it restarts
-  or otherwise reloads. Tracked as a follow-up if cross-process delete
-  propagation becomes a requirement.
+- **Every mutation is a read-modify-write under a directory lock**.
+  `send`, `ack`, `read` with `markRead`, `updateMessage`, `purgeAll`,
+  `purgeChannel`, `deleteMessages` and the TTL sweep each take
+  `.messages.lock` (an `O_CREAT|O_EXCL` file next to `messages.jsonl`),
+  re-read the file, apply their change to the fresh records, write, and
+  release. Nothing is written from a stale in-memory copy, so one process
+  can no longer revert another's edit or drop its acks. The lock is
+  re-entrant within a process; a lock older than 10 s (its holder died
+  mid-write) is broken; a writer that cannot get it within 5 s fails loudly
+  rather than writing unlocked.
+- **Reloads replace** the in-memory records with the disk copy. An edit made
+  by another process to a message this process already holds is picked up,
+  and deletions, purges and TTL sweeps propagate. (Before 1.50.0 reloads only
+  merged in ids missing from memory, so edits and deletes never reached an
+  already-loaded process.) Replacing is safe because of the rule above:
+  every change is on disk before the call returns, so memory never holds a
+  write the disk lacks.
+- The TTL sweep timer checks the current copy first and only takes the lock
+  when something has actually expired.
 
 ## Data Model
 
@@ -71,7 +83,7 @@ sharing the same messaging directory via a `.messages-version` token file:
 | `messaging_purge` | MUTATION | Delete messages |
 | `messaging_reply` | MUTATION | Reply with auto-populated channel and `parentId`; supports reply-all |
 | `messaging_thread` | STABLE | Retrieve a full thread by root `parentId` |
-| `messaging_manage` | MUTATION | Dispatcher mirroring the ten tools above 1:1 via `action=`. Recommended entry point (#373) |
+| `messaging_manage` | MUTATION | Dispatcher mirroring the ten tools above 1:1 via `action=`. Recommended entry point |
 
 ## REST API Endpoints
 
@@ -115,11 +127,11 @@ directory.
 
 > **This replaced a catalog-derived default of
 > `<dirname(INDEX_SERVER_DIR)>/index-messaging`, which this document described
-> until #591.** That earlier default was itself an improvement on a cwd-relative
+> until 1.42.0.** That earlier default was itself an improvement on a cwd-relative
 > one, but kept a residual: with `INDEX_SERVER_DIR` unset,
 > `resolveInstructionsDir()` falls back to `<cwd>/instructions`, so the store
 > landed at `<cwd>/index-messaging` — per-client again, the exact split-brain the
-> design exists to prevent. `STATE_ROOT` has no such fallback (#577).
+> design exists to prevent. `STATE_ROOT` has no such fallback.
 
 It is **not** derived from the working directory. Each MCP client (VS Code,
 Claude Code, Copilot CLI, Claude Desktop) launches the server from a different
@@ -150,7 +162,7 @@ Two rules follow:
   only some configs, gets a private store and reports no error —
   `messaging_list_channels` simply returns an empty list.
 - **A legacy `<cwd>/index-messaging` or `<cwd>/data/messaging` still holds
-  files.** Nothing points at either after #577, so the TTL sweeper never runs on
+  files.** Nothing points at either any more, so the TTL sweeper never runs on
   them: `persistent` messages there are invisible rather than expired. Both are
   leftovers from the two earlier defaults, not current locations.
 

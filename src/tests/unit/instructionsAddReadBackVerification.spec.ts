@@ -119,6 +119,7 @@ describe('index_add read-back verification', () => {
     logAudit.mockReset();
     writeEntry.mockReset();
     writeEntryAsync.mockReset();
+    writeEntryAsync.mockResolvedValue({ contentRevision: 1, contentChanged: true }); // #682 WriteOutcome contract
     invalidate.mockReset();
     touchIndexVersion.mockReset();
     ensureLoaded.mockReset();

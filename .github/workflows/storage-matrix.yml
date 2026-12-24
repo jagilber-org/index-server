@@ -1,0 +1,65 @@
+name: Storage decision matrix
+
+# The storage-decision matrix (#867): 31,752 states in 8 shards, checked
+# against rules A-H (src/tests/unit/storage/storageBackendMatrix.harness.ts).
+# It takes about 13 minutes (measured: 799 s, 4 workers, Windows), so it is not part of
+# the push lane (ci-self-hosted.yml runs the full suite under a 20-minute
+# limit) or of test:fast. The named rows that pin each rule run on every pull
+# request in the fast suite. This workflow runs the matrix on demand, and on a
+# pull request or push that changes the decision code or the matrix itself.
+on:
+  workflow_dispatch: {}
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'src/config/storageBackendChoice.ts'
+      - 'src/config/catalogEvidence.ts'
+      - 'src/tests/unit/storage/storageBackendMatrix.*'
+      - 'vitest.config.matrix.ts'
+  push:
+    branches: [ main ]
+    paths:
+      - 'src/config/storageBackendChoice.ts'
+      - 'src/config/catalogEvidence.ts'
+      - 'src/tests/unit/storage/storageBackendMatrix.*'
+      - 'vitest.config.matrix.ts'
+
+permissions:
+  contents: read
+
+env:
+  # Same registry rule as ci-self-hosted.yml: workflow-local, never in .npmrc.
+  NPM_CONFIG_REGISTRY: https://packagefeedproxy.microsoft.io/npm/
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  storage-matrix:
+    name: storage-matrix (self-hosted)
+    # The same three guards as ci-self-hosted.yml build-test: the supervisor
+    # gate, never on the public mirror, never a fork's code.
+    if: >-
+      vars.SELF_HOSTED_RUNNER == 'true' &&
+      github.repository_owner == 'jagilber-dev' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, container]
+    # Measured: 8 shards of 3,969 states, 4 workers. The limit leaves room
+    # for a loaded workstation without letting a hung job hold it for hours.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
+
+      - name: Verify toolchain
+        run: |
+          node --version
+          npm --version
+          test "$(npm config get registry)" = "$NPM_CONFIG_REGISTRY"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Storage decision matrix
+        run: npm run test:storage-matrix

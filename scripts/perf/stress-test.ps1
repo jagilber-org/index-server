@@ -14,7 +14,7 @@
 
   Prerequisites:
     - A running Index Server (default: http://localhost:4600)
-    - scripts/index-server-client.ps1 must exist alongside this script
+    - scripts/client/index-server-client.ps1 and scripts/testing/crud-response-validation.ps1
     - PowerShell 7+ is required when -Parallel > 1
 
 .PARAMETER BaseUrl
@@ -79,8 +79,8 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $scriptDir = $PSScriptRoot
-$client = Join-Path $scriptDir 'index-server-client.ps1'
-$validation = Join-Path $scriptDir 'crud-response-validation.ps1'
+$client = Join-Path $scriptDir '..' 'client' 'index-server-client.ps1'
+$validation = Join-Path $scriptDir '..' 'testing' 'crud-response-validation.ps1'
 
 if (-not (Test-Path $client)) {
     Write-Error "Client script not found: $client"
@@ -131,7 +131,8 @@ Write-Host "Health: OK" -ForegroundColor Green
 
 # Dashboard URL for embedding HTTP endpoints
 if (-not $DashboardUrl) { $DashboardUrl = $BaseUrl }
-$dashboardArgs = @{}
+# X-Index-Server: CSRF proof the dashboard requires on state-changing requests (#672).
+$dashboardArgs = @{ Headers = @{ 'X-Index-Server' = '1' } }
 if ($SkipCertCheck) { $dashboardArgs['SkipCertificateCheck'] = $true }
 
 function Invoke-Dashboard {

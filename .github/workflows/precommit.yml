@@ -4,18 +4,97 @@ on:
   push:
     branches:
       - main
+  # Restored in #650, alongside ci-self-hosted.yml. f7229d4 removed this for a
+  # correct reason (fork PRs on the public mirror) and the job-level fork guard
+  # below preserves it. This lane carries the leak/secret gates -- the pre-commit
+  # and pre-push policy replay -- which is precisely the policy constitution
+  # SH-3 ("CI MUST replay the same security policy as local development") and
+  # CD-1 require on a pull request. Of the two workflows f7229d4 touched, this
+  # is the one whose absence on PRs is a security regression rather than only a
+  # quality one, so it regains the trigger too.
+  #
+  # KNOWN RED AS OF 2026-09-19, and not for a content reason -- see #650.
+  #
+  # The pre-push replay below ends in the `ggshield-push` hook, which hard-fails
+  # `exit 128 / "no more API calls available"` when the GitGuardian API quota is
+  # exhausted. Measured on the first two PR runs of this restored trigger
+  # (35469007319, 35470132473). Every other gate in the same step passed:
+  # gitleaks, Semgrep, CodeQL security-extended, and the public-repo guard, plus
+  # detect-secrets in the pre-commit-stage step above. So secret coverage is
+  # reduced, not absent -- which is exactly the tradeoff
+  # scripts/ci/ggshield-with-retry.sh already documents for advisory contexts.
+  #
+  # This trigger AGGRAVATES the quota: ggshield now runs per PR event as well as
+  # per push to main. Note run 35469478362 (push to main, 21:07Z) passed and the
+  # PR run 13 minutes later did not -- quota is a shared depleting resource, so
+  # "it was green last week" does not establish headroom today. That was the
+  # flaw in this comment's previous claim.
+  #
+  # Deliberately NOT worked around here: routing this hook through
+  # GGSHIELD_QUOTA_MODE=advisory would weaken a secret-scanning gate and is an
+  # owner decision (constitution AG-3, SH-3), not something to patch in silently.
+  # Tracked on the #650 PR.
+  #
+  # #693 (2026-09-25): the quota is a rolling 30-day window sitting at its
+  # cap (9866/10000 measured). The largest per-event consumer in this repo was
+  # this workflow's own push-to-main full-tree report scan, which now scans
+  # only the pushed range. The rest of the spend (local pre-push hooks, other
+  # repos on the same workspace) is outside this file.
+  # Exit 128 from `ggshield-push` is ggshield's generic error code; read the
+  # line under it. A missing base ref does NOT produce it -- ggshield prints
+  # "Unable to get commit range" and exits 0 (a silent skip), so keep
+  # fetch-depth: 0 on the checkout.
+  #
+  # The diff-only branches below were already written and have simply been
+  # unreachable since f7229d4 removed the trigger.
+  pull_request:
+    branches:
+      - main
   workflow_dispatch: {}
 
 permissions:
   contents: read
 
+env:
+  # Microsoft-managed devices must consume public npm packages through CFS.
+  # The public mirror skips this self-hosted job, so keep the setting scoped to
+  # the workflow, never in the repository .npmrc (that file holds only the
+  # onnxruntime-node CUDA skip, #807).
+  NPM_CONFIG_REGISTRY: https://packagefeedproxy.microsoft.io/npm/
+  PIP_INDEX_URL: https://packagefeedproxy.microsoft.io/pypi/simple/
+
+# OPERATOR NOTE: as in ci-self-hosted.yml, this job only executes while a
+# supervisor is running `Start-Runner.ps1`; otherwise it queues and the
+# cancel-in-progress below cancels it at steps=0. Ten consecutive cancelled
+# runs here between 2026-09-14 and 2026-09-16, measured 2026-09-19.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   pre-commit:
-    if: vars.SELF_HOSTED_RUNNER == 'true'
+    # Same three-part condition as ci-self-hosted.yml; the full rationale is
+    # written out on that file's `guards` job. Summary: this workflow file IS
+    # published to the public jagilber-org mirror (`.publish-exclude` strips
+    # only `.github/workflows/squad-*` and `sync-squad-labels.yml`), which is
+    # public and allows forking -- so the fork guard is load-bearing there, and
+    # the owner condition is belt-and-braces on top of it. The
+    # `github.event_name != 'pull_request'` disjunct is required: on push and
+    # workflow_dispatch `github.event.pull_request` is null, and a bare
+    # comparison against `github.repository` would be false and would silently
+    # disable the push-to-main lane.
+    #
+    # actionlint (wired in #654) CANNOT validate this condition: it leaves
+    # `github.event` untyped, so `head.repo.fullName` — the wrong casing, which
+    # would always be null and would silently disable the guard — passes clean.
+    # Measured on v1.7.7. See the `guards` job in ci-self-hosted.yml for the
+    # full probe results. A green workflow-lint is not evidence about these
+    # four lines.
+    if: >-
+      vars.SELF_HOSTED_RUNNER == 'true' &&
+      github.repository_owner == 'jagilber-dev' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux, container]
     timeout-minutes: 30
     steps:
@@ -30,9 +109,9 @@ jobs:
         shell: pwsh
         run: scripts/build/sync-constitution.ps1 -Check
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v6 # pii-allowlist: pinned action SHA
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v6 # pii-allowlist: pinned action SHA
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
 
       - name: Validate pre-commit stage markers (#246)
@@ -52,14 +131,47 @@ jobs:
         if: ${{ github.repository_owner == 'jagilber-org' || github.event_name == 'workflow_dispatch' }}
         run: npm run typecheck
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v6 # pii-allowlist: pinned action SHA
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7 # pii-allowlist: pinned action SHA
         with:
           python-version: '3.12'
 
       - name: Install pre-commit tooling
+        # Pinned and hash-locked (#867 F012). The policy tooling and every
+        # dependency, pip included, come from
+        # .github/precommit-tooling/requirements.txt: exact versions with
+        # SHA-256 hashes, compiled by pip-compile from requirements.in in the
+        # same folder and kept current by Dependabot (pip ecosystem). Before
+        # this, an unpinned install meant the same source could be judged by
+        # different scanner versions on different days. guard:workflows now
+        # fails on a `pip install` without exact pins or --require-hashes.
+        #
+        # Still retry, and still no public-index fallback (#873). PIP_INDEX_URL
+        # is the CFS proxy (policy, see `env:` above), and CFS pulls an
+        # upstream release on first request. Until that pull lands the proxy
+        # can list a version yet 404 its files. Measured 2026-12-09: the first
+        # two runs to ask for ggshield 1.57.0 and its new dependency
+        # pygitguardian 1.36.0 failed `HTTP error 404 ... .whl.metadata` (jobs
+        # 148001176012, 148001585044); the second, 67 s later, succeeded. With
+        # pins this can now only happen on the first run after a Dependabot
+        # bump, which is exactly when the retry covers it. pip's own --retries
+        # does not retry a 404.
+        # The pre-commit hook environments also pip-install through the same
+        # proxy, so `install-hooks` builds them here under the same retry
+        # rather than unretried inside the run steps below.
         run: |
-          python -m pip install --upgrade pip
-          pip install pre-commit detect-secrets ggshield
+          pip_retry() {
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if [ "$attempt" -eq 3 ]; then return 1; fi
+              echo "::warning title=pip retry::attempt $attempt of 3 failed (CFS may still be pulling a new upstream release); retrying in $((attempt * 60)) s"
+              sleep $((attempt * 60))
+            done
+            return 1
+          }
+          pip_retry python -m pip install --require-hashes -r .github/precommit-tooling/requirements.txt
+          pre-commit --version
+          ggshield --version
+          pip_retry pre-commit install-hooks
 
       - name: Run pre-commit policy (diff-only on PRs)
         env:
@@ -84,6 +196,8 @@ jobs:
           GITGUARDIAN_API_KEY: ${{ secrets.GITGUARDIAN_API_KEY }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # Through env, never interpolated into the script body.
+          RUN_ACTOR: ${{ github.actor }}
         run: |
           # jagilber-dev remains the private leak/security staging repo. Keep
           # secret, static-analysis, and public-mirror guards active there, but
@@ -94,6 +208,29 @@ jobs:
             echo "jagilber-dev: skipping relocated non-secret pre-push hooks: $DEV_NON_SECRET_SKIPS"
           fi
 
+          # ggshield without a key (#700, #703). Runs whose github.actor is
+          # dependabot[bot] get the Dependabot secret store, not Actions
+          # secrets -- that holds on human re-runs too (triggering_actor
+          # changes, actor does not). GITGUARDIAN_API_KEY is an Actions secret
+          # only, so it arrives empty and ggshield fails "Invalid GitGuardian
+          # API key." exit 3 on every Dependabot PR.
+          # Skip ONLY when the key is empty AND the actor is Dependabot:
+          #  - empty key alone would silently drop ggshield from every human
+          #    PR if the Actions secret were ever deleted;
+          #  - a non-empty key always runs, so a wrong key fails for everyone,
+          #    and adding a Dependabot secret re-enables the hook unedited.
+          # gitleaks, Semgrep and CodeQL below, and detect-secrets in the
+          # previous step, still run on Dependabot PRs.
+          if [ -z "${GITGUARDIAN_API_KEY}" ]; then
+            if [ "${RUN_ACTOR}" = "dependabot[bot]" ]; then
+              export SKIP="${SKIP:+$SKIP,}ggshield-push"
+              echo "::warning title=ggshield SKIPPED::Dependabot run with no GITGUARDIAN_API_KEY (Actions secrets are not exposed to Dependabot runs). ggshield-push is skipped; gitleaks, Semgrep, CodeQL and detect-secrets still run."
+              echo "**ggshield SKIPPED** -- Dependabot run, GITGUARDIAN_API_KEY not available. Other secret scanners ran." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error title=GITGUARDIAN_API_KEY missing::actor '${RUN_ACTOR}' is not Dependabot; ggshield-push will run and fail. Restore the GITGUARDIAN_API_KEY Actions secret."
+            fi
+          fi
+
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             pre-commit run --from-ref "$BASE_SHA" --to-ref "$HEAD_SHA" --hook-stage pre-push
           else
@@ -101,18 +238,40 @@ jobs:
             pre-commit run --all-files --hook-stage pre-push
           fi
 
-      - name: Generate ggshield JSON report (push-to-main only; PR scan covered by ggshield-pr workflow)
+      # #693: this step used to run `ggshield secret scan path . --recursive`
+      # over the whole tree on every push to main (~1450 files, ~73 API calls
+      # at ggshield's 20-document batch size, estimated). The GitGuardian
+      # quota is a shared rolling 30-day window at its cap, so this rescan
+      # consumes whatever has refilled: in runs 36067024179 and 36072944953 it
+      # ran until "no more API calls available" (logged green here because of
+      # advisory mode, with no report produced), competing with the
+      # fail-closed PR `ggshield-push` hook, which fails exit 128 whenever it
+      # finds the quota at zero. Scanning only before..after still covers
+      # every commit that reaches main. The full rescan is kept as a fallback
+      # for when `before` is unusable (branch creation, or a force push that
+      # dropped it from history). Keep `if:` directly under `name:` --
+      # src/tests/ci-dedup-coverage.spec.ts pins that adjacency.
+      - name: Generate ggshield JSON report for the pushed commit range (push-to-main only)
         if: ${{ github.event_name == 'push' && env.GITGUARDIAN_API_KEY != '' }}
         env:
           GITGUARDIAN_API_KEY: ${{ secrets.GITGUARDIAN_API_KEY }}
           GGSHIELD_QUOTA_MODE: advisory
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
         run: |
           mkdir -p reports
-          bash scripts/ci/ggshield-with-retry.sh secret scan path . --recursive -y --use-gitignore --format json --output reports/ggshield-report.json --exit-zero
+          # "${BEFORE_SHA//0/}" is empty for both an unset SHA and the all-zero
+          # SHA GitHub sends on branch creation.
+          if [ -n "${BEFORE_SHA//0/}" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            bash scripts/ci/ggshield-with-retry.sh secret scan commit-range "${BEFORE_SHA}..${AFTER_SHA}" --format json --output reports/ggshield-report.json --exit-zero
+          else
+            echo "::warning title=ggshield full-tree rescan::push 'before' SHA '${BEFORE_SHA}' is unusable; falling back to a full-tree scan (~73 API calls)."
+            bash scripts/ci/ggshield-with-retry.sh secret scan path . --recursive -y --use-gitignore --format json --output reports/ggshield-report.json --exit-zero
+          fi
 
       - name: Upload ggshield JSON report
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7 # pii-allowlist: pinned action SHA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7 # pii-allowlist: pinned action SHA
         with:
           name: ggshield-report
           path: reports/ggshield-report.json

@@ -1,5 +1,6 @@
 import { registerHandler } from '../server/registry';
 import { ensureLoaded, incrementUsage, loadUsageSnapshot } from './indexContext';
+import { knownImpressionCount } from './indexUsage';
 import { USAGE_ACTIONS, USAGE_SIGNALS } from './protocolEnums';
 
 const VALID_ACTIONS = new Set<string>(USAGE_ACTIONS);
@@ -53,6 +54,9 @@ registerHandler('usage_hotset', (p: { limit?: number }) => {
         appliedCount: e.appliedCount ?? 0,
         lastUsedAt: e.lastUsedAt,
       };
+      // #679: search/query top-k appearances, not usage. Omitted while unknown (a pre-#679 record).
+      const impressions = knownImpressionCount(e.id);
+      if (impressions != null) item.impressionCount = impressions;
       if (e.lastRetrievedAt) item.lastRetrievedAt = e.lastRetrievedAt;
       if (e.lastAppliedAt) item.lastAppliedAt = e.lastAppliedAt;
       if (rec.lastSignal) item.lastSignal = rec.lastSignal;

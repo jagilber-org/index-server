@@ -35,6 +35,7 @@ docs/
 *.md
 !README.md
 !LICENSE
+!THIRD-PARTY-LICENSES.md
 
 # CI/CD
 azure-pipelines.yml
@@ -51,6 +52,7 @@ src/perf/
 # Scripts not needed at runtime
 scripts/
 !scripts/build/copy-dashboard-assets.mjs
+!scripts/build/prune-foreign-native-binaries.mjs
 
 # Misc
 *.log

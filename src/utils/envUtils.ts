@@ -109,7 +109,9 @@ export function getBooleanEnv(name: string, defaultValue = false): boolean {
  * persistent disable of the audit-adjacent activity trail.
  */
 export function isTestEnvironment(): boolean {
-  return Boolean(process.env.VITEST) || process.env.NODE_ENV === 'test';
+  // INDEX_SERVER_TEST_RUN (#637): set by the test setup and inherited by every
+  // child it spawns, including ones whose launcher drops VITEST and NODE_ENV.
+  return Boolean(process.env.VITEST) || process.env.NODE_ENV === 'test' || process.env.INDEX_SERVER_TEST_RUN === '1';
 }
 
 /**

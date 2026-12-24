@@ -50,7 +50,7 @@ export function buildContentTypesSeed(): { file: string; id: string; json: Recor
 
 This knowledge seed lists the canonical \`contentType\` taxonomy from \`schemas/instruction.schema.json\`. It is regenerated from the schema on every server start so agents see the same enum values the validator enforces.
 
-For the full machine-validatable schema, call the \`index_schema\` MCP tool.
+For the full machine-validatable schema, call the \`index_schema\` MCP tool. It is in the extended tool set; if your client does not list it, the server needs \`INDEX_SERVER_FLAG_TOOLS_EXTENDED=1\`.
 
 | Value | Use when |
 |-------|----------|

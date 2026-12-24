@@ -9,8 +9,12 @@ import { reloadRuntimeConfig } from '../config/runtimeConfig';
 
 let add: any;
 
+function manifestPath(){
+  return process.env.INDEX_SERVER_MANIFEST_PATH || path.join(process.cwd(),'snapshots','index-manifest.json');
+}
+
 function readManifest(){
-  const fp = process.env.INDEX_SERVER_MANIFEST_PATH || path.join(process.cwd(),'snapshots','index-manifest.json');
+  const fp = manifestPath();
   if(!fs.existsSync(fp)) return null;
   return JSON.parse(fs.readFileSync(fp,'utf8'));
 }
@@ -68,7 +72,11 @@ describe('manifest fastload shortcut', () => {
     const mf = readManifest();
     if(mf){
       mf.count = mf.count + 10; // inconsistent
-      fs.writeFileSync(path.join(process.cwd(),'snapshots','index-manifest.json'), JSON.stringify(mf,null,2));
+      // Was writing to process.cwd()/snapshots/index-manifest.json while
+      // readManifest() read the isolated INDEX_SERVER_MANIFEST_PATH -- so the
+      // corruption landed in a different file than the one under test (making
+      // the assertions below vacuous) and leaked a stray write into the repo.
+      fs.writeFileSync(manifestPath(), JSON.stringify(mf,null,2));
     }
     const status = await (getHandler('manifest_status') as any)();
     // Should detect drift (at least mismatch) or recompute producing non-negative drift value.

@@ -106,14 +106,16 @@ describe('Enum parity: LINK_RELS', () => {
 // ─── 3. Schema version (REQ-5, REQ-6) ──────────────────────────────
 
 describe('Schema version', () => {
-  it('REQ-5: SCHEMA_VERSION is 9', () => {
-    expect(SCHEMA_VERSION).toBe('9');
+  // Bumped to 10 by #682 (contentRevision). v9 records stay loadable.
+  it('REQ-5: SCHEMA_VERSION is 10', () => {
+    expect(SCHEMA_VERSION).toBe('10');
   });
 
-  it('REQ-5: schemaVersion enum in JSON schema includes 9', () => {
+  it('REQ-5: schemaVersion enum in JSON schema includes 9 and 10', () => {
     const schema = canonicalSchema as Record<string, unknown>;
     const svEnum = ((schema as any).properties.schemaVersion.enum) as string[];
     expect(svEnum).toContain('9');
+    expect(svEnum).toContain('10');
   });
 });
 
@@ -732,9 +734,11 @@ describe('Groom: dangling link cleanup', () => {
 // ─── 9. SQLite migration (REQ-6) ────────────────────────────────────
 
 describe('SQLite migration: links column', () => {
-  it('REQ-6: SQLite SCHEMA_VERSION is 3', async () => {
+  // Bumped to 4 by #682 (content_revision column).
+  // Bumped to 5 by #677 (instructions_fts gains semantic_summary).
+  it('REQ-6: SQLite SCHEMA_VERSION is 5', async () => {
     const { SCHEMA_VERSION: sqliteVersion } = await import('../services/storage/sqliteSchema.js');
-    expect(sqliteVersion).toBe('3');
+    expect(sqliteVersion).toBe('5');
   });
 });
 
@@ -817,5 +821,111 @@ describe('Edge cases (TS-12): at least 5 distinct scenarios', () => {
     const byId = makeByIdMap({ id: 'a' });
     const result = validateLinks('a', 'not-an-array', byId);
     expect(result.error).toMatch(/must be an array/i);
+  });
+});
+
+// ─── 12. Regression #657: link warnings must not leak into the record ─
+//
+// The seam, not the parts. validateLinks' dead-link warning is unit-tested in
+// section 4, and the add round-trip is tested in section 5 — but every
+// round-trip test above deliberately creates its targets first "so links are
+// valid (no dead-link warnings)". So the one combination that mattered, an add
+// that PRODUCES a warning, was never exercised end to end.
+//
+// It was broken. The handler stashed the warnings on the canonical record as
+// `_linkWarnings` before normalization; validateInstructionRecord's schema is
+// additionalProperties:false, so the server rejected its own temporary field:
+//
+//     error: invalid_instruction
+//     validationErrors: /: unexpected property "_linkWarnings"
+//
+// Net effect: ANY index_add carrying a link to an id not in the active index
+// failed outright, while the identical entry without links succeeded.
+
+describe('Regression #657: dead-link warnings do not break index_add', () => {
+  let client: Awaited<ReturnType<typeof import('./helpers/mcpTestClient')['createTestClient']>>;
+  const DIR = path.join(process.cwd(), 'tmp', 'links-warn-657-' + process.pid);
+
+  async function addWithLinks(entry: Record<string, unknown>) {
+    return client.callToolJSON('index_dispatch', {
+      action: 'add',
+      entry: { priority: 50, audience: 'all', requirement: 'optional', categories: [], ...entry },
+      overwrite: true,
+      lax: true,
+    });
+  }
+
+  beforeAll(async () => {
+    fs.mkdirSync(DIR, { recursive: true });
+    const { createTestClient } = await import('./helpers/mcpTestClient.js');
+    client = await createTestClient({ instructionsDir: DIR });
+  }, 60000);
+
+  afterAll(async () => {
+    await client?.close();
+    fs.rmSync(DIR, { recursive: true, force: true });
+  });
+
+  it('#657: an add whose link target does not exist succeeds', async () => {
+    // Note the absence of a preceding add for `no-such-target-657` — that
+    // absence is the whole point of the test.
+    const result = await addWithLinks({
+      id: 'link-warning-657',
+      title: 'Link warning regression',
+      body: 'Carries a link to an id that is not in the active index.',
+      links: [{ target: 'no-such-target-657', rel: 'related' }],
+    }) as Record<string, unknown>;
+
+    expect(result.error).toBeFalsy();
+    expect(result.validationErrors).toBeUndefined();
+    expect(result.success).toBe(true);
+  });
+
+  it('#657: the warning is reported as response metadata', async () => {
+    const result = await addWithLinks({
+      id: 'link-warning-657-meta',
+      title: 'Link warning metadata',
+      body: 'The dead link must be surfaced, not silently dropped.',
+      links: [{ target: 'also-missing-657', rel: 'see-also' }],
+    }) as Record<string, unknown>;
+
+    // Falsification guard: if the warning ever stops being produced, this test
+    // would otherwise keep passing on the strength of the add alone, and would
+    // no longer be covering the #657 path at all.
+    expect(result.linkWarnings).toBeDefined();
+    const warnings = result.linkWarnings as string[];
+    expect(warnings.some((w) => /dead-link/i.test(w) && w.includes('also-missing-657'))).toBe(true);
+  });
+
+  it('#657: the persisted record carries no _linkWarnings property', async () => {
+    await addWithLinks({
+      id: 'link-warning-657-persist',
+      title: 'Link warning persistence',
+      body: 'The internal warning field must never reach disk.',
+      links: [{ target: 'still-missing-657', rel: 'related' }],
+    });
+
+    const readResult = await client.read('link-warning-657-persist') as Record<string, unknown>;
+    const item = (readResult?.item ?? readResult) as Record<string, unknown>;
+    expect(item.id).toBe('link-warning-657-persist');
+    expect(item._linkWarnings).toBeUndefined();
+    expect(Object.keys(item)).not.toContain('_linkWarnings');
+
+    // The link itself is still stored — a dead link is a warning, not a reason
+    // to drop the edge (section 4, REQ-10).
+    expect((item.links as InstructionLink[])[0].target).toBe('still-missing-657');
+  });
+
+  it('#657: an add with only valid links reports no linkWarnings', async () => {
+    await addWithLinks({ id: 'present-657', title: 'Present', body: 'This target exists.' });
+    const result = await addWithLinks({
+      id: 'link-warning-657-clean',
+      title: 'No warnings',
+      body: 'All link targets resolve.',
+      links: [{ target: 'present-657', rel: 'related' }],
+    }) as Record<string, unknown>;
+
+    expect(result.error).toBeFalsy();
+    expect(result.linkWarnings).toBeUndefined();
   });
 });

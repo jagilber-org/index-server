@@ -61,7 +61,7 @@ describe('graph_export', () => {
   beforeEach(async () =>{
     // Clean directory between tests to keep scenarios independent
     if(fs.existsSync(dir)){
-      for(const f of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir,f));
+      for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f), { recursive: true, force: true }); // the catalog holds .revisions/ (#682)
     } else {
       fs.mkdirSync(dir,{recursive:true});
     }
@@ -130,7 +130,7 @@ describe('graph_export', () => {
     // overwrite default seed: create three instructions sharing bigcat
     // (beforeEach seeded a,b,c; clear & add three in one large category)
     const d = process.env.INDEX_SERVER_DIR!;
-    for(const f of fs.readdirSync(d)) fs.unlinkSync(path.join(d,f));
+    for (const f of fs.readdirSync(d)) fs.rmSync(path.join(d, f), { recursive: true, force: true }); // the catalog holds .revisions/ (#682)
     writeInstruction('n1','b',['bigcat']);
     writeInstruction('n2','b',['bigcat']);
     writeInstruction('n3','b',['bigcat']);

@@ -47,11 +47,11 @@
         host.innerHTML = slice.map(s => {
             const startStr = new Date(s.startTime).toLocaleString();
             const last = new Date(s.lastActivity).toLocaleString();
-            return `<div class="index-item" data-session="${s.id}">
+            return `<div class="index-item" data-session="${escapeHtml(s.id)}">
               <div class="index-item-header">
                 <div class="index-item-name">${escapeHtml(s.id)}</div>
                 <div class="index-item-actions">
-                  <button class="action-btn danger" onclick="terminateSession('${s.id}')">Terminate</button>
+                  <button class="action-btn danger" data-session-terminate="${escapeHtml(s.id)}">Terminate</button>
                 </div>
               </div>
               <div class="index-item-meta">
@@ -259,8 +259,10 @@
     }
 
     async function terminateSession(sessionId) {
+        if (!sessionId) return;
+        if (typeof window.confirm === 'function' && !window.confirm('Terminate admin session ' + sessionId + '?')) return;
         try {
-            const response = await adminAuth.adminFetch(`/api/admin/sessions/${sessionId}`, {
+            const response = await adminAuth.adminFetch(`/api/admin/sessions/${encodeURIComponent(sessionId)}`, {
                 method: 'DELETE'
             });
 
@@ -276,6 +278,42 @@
             showError('Failed to terminate session');
         }
     }
+
+    // D-S2: these controls used inline handlers the CSP-safe dispatcher could not
+    // run (an expression argument), or had no handler at all. Wire them here.
+    function wireSessionControls(){
+        const section = document.getElementById('sessions-section');
+        if(!section || section.__sessionsWired) return;
+        Object.defineProperty(section, '__sessionsWired', { value: true });
+        section.addEventListener('click', (ev) => {
+            const target = ev.target instanceof Element ? ev.target : null;
+            if(!target) return;
+            const term = target.closest('[data-session-terminate]');
+            if(term){ terminateSession(term.getAttribute('data-session-terminate')); return; }
+            const pager = target.closest('#sessions-pagination [data-role]');
+            if(pager){
+                const role = pager.getAttribute('data-role');
+                if(role === 'prev-page') setSessionsPage(__sessionsPage - 1);
+                else if(role === 'next-page') setSessionsPage(__sessionsPage + 1);
+                return;
+            }
+            const act = target.closest('[data-session-action]');
+            if(!act) return;
+            const action = act.getAttribute('data-session-action');
+            if(action === 'create-test') createTestSession();
+            else if(action === 'refresh') loadSessions();
+            else if(action === 'refresh-history') refreshSessionHistory();
+        });
+        section.addEventListener('change', (ev) => {
+            const target = ev.target instanceof Element ? ev.target : null;
+            if(target && target.matches('#sessions-pagination [data-role="page-size"]')){
+                const size = parseInt(target.value, 10);
+                if(size > 0) changeSessionsPageSize(size);
+            }
+        });
+    }
+    if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wireSessionControls);
+    else wireSessionControls();
 
     // Expose to global scope
     window.loadSessions = loadSessions;

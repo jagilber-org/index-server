@@ -1,7 +1,7 @@
 # validate-npx-install.ps1 — Windows npx smoke test for index-server
 # Run on a fresh VM to validate the published npm package works end-to-end.
 #
-# Prerequisites: Node.js >= 22, npm
+# Prerequisites: Node.js 22.22.2+, 24.15.0+ or 26+, npm
 # Usage:
 #   # Public (npmjs.org):
 #   .\validate-npx-install.ps1

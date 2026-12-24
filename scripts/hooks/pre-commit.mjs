@@ -111,7 +111,10 @@ function getRegexMatches(line, pattern) {
 console.log('Running pre-commit checks (PII + env-var leak scan)...');
 
 const piiAllowlist = loadPiiAllowlist();
-const PII_FILE_ALLOWLIST = new Set(['package-lock.json', 'security-scan.mjs', 'test_results.txt', '.pii-allowlist']);
+// onnxruntime-ThirdPartyNotices.txt: verbatim upstream notices under licenses/
+// (#745). Its copyright lines carry authors' email addresses, which the
+// licences require us to keep as published.
+const PII_FILE_ALLOWLIST = new Set(['package-lock.json', 'security-scan.mjs', 'test_results.txt', '.pii-allowlist', 'onnxruntime-ThirdPartyNotices.txt']);
 
 // Full-path exclusions (normalized to forward slashes) — files that intentionally
 // contain example secret/PII patterns as documentation. Mirrors the
@@ -356,6 +359,13 @@ const FAST_LOCAL_HOOKS = [
   'check-yaml',
   'check-merge-conflict',
   'detect-private-key',
+  // #867 F003: the scan hooks were listed above as "run in CI", but CI gave
+  // them no files (pass_filenames:false), so neither ran anywhere. They take
+  // only the staged files here and finish in about a second each.
+  'check-prompt-injection',
+  'check-hallucinations',
+  'lockfile-registry',
+  'publish-exclude-current',
 ];
 if (process.env.SKIP_PRE_COMMIT_FRAMEWORK !== '1') {
   let preCommitAvailable = false;

@@ -1,5 +1,7 @@
 # Enterprise private registry configuration template
-# Copy this file to .npmrc and update with your registry URL
+# Copy these lines into your user-level ~/.npmrc and update the registry URL.
+# Do not put them in the repo-root .npmrc: that file is tracked, published to
+# the public mirror, and holds only the onnxruntime-node CUDA skip.
 #
 # registry=https://your-registry.example.com/
 # //your-registry.example.com/:_authToken=${NPM_TOKEN}

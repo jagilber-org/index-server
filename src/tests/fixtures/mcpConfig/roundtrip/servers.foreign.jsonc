@@ -1,0 +1,23 @@
+// Hand-maintained VS Code workspace MCP config (#704 round-trip fixture).
+// Everything except servers["index-server"] must survive an edit byte-for-byte.
+{
+    "sandbox": { "network": { "allowedDomains": ["example.com"] } },
+    "servers": {
+        // foreign stdio server, compact, with VS Code-only fields
+        "foreign-stdio": { "type": "stdio", "command": "uvx", "args": ["foreign-mcp"], "dev": { "watch": "src/**" } },
+        "index-server": {
+            "type": "stdio",
+            "command": "node",
+            "args": ["old/path.js"] // stale entry, replaced by upsert
+        },
+        "foreign-http": {
+            "type": "http",
+            "url": "https://example.com/mcp",
+            "headers": { "Authorization": "Bearer ${input:token}" },
+        },
+    },
+    "inputs": [
+        { "id": "token", "type": "promptString", "password": true }
+    ],
+    "x-unknown-top-level": { "keep": true }
+}

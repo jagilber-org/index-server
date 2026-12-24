@@ -48,7 +48,7 @@ describe('sdkServer prompt/resource surface', () => {
       arguments: { client: 'copilot-cli' },
     });
 
-    expect(prompt.description).toContain('Copilot CLI');
+    expect(prompt.description).toContain('GitHub Copilot');
     const messageText = prompt.messages.map((message: { content?: { text?: string } }) => message.content?.text ?? '').join('\n');
     expect(messageText).toContain('~/.copilot/mcp-config.json');
     expect(messageText).toContain('npx -y @jagilber-org/index-server@latest --setup');

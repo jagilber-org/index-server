@@ -1,11 +1,12 @@
 {
-  "preparedAt": "2026-09-15T12:59:45.7558466Z",
-  "tag": "v1.42.4",
+  "tag": "v1.50.0-rc.1",
+  "piiScanPassed": true,
+  "commitSha": "a438e71f3ed175872947708e5e97f7a700190640",
+  "fileCount": 1545,
+  "preparedAt": "2026-12-24T13:08:44.8698605Z",
+  "contentHash": "595570603380ed736eae8ae7dfe7fcc3cdc1ca0977276fb1e239ba6cc0df7c11",
   "forbiddenArtifactCheck": "passed",
-  "manifestVersion": 2,
-  "commitSha": "855e32224d8c9a43f699958dc46e4ebca7876c63",
-  "sourceRepo": "index-server",
-  "contentHash": "7539e25ebfa2e2875f90b7be675c1d6d4e4d59ebcb669ce5cbda3e48684200fa",
-  "fileCount": 3157,
-  "piiScanPassed": true
+  "sourceRepo": "relfix",
+  "source": "git-archive",
+  "manifestVersion": 3
 }

@@ -216,8 +216,14 @@ describe('runtimeConfig — profile system', () => {
       expect(getRuntimeConfig().dashboard.http.enable).toBe(true);
     });
 
-    it('should NOT use sqlite (stays json)', () => {
-      expect(getRuntimeConfig().storage.backend).toBe('json');
+    // 1.50.0: unset INDEX_SERVER_STORAGE_BACKEND no longer means json; it means the
+    // per-catalog default (sqlite for a new catalog). What this row protects is that
+    // the enhanced profile itself does not choose a backend. It used to assert
+    // storage.backend === 'json'.
+    it('does not choose a storage backend (leaves the variable unset; the per-catalog default decides)', () => {
+      getRuntimeConfig();
+      expect(process.env.INDEX_SERVER_STORAGE_BACKEND).toBeUndefined();
+      expect(getRuntimeConfig().storage.backendSource).not.toBe('env');
     });
   });
 

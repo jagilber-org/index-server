@@ -41,6 +41,14 @@ export interface SpawnServerOptions {
 	connectTimeoutMs?: number;
 	/** Readiness poll budget in ms (default: 4000) */
 	readinessTimeoutMs?: number;
+	/**
+	 * Receive the server's stderr as it arrives. When set, stderr is piped instead
+	 * of inherited, and the listener is attached before connecting, so startup
+	 * lines are captured and an unread pipe can never back-pressure the server.
+	 */
+	onStderr?: (chunk: string) => void;
+	/** Working directory of the server process (default: inherited). */
+	cwd?: string;
 }
 
 export interface ServerConnection {
@@ -55,6 +63,13 @@ export interface ServerConnection {
 }
 
 export interface TestClientOptions extends SpawnServerOptions {
+	/**
+	 * Wait until the server has prepared its catalog before returning (default true).
+	 * A start answers `initialize` at once and prepares the catalog afterwards; until then
+	 * catalog tools answer the retryable "still being prepared" error (#867). Set false in a
+	 * test that is about that state.
+	 */
+	waitForCatalog?: boolean;
 	/** Instructions directory (sets INDEX_SERVER_DIR env) */
 	instructionsDir?: string;
 	/** Force mutation mode (default: true, sets INDEX_SERVER_MUTATION=1) */
@@ -110,6 +125,8 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
 		clientName = 'mcp-test-client',
 		connectTimeoutMs = 15000,
 		readinessTimeoutMs = 10000,
+		onStderr,
+		cwd,
 	} = opts;
 
 	const { Client, StdioClientTransport } = await getSDK();
@@ -118,7 +135,8 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
 		if (v !== undefined) mergedEnv[k] = v;
 	}
 	Object.assign(mergedEnv, env);
-	const transport = new StdioClientTransport({ command, args, env: mergedEnv });
+	const transport = new StdioClientTransport({ command, args, env: mergedEnv, ...(cwd ? { cwd } : {}), ...(onStderr ? { stderr: 'pipe' } : {}) });
+	if (onStderr) transport.stderr?.on('data', (chunk: Buffer | string) => onStderr(String(chunk)));
 	const client = new Client(
 		{ name: clientName, version: '1.0.0' },
 		{ capabilities: { tools: {} } },
@@ -187,6 +205,7 @@ export async function createTestClient(opts: TestClientOptions = {}): Promise<Te
 		instructionsDir,
 		forceMutation = true,
 		extraEnv = {},
+		waitForCatalog = true,
 		...spawnOpts
 	} = opts;
 
@@ -216,6 +235,19 @@ export async function createTestClient(opts: TestClientOptions = {}): Promise<Te
 			return JSON.parse(txt);
 		} catch {
 			return undefined;
+		}
+	}
+
+	// A real client retries the "still being prepared" answer; tests wait for it once, here.
+	// Polled, not slept: only the preparing state is waited for, so a degraded or failed
+	// catalog still reaches the test that asserts it.
+	if (waitForCatalog && toolNames.includes('health_check')) {
+		const deadline = Date.now() + 120_000;
+		for (;;) {
+			const h = (await callToolJSON('health_check', {})) as { catalog?: { reason?: string } } | undefined;
+			if (h?.catalog?.reason !== 'catalog_preparing') break;
+			if (Date.now() > deadline) throw new Error('the catalog was still being prepared after 120 s');
+			await new Promise((resolve) => setTimeout(resolve, 50));
 		}
 	}
 
