@@ -98,9 +98,11 @@ function Invoke-Tool {
         Method      = 'POST'
         ContentType = 'application/json'
         Body        = $jsonBody
+        # CSRF proof the dashboard requires on state-changing requests (#672).
+        Headers     = @{ 'X-Index-Server' = '1' }
     }
     if ($AdminKey) {
-        $splat.Headers = @{ Authorization = "Bearer $AdminKey" }
+        $splat.Headers['Authorization'] = "Bearer $AdminKey"
     }
     if ($SkipCertCheck) {
         if ($PSVersionTable.PSVersion.Major -ge 7) {

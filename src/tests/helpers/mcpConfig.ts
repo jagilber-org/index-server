@@ -231,7 +231,15 @@ export async function bootFromConfig(options: BootOptions): Promise<void> {
   //
   // Switching telemetry off in the child keeps the launch spec exactly as
   // generated in every respect that this test actually asserts.
-  const childEnv = { ...(entry.env ?? {}), INDEX_SERVER_ACTIVITY_LOG: '0' };
+  // #689/#714: the MCP SDK passes the child only its own allowlist (LOCALAPPDATA
+  // and HOME are on it; XDG_STATE_HOME and the test marker are not), so carry
+  // the test run's state-root isolation explicitly.
+  const isolation = Object.fromEntries(
+    ['INDEX_SERVER_TEST_RUN', 'INDEX_SERVER_TEST_REAL_STATE_ROOT', 'LOCALAPPDATA', 'XDG_STATE_HOME']
+      .filter(k => process.env[k] !== undefined)
+      .map(k => [k, process.env[k] as string]),
+  );
+  const childEnv = { ...isolation, ...(entry.env ?? {}), INDEX_SERVER_ACTIVITY_LOG: '0' };
   const transport = new StdioClientTransport({
     command: entry.command ?? 'node',
     args: entry.args ?? [],
@@ -266,6 +274,26 @@ export async function bootFromConfig(options: BootOptions): Promise<void> {
     ]));
 
     const issueId = `issue-317-${Date.now()}`;
+    // A generated config with no test overrides is a fresh install: its first
+    // catalog write needs first-write confirmation on every route (#867). Do it
+    // the way a default-tier agent does, through index_dispatch.
+    const textOf = (r: unknown) => JSON.parse(((r as { content: Array<{ text: string }> }).content[0]).text) as Record<string, unknown>;
+    // A fresh install prepares its catalog (seeding, import) after it answers
+    // initialize and tools/list. Until then catalog tools answer -32010 with a
+    // retry time; a real client retries, and so does this test. Without the wait
+    // the first index_dispatch below lost that race on a loaded Linux runner.
+    const prepDeadline = Date.now() + (options.timeoutMs ?? 15_000);
+    for (;;) {
+      const h = textOf(await client.callTool({ name: 'health_check', arguments: {} })) as { catalog?: { reason?: string } };
+      if (h.catalog?.reason !== 'catalog_preparing') break;
+      if (Date.now() > prepDeadline) throw new Error('the catalog was still being prepared when the boot test timed out');
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const req = textOf(await client.callTool({ name: 'index_dispatch', arguments: { action: 'bootstrapRequest', rationale: 'issue-317 boot test' } }));
+    if (typeof req.token === 'string') {
+      const fin = textOf(await client.callTool({ name: 'index_dispatch', arguments: { action: 'bootstrapConfirm', token: req.token } }));
+      expect((fin.result as { confirmed?: boolean } | undefined)?.confirmed).toBe(true);
+    }
     await client.callTool({
       name: 'index_add',
       arguments: {

@@ -4,7 +4,7 @@ import { test, expect } from '@playwright/test';
 test.describe('Graph Enrichment Toggle @baseline', () => {
   test('graph enrichment toggle updates schema version meta line', async ({ page }) => {
     await page.goto('/admin');
-    await page.click("button:has-text('Graph')");
+    await page.click('.nav-btn[data-section="graph"]');
 
     // Wait for initial load (schema v1 or v2 allowed depending on timing of enrich flag)
     await page.waitForFunction(() => {
@@ -14,6 +14,8 @@ test.describe('Graph Enrichment Toggle @baseline', () => {
     const metaInitial = await page.locator('#graph-meta').innerText();
     expect(metaInitial).toMatch(/schema=v[12]/);
 
+    // The options are collapsed under Advanced Options (#867 round 4).
+    await page.locator('#graph-section summary', { hasText: 'Advanced Options' }).click();
     // Disable enrichment + categories (drive back to v1) then refresh
     const enrichToggle = page.locator('#graph-enrich');
     if (await enrichToggle.isChecked()) await enrichToggle.click();

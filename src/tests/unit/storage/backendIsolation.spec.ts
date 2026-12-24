@@ -113,7 +113,7 @@ describe.skipIf(!hasSqlite)('Backend Isolation — SQLite mode (no instruction .
 
   afterAll(() => {
     try { fs.rmSync(TMP_ROOT, { recursive: true, force: true }); } catch { /* ignore */ }
-    delete process.env.INDEX_SERVER_STORAGE_BACKEND;
+    process.env.INDEX_SERVER_STORAGE_BACKEND = 'json'; // 1.50: unset now means the new-install default
     delete process.env.INDEX_SERVER_SQLITE_PATH;
     delete process.env.INDEX_SERVER_DIR;
     delete process.env.INDEX_SERVER_MUTATION;
@@ -307,7 +307,7 @@ describe('Backend Isolation — JSON mode (no .db files on disk)', () => {
 
   afterAll(() => {
     try { fs.rmSync(TMP_ROOT, { recursive: true, force: true }); } catch { /* ignore */ }
-    delete process.env.INDEX_SERVER_STORAGE_BACKEND;
+    process.env.INDEX_SERVER_STORAGE_BACKEND = 'json'; // 1.50: unset now means the new-install default
     delete process.env.INDEX_SERVER_SQLITE_PATH;
     delete process.env.INDEX_SERVER_DIR;
     delete process.env.INDEX_SERVER_MUTATION;

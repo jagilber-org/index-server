@@ -21,8 +21,9 @@ import type { AdminConfig } from './AdminPanelConfig';
 import { AdminPanelState } from './AdminPanelState';
 import type { AdminSession, AdminSessionHistoryEntry } from './AdminPanelState';
 import { createZipBackupWithManifest, extractZipBackup, readZipManifest, listZipInstructionFiles, isZipBackup } from '../../services/backupZip';
+import { hasRevisionHistory, restoreRevisionTree } from '../../services/storage/revisionBackup'; // Epic #668 S9
 import { logAudit } from '../../services/auditLog';
-import { logInfo, logError, logWarn, log } from '../../services/logger';
+import { logInfo, logError, log } from '../../services/logger';
 
 // Stackless WARN: the log-hygiene gate (scripts/crawl-logs.mjs --strict)
 // treats WARN-with-stack as a budget violation (max-stack-warn=5). logWarn()
@@ -31,11 +32,11 @@ import { logInfo, logError, logWarn, log } from '../../services/logger';
 const warnStruct = (msg: string, detail?: unknown) =>
   log('WARN', msg, { detail: detail === undefined ? undefined : typeof detail === 'string' ? detail : JSON.stringify(detail) });
 import { scheduleEmbeddingComputeAfterImport } from '../../services/embeddingTrigger';
-import { migrateJsonToSqlite } from '../../services/storage/migrationEngine';
 import AdmZip from 'adm-zip';
+import { snapshotCatalogForBackup, describeBackupDir, ignoredByDesign, backupCarriesCatalogDb, restoreCatalogDb, reingestRestoredJson, type RestoreSqliteIngest } from './adminSqliteCatalog'; // #759
 
 // Re-export for consumers that import these types from AdminPanel
-export type { AdminConfig, AdminSession, AdminSessionHistoryEntry };
+export type { AdminConfig, AdminSession, AdminSessionHistoryEntry, RestoreSqliteIngest };
 
 interface SystemMaintenance {
   lastBackup: Date | null;
@@ -103,7 +104,7 @@ export class AdminPanel {
     return dir;
   }
   private get instructionsRoot(): string {
-    return getRuntimeConfig().index.baseDir || path.join(process.cwd(), 'instructions');
+    return getRuntimeConfig().index.baseDir; // always resolved (pathResolution.resolveInstructionsDir)
   }
 
   /**
@@ -212,13 +213,16 @@ export class AdminPanel {
       try {
         const st = ensureLoaded();
         fileCount = st.list.length;
-      } catch {
-        // fallback to disk count if store unavailable
+      } catch (loadErr) { // #867: never back up a catalog still being prepared (half imported or upgraded); else count files on disk
+        if ((loadErr as Error)?.name === 'CatalogPreparingError') throw loadErr;
         if (fs.existsSync(instructionsDir)) {
           fileCount = fs.readdirSync(instructionsDir).filter(f => f.toLowerCase().endsWith('.json')).length;
         }
       }
 
+      // #759: under sqlite the DB is the catalog; the zip carries its snapshot, and the manifest counts the snapshot.
+      const catalog = snapshotCatalogForBackup(zipPath);
+      if (catalog) fileCount = catalog.instructionCount;
       const manifest = {
         backupId,
         createdAt: now.toISOString(),
@@ -226,7 +230,7 @@ export class AdminPanel {
         schemaVersion: this.indexStatsCache?.schemaVersion || 'unknown',
       };
 
-      createZipBackupWithManifest(instructionsDir, zipPath, manifest);
+      try { createZipBackupWithManifest(instructionsDir, zipPath, manifest, { extraFiles: catalog?.files }); } finally { catalog?.cleanup(); }
 
       this.maintenanceInfo.lastBackup = new Date();
       process.stderr.write(`[admin] System backup completed: ${backupId}.zip (${fileCount} files)\n`);
@@ -287,7 +291,7 @@ export class AdminPanel {
               logAudit('admin/backup/list_warning', [entry], { error: errMsg, phase: 'manifest_parse' }, 'read');
             }
           } else {
-            instructionCount = fs.readdirSync(full).filter(f => f.toLowerCase().endsWith('.json')).length;
+            ({ instructionCount, schemaVersion } = describeBackupDir(full, entryWarnings)); // #867: sqlite snapshots
           }
           const sizeBytes = fs.readdirSync(full).reduce((sum, f) => {
             try { return sum + fs.statSync(path.join(full, f)).size; } catch { return sum; }
@@ -307,7 +311,7 @@ export class AdminPanel {
     return results;
   }
 
-  restoreBackup(backupId: string): { success: boolean; message: string; restored?: number } {
+  async restoreBackup(backupId: string): Promise<{ success: boolean; message: string; restored?: number; sqliteIngest?: RestoreSqliteIngest }> {
     // Restore rewrites the whole instructions directory — unlinking JSON files
     // and re-ingesting — so between the first unlink and the closing reload the
     // index can be read at any partial size. Hold the bulk-mutation guard for
@@ -327,13 +331,17 @@ export class AdminPanel {
         logAudit('admin/backup/restore_failed', [safeId], { error: msg }, 'mutation');
         return { success: false, message: msg };
       }
+      if (backupCarriesCatalogDb(isZip ? zipPath : backupDir, isZip)) { // #759 R4, #765: a sqlite catalog (zip or dir) restores through the shared primitive; refused under JSON
+        this.indexStatsCache = null;
+        return await restoreCatalogDb(isZip ? zipPath : backupDir, isZip, safeId, backupRoot);
+      }
 
       const instructionsDir = this.instructionsRoot;
       if (!fs.existsSync(instructionsDir)) fs.mkdirSync(instructionsDir, { recursive: true });
 
       // Pre-restore safety backup (as zip)
       const existing = fs.readdirSync(instructionsDir).filter(f => f.toLowerCase().endsWith('.json'));
-      if (existing.length) {
+      if (existing.length || hasRevisionHistory(instructionsDir)) { // #668 S9 R12: the restore replaces the history tree
         const safetyId = `pre_restore_${Date.now()}`;
         const safetyZipPath = path.join(backupRoot, `${safetyId}.zip`);
         createZipBackupWithManifest(instructionsDir, safetyZipPath, {
@@ -341,7 +349,7 @@ export class AdminPanel {
           createdAt: new Date().toISOString(),
           source: safeId,
           originalCount: existing.length,
-        });
+        }, { history: true });
         logInfo('[admin] pre-restore safety backup created', { safetyId, originalCount: existing.length });
       }
 
@@ -350,8 +358,8 @@ export class AdminPanel {
 
       let restored = 0;
       if (isZip) {
+        restoreRevisionTree(zipPath, instructionsDir); // #668 S9 R12, first: a failed tree replace rolls back with the records untouched
         restored = extractZipBackup(zipPath, instructionsDir);
-        // Don't count manifest.json as a restored instruction
       } else {
         // Legacy directory restore
         for (const f of fs.readdirSync(backupDir)) {
@@ -363,8 +371,7 @@ export class AdminPanel {
       }
 
       this.indexStatsCache = null;
-      // Restore wrote JSON files to instructionsDir, but the live index may
-      // not be sourcing from disk:
+      // Restore wrote JSON files to instructionsDir, but the live index may not be sourcing from disk:
       //  - JSON backend: IndexContext re-reads on next ensureLoaded() because
       //    instructionsDir mtime changed (no .index-version file in dev).
       //  - SQLite backend: source of truth is the .db at storage.sqlitePath,
@@ -374,53 +381,7 @@ export class AdminPanel {
       // Therefore: re-ingest into SQLite when applicable, then invalidate the
       // in-memory cache so the next read reflects the restored set.
       const backend = getRuntimeConfig().storage?.backend ?? 'json';
-      let sqliteIngest: { migrated: number; errors: number; cleanedJson?: number } | undefined;
-      if (backend === 'sqlite') {
-        try {
-          const dbPath = getRuntimeConfig().storage?.sqlitePath
-            ?? path.join(process.cwd(), 'data', 'index.db');
-          const mr = migrateJsonToSqlite(instructionsDir, dbPath);
-          sqliteIngest = { migrated: mr.migrated, errors: mr.errors.length };
-          // RCA 2026-05-08: in sqlite mode the .db is the source of truth, so
-          // the per-instruction JSON files extracted from the zip are dead
-          // weight after a clean ingest. Leaving them on disk caused the
-          // ensureLoaded() auto-migration latch to detect jsonFiles >
-          // result.entries forever and bloated `instructions/` to 700+ files.
-          // Only clean up when ingest had zero errors — preserve files for
-          // operator triage when something failed.
-          if (mr.errors.length === 0) {
-            let cleaned = 0;
-            try {
-              for (const f of fs.readdirSync(instructionsDir)) {
-                // Keep loader-generated metadata (_manifest.json, _skipped.json)
-                // and anything not a .json file.
-                if (!f.toLowerCase().endsWith('.json')) continue;
-                if (f.startsWith('_')) continue;
-                try { fs.unlinkSync(path.join(instructionsDir, f)); cleaned++; }
-                catch (unlinkErr) {
-                  logWarn('[admin] post-restore sqlite cleanup unlink failed', {
-                    backupId: safeId, file: f,
-                    error: unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr),
-                  });
-                }
-              }
-              sqliteIngest.cleanedJson = cleaned;
-              logInfo('[admin] post-restore sqlite cleanup', { backupId: safeId, cleanedJson: cleaned });
-            } catch (cleanupErr) {
-              logWarn('[admin] post-restore sqlite cleanup scan failed', {
-                backupId: safeId,
-                error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
-              });
-            }
-          }
-          logInfo('[admin] post-restore sqlite re-ingest', { backupId: safeId, ...sqliteIngest });
-        } catch (err) {
-          logError('[admin] post-restore sqlite re-ingest failed', {
-            backupId: safeId,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
+      const sqliteIngest = backend === 'sqlite' ? reingestRestoredJson(instructionsDir, safeId) : undefined;
       touchIndexVersion();
       invalidate();
       let afterCount = -1;
@@ -434,7 +395,7 @@ export class AdminPanel {
       // Fire-and-forget embedding compute when semantic is enabled — addresses
       // post-import gap where embeddings file is missing until manually triggered.
       try { scheduleEmbeddingComputeAfterImport(`restore:${safeId}`); } catch { /* never block restore */ }
-      return { success: true, message: `Backup ${safeId} restored`, restored };
+      return { success: true, message: `Backup ${safeId} restored`, restored, ...(sqliteIngest ? { sqliteIngest } : {}) };
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
       const stack = error instanceof Error ? error.stack : undefined;
@@ -842,14 +803,14 @@ export class AdminPanel {
     // holds. Mixing a current `list.length` with stale loadSummary fields produces
     // user-visible inconsistencies (e.g. accepted=687, files=689, skipped=9).
     let accepted = 0, scanned = 0, skipped = 0;
-    interface LoadSummaryLike { scanned:number; accepted:number; skipped:number }
+    interface LoadSummaryLike { scanned:number; accepted:number; skipped:number; reasons?: Record<string, number> }
     let usedLoadSummary = false;
     try {
       const st = getIndexState() as { list: unknown[]; loadSummary?: LoadSummaryLike; loadDebug?: { scanned:number; accepted:number } };
       if (st.loadSummary) {
         accepted = st.loadSummary.accepted;
-        scanned = st.loadSummary.scanned;
-        skipped = st.loadSummary.skipped;
+        scanned = st.loadSummary.scanned - ignoredByDesign(st.loadSummary.reasons); // #867: support files are not entries
+        skipped = st.loadSummary.skipped - ignoredByDesign(st.loadSummary.reasons);
         usedLoadSummary = true;
       } else {
         accepted = st.list.length;

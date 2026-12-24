@@ -12,6 +12,10 @@ on:
       - '.dockerignore'
       - 'src/**'
       - 'package*.json'
+      - 'scripts/build/prune-foreign-native-binaries.mjs'
+      - 'LICENSE'
+      - 'THIRD-PARTY-LICENSES.md'
+      - 'licenses/**'
   pull_request:
     branches: [main]
     paths:
@@ -20,6 +24,10 @@ on:
       - '.dockerignore'
       - 'src/**'
       - 'package*.json'
+      - 'scripts/build/prune-foreign-native-binaries.mjs'
+      - 'LICENSE'
+      - 'THIRD-PARTY-LICENSES.md'
+      - 'licenses/**'
   workflow_dispatch: {}
 
 permissions:
@@ -43,14 +51,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        base-image: ['node:22.22.3-alpine3.22', 'node:22.22.3-bookworm-slim']
+        base-image: ['node:24.24.0-alpine3.25', 'node:24.24.0-bookworm-slim']
     outputs:
       image-tag: ${{ steps.meta.outputs.tags }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4 # pii-allowlist: pinned action SHA
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4 # pii-allowlist: pinned action SHA
 
       - name: Docker meta
         id: meta
@@ -65,7 +73,7 @@ jobs:
             type=ref,event=pr
 
       - name: Build image (no push)
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7 # pii-allowlist: pinned action SHA
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7 # pii-allowlist: pinned action SHA
         with:
           context: .
           push: false
@@ -109,7 +117,7 @@ jobs:
       - name: Verify tini entrypoint
         run: |
           EP=$(docker inspect --format='{{json .Config.Entrypoint}}' index-server:test)
-          if ! echo "$EP" | grep -q "tini"; then
+          if ! grep -q "tini" <<< "$EP"; then
             echo "::error::Container should use tini as entrypoint"
             exit 1
           fi
@@ -142,11 +150,12 @@ jobs:
 
           # Verify security headers
           echo "=== Security headers ==="
-          curl -sI http://127.0.0.1:18787/api/status | head -20
-          curl -sI http://127.0.0.1:18787/api/status | grep -qi "x-content-type-options: nosniff" || {
+          headers=$(curl -sI http://127.0.0.1:18787/api/status)
+          head -20 <<< "$headers"
+          grep -qi "x-content-type-options: nosniff" <<< "$headers" || {
             echo "::warning::Missing X-Content-Type-Options header"
           }
-          curl -sI http://127.0.0.1:18787/api/status | grep -qi "x-frame-options" || {
+          grep -qi "x-frame-options" <<< "$headers" || {
             echo "::warning::Missing X-Frame-Options header"
           }
 
@@ -159,6 +168,35 @@ jobs:
             fi
           done
           echo "No development tools found in runtime image ✓"
+
+      # #745: the build stage prunes foreign-OS native binaries and refuses any
+      # left over. This re-checks the final layer, so a later COPY that brings
+      # node_modules (or anything else) in around the prune still goes red.
+      - name: Verify no foreign-OS native binaries in final layer
+        run: |
+          docker run --rm --entrypoint node \
+            -v "$PWD/scripts/build:/opt/check:ro" \
+            index-server:test /opt/check/prune-foreign-native-binaries.mjs --check --root /app
+
+      # #745: the image redistributes node_modules, so it carries its licence
+      # notices. Every text licenses/SOURCES.json names, plus LICENSE,
+      # THIRD-PARTY-LICENSES.md and CONTAINER-NOTICES.txt, must be in the final
+      # image and non-empty. The list comes from the checkout, not the image.
+      - name: Verify licence notices in final layer
+        run: |
+          docker run --rm --entrypoint node \
+            -v "$PWD/licenses:/opt/expected:ro" \
+            index-server:test -e '
+              const fs = require("fs");
+              const listed = Object.keys(JSON.parse(fs.readFileSync("/opt/expected/SOURCES.json", "utf8")));
+              const want = ["/app/LICENSE", "/app/THIRD-PARTY-LICENSES.md", "/app/licenses/CONTAINER-NOTICES.txt",
+                "/app/licenses/SOURCES.json", ...listed.map((f) => "/app/licenses/" + f)];
+              const bad = want.filter((f) => { try { return fs.statSync(f).size === 0; } catch { return true; } });
+              for (const f of want) console.log((bad.includes(f) ? "MISSING OR EMPTY " : "ok ") + f);
+              if (bad.length) {
+                console.log("::error::Licence notices missing or empty in the final image: " + bad.join(", "));
+                process.exit(1);
+              }'
 
       - name: Check image size
         run: |
@@ -182,10 +220,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4 # pii-allowlist: pinned action SHA
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4 # pii-allowlist: pinned action SHA
 
       - name: Build image for scanning
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7 # pii-allowlist: pinned action SHA
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7 # pii-allowlist: pinned action SHA
         with:
           context: .
           push: false
@@ -200,11 +238,13 @@ jobs:
           format: 'sarif'
           output: 'trivy-results.sarif'
           severity: 'CRITICAL,HIGH'
+          # Without this the SARIF format reports every severity and exit-code 1 fails the job on a LOW.
+          limit-severities-for-sarif: 'true'
           exit-code: '1'
 
       - name: Upload Trivy scan results
         if: always()
-        uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4 # pii-allowlist: pinned action SHA
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4 # pii-allowlist: pinned action SHA
         with:
           sarif_file: 'trivy-results.sarif'
           category: 'container-security'

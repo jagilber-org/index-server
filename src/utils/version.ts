@@ -26,27 +26,18 @@ function walkUpForPackageJson(startDir: string): string | undefined {
 }
 
 export function findPackageVersion(callerDirname: string): string {
-  // Self-location walk first: the server's own package.json is authoritative.
-  // Under MCP stdio launch, cwd is the client's directory — its package.json
-  // would shadow the server's version, which is strictly worse than 0.0.0
-  // because it is undetectable.
+  // Self-location walk only: the server's own package.json is authoritative.
+  // cwd is never consulted. Under MCP stdio launch it is the client's
+  // directory, and its package.json would shadow the server's version, which
+  // is strictly worse than 0.0.0 because it is undetectable.
   const selfVersion = walkUpForPackageJson(callerDirname);
   if (selfVersion) return selfVersion;
-
-  // cwd fallback
-  try {
-    const cwdPkg = path.join(process.cwd(), 'package.json');
-    if (fs.existsSync(cwdPkg)) {
-      const raw = JSON.parse(fs.readFileSync(cwdPkg, 'utf8'));
-      if (isValidVersion(raw?.version)) return raw.version;
-    }
-  } catch { /* try next */ }
 
   try {
     process.stderr.write(JSON.stringify({
       ts: new Date().toISOString(),
       level: 'WARN',
-      msg: `[version] could not resolve package version from callerDirname=${callerDirname}, cwd=${process.cwd()}. Reporting 0.0.0.`,
+      msg: `[version] could not resolve package version from callerDirname=${callerDirname}. Reporting 0.0.0.`,
       pid: process.pid
     }) + '\n');
   } catch { /* best-effort */ }

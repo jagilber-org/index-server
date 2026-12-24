@@ -56,7 +56,7 @@ permissions:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/index-server-image
-  NODE_VERSION: "22"
+  NODE_VERSION: "24"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -91,13 +91,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
 
       - name: Use Node.js ${{ env.NODE_VERSION }}
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
 
       - name: Install dependencies
         run: npm ci
+
+      # Release gate (#867, SR-02). `prepublishOnly` does not run when the
+      # publish job publishes a tarball, so the audit has to be a step here.
+      - name: Dependency audit (lockfile, prod, high+)
+        run: npm run audit
 
       - name: Typecheck
         run: npm run typecheck
@@ -108,6 +113,11 @@ jobs:
       - name: Build
         run: npm run build
 
+      # After Build: the check reads dist/dashboard/client, which a clean
+      # checkout does not have. Before Build it failed on every tag run.
+      - name: Third-party licence notices are current
+        run: npm run validate:npm-files
+
       - name: Unit test gate
         run: |
           mkdir -p test-results
@@ -116,19 +126,23 @@ jobs:
 
       - name: Crawl test logs (hygiene gate)
         if: always()
-        # Defaults (max-repeat=25, max-stack-warn=25). Known operational
-        # categories are signature-allowlisted in .crawl-logs-allowlist.
+        # Same budget as ci-self-hosted.yml (--max-stack-warn 15). The script's
+        # own default is 5, and the unit suite logs 8 WARN entries with a stack
+        # (quarantine and unreadable-schema rows), so without the flag this
+        # step failed on every run. Known operational categories are
+        # signature-allowlisted in .crawl-logs-allowlist.
         run: |
           node scripts/diagnostics/crawl-logs.mjs \
             --dir logs \
             --file test-results/test-output.log \
             --allowlist .crawl-logs-allowlist \
             --summary test-results/log-hygiene.json \
+            --max-stack-warn 15 \
             --strict
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7 # pii-allowlist: pinned action SHA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 # pii-allowlist: pinned action SHA
         with:
           name: test-results
           path: |
@@ -145,7 +159,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -157,8 +171,14 @@ jobs:
       - name: Pack
         run: npm pack
 
+      # What a user installs: the tarball resolved fresh, without this repo's
+      # overrides or lockfile. Fails on any high/critical advisory not accepted
+      # (with an expiry) in .audit-consumer-allowlist.json.
+      - name: Consumer install audit (packed tarball)
+        run: node scripts/ci/audit-consumer-install.mjs --tarball "$(find . -maxdepth 1 -name '*.tgz' | sort | head -1)"
+
       - name: Upload npm tarball
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7 # pii-allowlist: pinned action SHA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 # pii-allowlist: pinned action SHA
         with:
           name: npm-package
           path: "*.tgz"
@@ -174,11 +194,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4 # pii-allowlist: pinned action SHA
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4 # pii-allowlist: pinned action SHA
 
       - name: Log in to GHCR
         if: startsWith(github.ref, 'refs/tags/') || github.event.inputs.dry_run == 'false'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4 # pii-allowlist: pinned action SHA
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4 # pii-allowlist: pinned action SHA
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -196,7 +216,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7 # pii-allowlist: pinned action SHA
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7 # pii-allowlist: pinned action SHA
         with:
           context: .
           push: ${{ startsWith(github.ref, 'refs/tags/') || github.event.inputs.dry_run == 'false' }}
@@ -243,19 +263,18 @@ jobs:
       #   3. publish_npmjs override input (when not 'auto') overrides #1/#2
       #   4. Repo-level variable PUBLISH_NPMJS ('true'/'false')
       #   5. Default 'false' (gh-only behavior)
-      RELEASE_CHANNEL: ${{ github.event.inputs.release_channel || 'gh-only' }}
+      RELEASE_CHANNEL: ${{ github.event.inputs.release_channel || 'auto' }}
       # On tag push (no workflow_dispatch inputs), release_channel is null/empty
-      # and we treat that as 'gh-only' — i.e. npmjs publish stays OFF unless the
-      # caller explicitly opts in via workflow_dispatch. Repo variable
-      # PUBLISH_NPMJS is honored ONLY for workflow_dispatch with release_channel='auto'
-      # so a stale repo var can't silently re-enable npmjs publishes on tag push.
+      # and defaults to 'auto' — clean semver publishes to npmjs @latest,
+      # prerelease versions publish with @next. Use gh-only in workflow_dispatch
+      # to suppress npmjs when needed.
       PUBLISH_NPMJS: >-
         ${{ (github.event.inputs.publish_npmjs != null && github.event.inputs.publish_npmjs != 'auto')
             && github.event.inputs.publish_npmjs
             || (github.event.inputs.release_channel == 'next' || github.event.inputs.release_channel == 'latest') && 'true'
-            || (github.event.inputs.release_channel == 'gh-only' || github.event.inputs.release_channel == null || github.event.inputs.release_channel == '') && 'false'
+            || github.event.inputs.release_channel == 'gh-only' && 'false'
             || (vars.PUBLISH_NPMJS != '' && vars.PUBLISH_NPMJS)
-            || 'false' }}
+            || 'true' }}
       PUBLISH_GHPACKAGES: >-
         ${{ (github.event.inputs.publish_ghpackages != null && github.event.inputs.publish_ghpackages != 'auto')
             && github.event.inputs.publish_ghpackages
@@ -266,14 +285,14 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
           registry-url: "https://registry.npmjs.org"
 
       - name: Download npm package
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8 # pii-allowlist: pinned action SHA
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 # pii-allowlist: pinned action SHA
         with:
           name: npm-package
 
@@ -281,16 +300,25 @@ jobs:
         id: version
         run: |
           VERSION=$(node -e "console.log(require('./package.json').version)")
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "tag=v$VERSION" >> $GITHUB_OUTPUT
+          {
+            echo "version=$VERSION"
+            echo "tag=v$VERSION"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Generate changelog excerpt
         id: changelog
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           # Extract section for this version from CHANGELOG.md
-          ESCAPED=$(echo "$VERSION" | sed 's/[.[\*^$()+?{|\\]/\\&/g')
+          ESCAPED=${VERSION//./\\.}
           SECTION=$(sed -n "/^## \[${ESCAPED}\]/,/^## \[/p" CHANGELOG.md | sed '$d')
+          if [ -z "$SECTION" ]; then
+            # A release candidate (1.50.0-rc.1) has no section of its own:
+            # its notes are the section of the release it precedes.
+            BASE=${VERSION%%-*}
+            ESCAPED_BASE=${BASE//./\\.}
+            SECTION=$(sed -n "/^## \[${ESCAPED_BASE}\]/,/^## \[/p" CHANGELOG.md | sed '$d')
+          fi
           if [ -z "$SECTION" ]; then
             # Fallback: git log between tags
             PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
@@ -300,9 +328,11 @@ jobs:
               SECTION=$(git log --pretty=format:"- %s (%h)" -20)
             fi
           fi
-          echo "changes<<EOF" >> $GITHUB_OUTPUT
-          echo "$SECTION" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          {
+            echo "changes<<EOF"
+            echo "$SECTION"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Resolve publish targets
         id: targets
@@ -323,10 +353,12 @@ jobs:
               *)                                  DIST_TAG="latest" ;;
             esac
           fi
-          echo "npmjs=${PUBLISH_NPMJS}" >> "$GITHUB_OUTPUT"
-          echo "ghpackages=${PUBLISH_GHPACKAGES}" >> "$GITHUB_OUTPUT"
-          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
-          echo "dist_tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
+          {
+            echo "npmjs=${PUBLISH_NPMJS}"
+            echo "ghpackages=${PUBLISH_GHPACKAGES}"
+            echo "channel=${CHANNEL}"
+            echo "dist_tag=${DIST_TAG}"
+          } >> "$GITHUB_OUTPUT"
           echo "Publish targets resolved:"
           echo "  release_channel     : ${CHANNEL}"
           echo "  npm dist-tag        : ${DIST_TAG:-(none)}"
@@ -342,7 +374,7 @@ jobs:
       # ──────────────────────────────────────────────────────────────────
       - name: Configure npmjs registry
         if: steps.targets.outputs.npmjs == 'true'
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
           node-version: ${{ env.NODE_VERSION }}
           registry-url: "https://registry.npmjs.org"
@@ -367,15 +399,15 @@ jobs:
           PKG=$(node -p "require('./package.json').name")
           VERSION="${{ steps.version.outputs.version }}"
           if npm view "$PKG@$VERSION" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
-            echo "already_published=true" >> $GITHUB_OUTPUT
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
           else
-            echo "already_published=false" >> $GITHUB_OUTPUT
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish to npmjs
         if: steps.targets.outputs.npmjs == 'true' && steps.npmjs_status.outputs.already_published != 'true'
         run: |
-          TARBALL=$(ls *.tgz 2>/dev/null | head -1)
+          TARBALL=$(find . -maxdepth 1 -type f -name '*.tgz' -print -quit)
           DIST_TAG="${{ steps.targets.outputs.dist_tag }}"
           DIST_TAG="${DIST_TAG:-latest}"
           if [ -n "$TARBALL" ]; then
@@ -385,11 +417,49 @@ jobs:
           fi
 
       # ──────────────────────────────────────────────────────────────────
+      # POST-publish verification (#593, constitution CD-3).
+      #
+      # The `npm view` calls above are PRE-publish idempotency probes: they
+      # set already_published=true in order to SKIP publishing. Nothing
+      # confirmed that publication actually happened, which is how this
+      # workflow stayed green while publishing nothing to npmjs for ~3 months
+      # (npm `latest` sat at 1.32.0 from 2026-06-09 while the repo shipped
+      # through 1.42.x). This step fails the job — before the GitHub Release
+      # is created and before the MCP Registry publish that validates against
+      # npmjs — when the registry does not serve the released version.
+      #
+      # Runs whenever npmjs is a target, including the idempotent rerun where
+      # the publish step was skipped: "already published" is a claim worth
+      # verifying, not worth trusting.
+      # ──────────────────────────────────────────────────────────────────
+      - name: Verify npmjs publication
+        if: steps.targets.outputs.npmjs == 'true'
+        run: |
+          PKG=$(node -p "require('./package.json').name")
+          # Only assert the dist-tag pointer when this run actually published.
+          # On an idempotent rerun of an older tag the publish step is skipped
+          # and `latest` legitimately belongs to a newer release, so claiming
+          # the pointer would be a false red.
+          DIST_TAG=""
+          if [ "${{ steps.npmjs_status.outputs.already_published }}" != "true" ]; then
+            DIST_TAG="${{ steps.targets.outputs.dist_tag }}"
+            DIST_TAG="${DIST_TAG:-latest}"
+          else
+            echo "npmjs publish was skipped as already-published; verifying the version is served, not the dist-tag pointer."
+          fi
+          bash scripts/ci/verify-published-version.sh \
+            --package "$PKG" \
+            --version "${{ steps.version.outputs.version }}" \
+            --registry "https://registry.npmjs.org" \
+            --dist-tag "$DIST_TAG" \
+            --label "npmjs"
+
+      # ──────────────────────────────────────────────────────────────────
       # Publish to GitHub Packages npm registry. Auth uses GITHUB_TOKEN.
       # ──────────────────────────────────────────────────────────────────
       - name: Configure GitHub Packages registry
         if: steps.targets.outputs.ghpackages == 'true' && env.ALLOW_EXTERNAL_PUBLISH == 'true'
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
           node-version: ${{ env.NODE_VERSION }}
           registry-url: "https://npm.pkg.github.com"
@@ -402,9 +472,9 @@ jobs:
           PKG=$(node -p "require('./package.json').name")
           VERSION="${{ steps.version.outputs.version }}"
           if npm view "$PKG@$VERSION" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
-            echo "already_published=true" >> $GITHUB_OUTPUT
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
           else
-            echo "already_published=false" >> $GITHUB_OUTPUT
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN || secrets.GITHUB_TOKEN }}
@@ -414,10 +484,11 @@ jobs:
       # or the org enables public package creation. Don't fail the release on
       # this redundant target.
       - name: Publish to GitHub Packages
+        id: gpr_publish
         if: steps.targets.outputs.ghpackages == 'true' && env.ALLOW_EXTERNAL_PUBLISH == 'true' && steps.gpr_status.outputs.already_published != 'true'
         continue-on-error: true
         run: |
-          TARBALL=$(ls *.tgz 2>/dev/null | head -1)
+          TARBALL=$(find . -maxdepth 1 -type f -name '*.tgz' -print -quit)
           if [ -n "$TARBALL" ]; then
             npm publish "$TARBALL" --registry=https://npm.pkg.github.com
           else
@@ -426,12 +497,65 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN || secrets.GITHUB_TOKEN }}
 
+      # POST-publish verification for GitHub Packages (#593, CD-3).
+      # This target's publish step is deliberately continue-on-error (see the
+      # note above it), so verification mirrors that policy rather than
+      # overriding it: a tolerated publish failure downgrades to a visible
+      # warning instead of turning a redundant target into a release blocker.
+      # Every other path verifies for real. npmjs remains the hard gate.
+      - name: Verify GitHub Packages publication
+        if: steps.targets.outputs.ghpackages == 'true' && env.ALLOW_EXTERNAL_PUBLISH == 'true'
+        run: |
+          if [ "${{ steps.gpr_publish.outcome }}" = "failure" ]; then
+            echo "::warning::GitHub Packages publish failed and was tolerated (continue-on-error). Skipping registry verification for this redundant target; npmjs verification still gates the release."
+            exit 0
+          fi
+          PKG=$(node -p "require('./package.json').name")
+          bash scripts/ci/verify-published-version.sh \
+            --package "$PKG" \
+            --version "${{ steps.version.outputs.version }}" \
+            --registry "https://npm.pkg.github.com" \
+            --label "GitHub Packages"
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN || secrets.GITHUB_TOKEN }}
+
       # MCP Registry validates packages by querying public npmjs.org. Skip the
       # entire MCP publish path unless we also published to npmjs in this run.
+      #
+      # #872: mcp-publisher is handed the registry OIDC token or PAT below, so
+      # it is pinned to one release and its archive must match a SHA-256 before
+      # it is extracted. It used to be fetched from releases/latest unverified;
+      # guard:workflows now rejects a releases/latest/download URL.
+      #
+      # TO BUMP: pick a tag from
+      # https://github.com/modelcontextprotocol/registry/releases, open that
+      # release's registry_<version>_checksums.txt, and copy the
+      # mcp-publisher_linux_amd64.tar.gz and mcp-publisher_linux_arm64.tar.gz
+      # lines into the two SHA-256 values below, with the tag in
+      # MCP_PUBLISHER_VERSION. Change all three together, and keep the
+      # `pragma: allowlist secret` markers: detect-secrets reads any 64-hex
+      # value as a high-entropy secret, and these are public checksums.
       - name: Install mcp-publisher
         if: steps.targets.outputs.npmjs == 'true' && env.ALLOW_EXTERNAL_PUBLISH == 'true' && (env.MCP_USE_GITHUB_OIDC == 'true' || env.HAS_MCP_GITHUB_TOKEN == 'true')
+        env:
+          MCP_PUBLISHER_VERSION: v1.8.26
+          MCP_PUBLISHER_SHA256_LINUX_AMD64: 0236fbded8db89b856ac1497158895350e29343e57d6106647ee30cd570af2e6  # pragma: allowlist secret
+          MCP_PUBLISHER_SHA256_LINUX_ARM64: 7cbffa380b17607e9f1e29c5f4622b61cb012b201d51ae03714f20995165a730  # pragma: allowlist secret
         run: |
-          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+          set -euo pipefail
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64) arch=amd64; expected="$MCP_PUBLISHER_SHA256_LINUX_AMD64" ;;
+            Linux-aarch64 | Linux-arm64) arch=arm64; expected="$MCP_PUBLISHER_SHA256_LINUX_ARM64" ;;
+            *) echo "::error title=mcp-publisher::no pinned checksum for $(uname -s)-$(uname -m)"; exit 1 ;;
+          esac
+          asset="mcp-publisher_linux_${arch}.tar.gz"
+          curl -fsSL --retry 3 -o "$asset" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${asset}"
+          # sha256sum -c exits non-zero on a mismatch, and set -e stops the step
+          # before anything from the archive is extracted or run.
+          echo "${expected}  ${asset}" | sha256sum -c -
+          tar xzf "$asset" mcp-publisher
+          rm -f "$asset"
 
       - name: Select MCP Registry auth mode
         id: mcp_auth
@@ -471,14 +595,14 @@ jobs:
           if [ "$status" -eq 0 ]; then
             exit 0
           fi
-          if echo "$output" | grep -qi 'duplicate version'; then
+          if grep -qi 'duplicate version' <<< "$output"; then
             echo "MCP Registry version already exists; treating publish as idempotent."
             exit 0
           fi
           exit "$status"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3 # pii-allowlist: pinned action SHA
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3 # pii-allowlist: pinned action SHA
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: "Release ${{ steps.version.outputs.version }}"
@@ -514,5 +638,5 @@ jobs:
           files: |
             *.tgz
           draft: false
-          prerelease: ${{ contains(steps.version.outputs.version, '-') || steps.targets.outputs.channel != 'latest' }}
+          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
           generate_release_notes: false

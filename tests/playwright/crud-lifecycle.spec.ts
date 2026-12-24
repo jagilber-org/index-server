@@ -21,7 +21,7 @@ const CREATE_CONTENT = {
   requirement: 'recommended',
   categories: ['test', 'crud-lifecycle'],
   contentType: 'instruction',
-  schemaVersion: '4',
+  // No schemaVersion: the server stores entries at the current schema version (#867 round 4).
   status: 'review',
   classification: 'internal',
 };
@@ -49,7 +49,7 @@ async function apiRequest(page: Page, method: string, path: string, body?: objec
   const baseURL = page.url().replace(/\/admin.*$/, '');
   const resp = await page.request.fetch(`${baseURL}${path}`, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Index-Server': '1' },
     data: body ? JSON.stringify(body) : undefined,
   });
   let json: unknown = null;

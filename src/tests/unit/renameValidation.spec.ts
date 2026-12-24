@@ -17,9 +17,6 @@ describe('catalog to index rename validation', () => {
     it('indexLoader.ts exists (was catalogLoader.ts)', () => {
       expect(fs.existsSync(path.join(SRC, 'services', 'indexLoader.ts'))).toBe(true);
     });
-    it('indexRepository.ts exists (was catalogRepository.ts)', () => {
-      expect(fs.existsSync(path.join(SRC, 'services', 'indexRepository.ts'))).toBe(true);
-    });
     it('old catalogContext.ts no longer exists', () => {
       expect(fs.existsSync(path.join(SRC, 'services', 'catalogContext.ts'))).toBe(false);
     });
@@ -42,11 +39,6 @@ describe('catalog to index rename validation', () => {
       expect(content).toContain('export class IndexLoader');
       expect(content).not.toContain('CatalogLoader');
     });
-    it('indexRepository.ts exports FileIndexRepository (not FileCatalogRepository)', () => {
-      const content = fs.readFileSync(path.join(SRC, 'services', 'indexRepository.ts'), 'utf8');
-      expect(content).toContain('export class FileIndexRepository');
-      expect(content).not.toContain('FileCatalogRepository');
-    });
   });
 
   describe('no stale catalog imports in src/services/', () => {
@@ -66,9 +58,6 @@ describe('catalog to index rename validation', () => {
     const docsDir = path.resolve(SRC, '..', 'docs');
     it('docs/index_normalization.md exists', () => {
       expect(fs.existsSync(path.join(docsDir, 'index_normalization.md'))).toBe(true);
-    });
-    it('docs/index_quality_gates.md exists', () => {
-      expect(fs.existsSync(path.join(docsDir, 'index_quality_gates.md'))).toBe(true);
     });
     it('old docs/catalog_normalization.md no longer exists', () => {
       expect(fs.existsSync(path.join(docsDir, 'catalog_normalization.md'))).toBe(false);

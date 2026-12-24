@@ -21,6 +21,14 @@
 
     var _configRefreshTimer = null;
     var _lastSnapshot = { allFlags: [], byKey: {} };
+    // D-S1: what the last render put in each control, keyed by flag. A control
+    // whose value differs from this is an unsaved user edit.
+    var _renderedValues = {};
+    var _renderedHookSettings = {};
+    // Flags whose server value changed while the user was editing them:
+    // key -> server value shown in the row's notice until the edit is resolved.
+    var _conflicts = {};
+    var _lastFlagsJson = null;
 
     function snapshotFlags(allFlags) {
         var byKey = {};
@@ -64,32 +72,42 @@
         return edits;
     }
 
+    function applyFilter() {
+        var input = document.getElementById('cfg-flag-search');
+        if (!input) return;
+        var term = (input.value || '').toLowerCase();
+        var rows = document.querySelectorAll('.cfg-flag-row');
+        rows.forEach(function(row){
+            var key = (row.getAttribute('data-flag-key') || '').toLowerCase();
+            var desc = ((row.querySelector('.cfg-flag-desc') || {}).textContent || '').toLowerCase();
+            row.style.display = (!term || key.indexOf(term) !== -1 || desc.indexOf(term) !== -1) ? '' : 'none';
+        });
+    }
+
     function attachFilter() {
         var input = document.getElementById('cfg-flag-search');
         if (!input) return;
-        input.addEventListener('input', function(){
-            var term = (input.value || '').toLowerCase();
-            var rows = document.querySelectorAll('.cfg-flag-row');
-            rows.forEach(function(row){
-                var key = (row.getAttribute('data-flag-key') || '').toLowerCase();
-                var desc = ((row.querySelector('.cfg-flag-desc') || {}).textContent || '').toLowerCase();
-                row.style.display = (!term || key.indexOf(term) !== -1 || desc.indexOf(term) !== -1) ? '' : 'none';
-            });
-        });
+        input.addEventListener('input', applyFilter);
+    }
+
+    function setSectionCollapsed(section, collapsed) {
+        var body = section.querySelector('.cfg-section-body');
+        if (!body) return;
+        section.setAttribute('data-collapsed', collapsed ? 'true' : 'false');
+        if (collapsed) body.setAttribute('hidden', ''); else body.removeAttribute('hidden');
+        var toggle = section.querySelector('.cfg-section-toggle');
+        if (toggle) toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
     }
 
     function attachSectionToggles() {
         var headers = document.querySelectorAll('.cfg-section-header');
         headers.forEach(function(h){
             h.style.cursor = 'pointer';
+            // Click on the header or its button; the button also gets Enter/Space natively.
             h.addEventListener('click', function(){
                 var section = h.parentElement;
                 if (!section) return;
-                var body = section.querySelector('.cfg-section-body');
-                if (!body) return;
-                var collapsed = section.getAttribute('data-collapsed') === 'true';
-                section.setAttribute('data-collapsed', collapsed ? 'false' : 'true');
-                if (collapsed) body.removeAttribute('hidden'); else body.setAttribute('hidden', '');
+                setSectionCollapsed(section, section.getAttribute('data-collapsed') !== 'true');
             });
         });
     }
@@ -160,28 +178,198 @@
         // /api/admin/config/reset/:flag endpoint. Reserved for follow-up UI work.
     }
 
-    async function loadConfiguration() {
+    function controlSelector(el) {
+        if (!el || !el.getAttribute) return null;
+        var flagKey = el.getAttribute('data-flag-key');
+        if (flagKey && el.classList.contains('cfg-flag-input')) return '.cfg-flag-input[data-flag-key="' + flagKey + '"]';
+        var hookKey = el.getAttribute('data-hook-key');
+        if (hookKey) return '.cfg-hook-command-input[data-hook-key="' + hookKey + '"]';
+        if (el.id) return '#' + el.id;
+        return null;
+    }
+
+    function recordRenderedValues(target) {
+        _renderedValues = {};
+        _renderedHookSettings = {};
+        target.querySelectorAll('.cfg-flag-input').forEach(function(el){
+            var key = el.getAttribute('data-flag-key');
+            if (key) _renderedValues[key] = el.value;
+        });
+        target.querySelectorAll('[data-hook-setting-key]').forEach(function(el){
+            _renderedHookSettings[el.getAttribute('data-hook-setting-key')] = el.value;
+        });
+    }
+
+    /** Everything the user may be in the middle of, read before a re-render. */
+    function captureFormState(target) {
+        var state = { edits: {}, hookCommands: {}, hookSettings: {}, filter: null, collapsed: {}, focus: null, scrollY: 0 };
+        target.querySelectorAll('.cfg-flag-input').forEach(function(el){
+            var key = el.getAttribute('data-flag-key');
+            if (!key || !Object.prototype.hasOwnProperty.call(_renderedValues, key)) return;
+            if (el.value !== _renderedValues[key]) state.edits[key] = { value: el.value, baseline: _renderedValues[key] };
+        });
+        target.querySelectorAll('.cfg-hook-command-input').forEach(function(el){
+            var key = el.getAttribute('data-hook-key');
+            var pending = el.getAttribute('data-clear-pending') === 'true';
+            if (key && (el.value || pending)) state.hookCommands[key] = { value: el.value, clearPending: pending, placeholder: el.placeholder };
+        });
+        target.querySelectorAll('[data-hook-setting-key]').forEach(function(el){
+            var key = el.getAttribute('data-hook-setting-key');
+            if (key && el.value !== _renderedHookSettings[key]) state.hookSettings[key] = el.value;
+        });
+        var search = document.getElementById('cfg-flag-search');
+        if (search) state.filter = search.value;
+        target.querySelectorAll('.cfg-section[id]').forEach(function(sec){
+            state.collapsed[sec.id] = sec.getAttribute('data-collapsed') === 'true';
+        });
+        var active = document.activeElement;
+        if (active && target.contains(active)) {
+            var sel = controlSelector(active);
+            if (sel) {
+                state.focus = { selector: sel, start: null, end: null };
+                try { state.focus.start = active.selectionStart; state.focus.end = active.selectionEnd; } catch (_) { /* number/select inputs have no selection */ }
+            }
+        }
+        state.scrollY = (typeof window.scrollY === 'number') ? window.scrollY : 0;
+        return state;
+    }
+
+    function setConflictNotice(input, key, serverValue) {
+        var cell = input.closest('.cfg-flag-value') || input.parentElement;
+        if (!cell) return;
+        var old = cell.querySelector('.cfg-flag-conflict');
+        if (old) old.remove();
+        if (serverValue === undefined) return;
+        var note = document.createElement('div');
+        note.className = 'cfg-flag-conflict';
+        note.setAttribute('role', 'status');
+        note.textContent = 'Changed on the server to "' + serverValue + '" while you were editing. Your unsaved value is kept; Save to overwrite it.';
+        cell.appendChild(note);
+    }
+
+    /** Put the user's in-progress state back after a re-render (D-S1). */
+    function restoreFormState(target, state, opts) {
+        var discard = (opts && opts.discardKeys) || {};
+        var nextConflicts = {};
+        Object.keys(state.edits).forEach(function(key){
+            if (discard[key]) return;
+            var el = target.querySelector('.cfg-flag-input[data-flag-key="' + key + '"]');
+            if (!el || el.disabled) return;
+            var edit = state.edits[key];
+            var serverNow = el.value;
+            if (serverNow === edit.value) return; // the server caught up with the edit
+            if (serverNow !== edit.baseline) nextConflicts[key] = serverNow;
+            else if (Object.prototype.hasOwnProperty.call(_conflicts, key)) nextConflicts[key] = _conflicts[key];
+            el.value = edit.value;
+        });
+        _conflicts = nextConflicts;
+        Object.keys(_conflicts).forEach(function(key){
+            var el = target.querySelector('.cfg-flag-input[data-flag-key="' + key + '"]');
+            if (el) setConflictNotice(el, key, _conflicts[key]);
+        });
+        Object.keys(state.hookCommands).forEach(function(key){
+            var el = target.querySelector('.cfg-hook-command-input[data-hook-key="' + key + '"]');
+            if (!el) return;
+            var h = state.hookCommands[key];
+            el.value = h.value;
+            if (h.clearPending) {
+                el.setAttribute('data-clear-pending', 'true');
+                el.placeholder = h.placeholder;
+                var btn = target.querySelector('[data-hook-clear="' + key + '"]');
+                if (btn) btn.textContent = 'Undo clear';
+            }
+        });
+        Object.keys(state.hookSettings).forEach(function(key){
+            var el = target.querySelector('[data-hook-setting-key="' + key + '"]');
+            if (el) el.value = state.hookSettings[key];
+        });
+        Object.keys(state.collapsed).forEach(function(id){
+            var sec = document.getElementById(id);
+            if (sec && target.contains(sec)) setSectionCollapsed(sec, state.collapsed[id]);
+        });
+        if (state.filter !== null) {
+            var search = document.getElementById('cfg-flag-search');
+            if (search) { search.value = state.filter; applyFilter(); }
+        }
+        if (state.focus) {
+            var f = target.querySelector(state.focus.selector);
+            if (f && typeof f.focus === 'function') {
+                try { f.focus({ preventScroll: true }); } catch (_) { f.focus(); }
+                if (state.focus.start !== null && state.focus.start !== undefined) {
+                    try { f.setSelectionRange(state.focus.start, state.focus.end); } catch (_) { /* not a text control */ }
+                }
+            }
+        }
+        if (state.scrollY && typeof window.scrollTo === 'function') {
+            try { window.scrollTo(window.scrollX || 0, state.scrollY); } catch (_) { /* jsdom */ }
+        }
+    }
+
+    /** Drop a conflict notice once the field again matches the server value. */
+    function attachConflictResolver(target) {
+        if (target.__cfgConflictResolver) return;
+        var onEdit = function(ev){
+            var el = ev.target;
+            if (!el || !el.classList || !el.classList.contains('cfg-flag-input')) return;
+            var key = el.getAttribute('data-flag-key');
+            if (!key || !Object.prototype.hasOwnProperty.call(_conflicts, key)) return;
+            if (el.value === _renderedValues[key]) { delete _conflicts[key]; setConflictNotice(el, key, undefined); }
+        };
+        target.addEventListener('input', onEdit);
+        target.addEventListener('change', onEdit);
+        Object.defineProperty(target, '__cfgConflictResolver', { value: true });
+    }
+
+    function updateRefreshedMeta(target, timestamp, count) {
+        var meta = target.querySelector('.cfg-meta');
+        if (!meta) return;
+        var at = timestamp ? new Date(timestamp).toLocaleTimeString() : new Date().toLocaleTimeString();
+        meta.textContent = 'Last refreshed: ' + at + ' · ' + count + ' flags';
+    }
+
+    /**
+     * Fetch and render the Configuration tab.
+     * @param {{discardKeys?: Object<string, boolean>}} [opts] flags whose local
+     *   edits are dropped on this render (they were just saved).
+     */
+    async function loadConfiguration(opts) {
         var target = document.getElementById('config-form');
         if (!target) return;
-        target.classList.add('loading');
+        var rendered = !!target.querySelector('.cfg-panel');
+        if (!rendered) target.classList.add('loading');
         try {
             var res = await adminAuth.adminFetch('/api/admin/config');
             var data = await res.json();
             if (!data || !data.success) throw new Error((data && data.error) || 'Failed to load /api/admin/config');
             var allFlags = Array.isArray(data.allFlags) ? data.allFlags : [];
+            var json = JSON.stringify(allFlags);
+            var discarding = opts && opts.discardKeys && Object.keys(opts.discardKeys).length;
+            if (rendered && json === _lastFlagsJson && !discarding) {
+                // Nothing changed on the server: leave the form (and the user's
+                // focus, caret and edits) exactly as it is.
+                updateRefreshedMeta(target, data.timestamp, allFlags.length);
+                return;
+            }
+            var state = rendered ? captureFormState(target) : null;
             snapshotFlags(allFlags);
+            _lastFlagsJson = json;
             target.innerHTML = render.buildConfigPanel(allFlags, { timestamp: data.timestamp });
+            recordRenderedValues(target);
+            attachConflictResolver(target);
             attachFilter();
             attachSectionToggles();
             attachSaveAll();
             attachLifecycleHookManager();
             attachResetButtons();
+            if (state) restoreFormState(target, state, opts);
         } catch (e) {
             console.error('[admin.config] load failed', e);
             target.innerHTML = '<div class="error" role="alert">Failed to load configuration: '
                 + render.escapeHtml(e && e.message ? e.message : String(e)) + '</div>';
         } finally {
-            target.classList.remove('loading');
+            // 'config-loading' centres and dims the placeholder (opacity .7); it must not
+            // outlive it, or the whole rendered panel stays at 70% and fails contrast.
+            target.classList.remove('loading', 'config-loading');
         }
     }
 
@@ -224,7 +412,9 @@
             } else if (typeof showSuccess === 'function') {
                 showSuccess(msg);
             }
-            loadConfiguration();
+            var saved = {};
+            Object.keys(edits).forEach(function(k){ saved[k] = true; delete _conflicts[k]; });
+            loadConfiguration({ discardKeys: saved });
         } catch (e) {
             console.error('[admin.config] save failed', e);
             if (typeof showError === 'function') showError('Save failed: ' + (e && e.message ? e.message : String(e)));

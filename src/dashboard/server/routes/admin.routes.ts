@@ -12,6 +12,7 @@
  *         POST /admin/clear-metrics
  */
 
+import { withCatalogPreparationLock, CATALOG_LOCK_BUSY_MESSAGE } from '../../../services/storage/catalogPreparation.js';
 import fs from 'fs';
 import { Router, Request, Response, raw } from 'express';
 import { MetricsCollector } from '../MetricsCollector.js';
@@ -488,14 +489,17 @@ export function createAdminRoutes(metricsCollector: MetricsCollector): Router {
    * POST /api/admin/maintenance/restore - Restore a backup
    * body: { backupId: string }
    */
-  router.post('/admin/maintenance/restore', (req: Request, res: Response) => {
+  router.post('/admin/maintenance/restore', async (req: Request, res: Response) => {
     try {
       const { backupId } = req.body || {};
       logInfo('[admin] restore requested', { backupId });
-      const result = adminPanel.restoreBackup(backupId);
+      // #867 round 4 (R3-1): under the catalog's preparation lock, so no other process prepares it meanwhile.
+      const locked = await withCatalogPreparationLock(() => adminPanel.restoreBackup(backupId));
+      if (locked.busy) { res.status(503).set('Retry-After', '2').json({ success: false, error: CATALOG_LOCK_BUSY_MESSAGE, timestamp: Date.now() }); return; }
+      const result = locked.value;
       logInfo('[admin] restore result', { backupId, success: result.success, restored: result.restored ?? 0, message: result.message });
       if (result.success) {
-        res.json({ success: true, message: result.message, restored: result.restored, timestamp: Date.now() });
+        res.json({ success: true, message: result.message, restored: result.restored, ...(result.sqliteIngest ? { sqliteIngest: result.sqliteIngest } : {}), timestamp: Date.now() });
       } else {
         res.status(400).json({ success: false, error: result.message, timestamp: Date.now() });
       }
@@ -576,7 +580,7 @@ export function createAdminRoutes(metricsCollector: MetricsCollector): Router {
    * body: { manifest?: object, files: { [filename]: content } } or raw zip bytes
    * query: ?restore=1  - if set, immediately restore the imported backup (one-click "Restore from File")
    */
-  router.post('/admin/maintenance/backup/import', raw({ type: ['application/zip', 'application/octet-stream'], limit: '100mb' }), (req: Request, res: Response) => { // lgtm[js/missing-rate-limiting] — parent router applies rate-limit
+  router.post('/admin/maintenance/backup/import', raw({ type: ['application/zip', 'application/octet-stream'], limit: '100mb' }), async (req: Request, res: Response) => { // lgtm[js/missing-rate-limiting] — parent router applies rate-limit
     // Narrow req.query.restore safely — Express may return string | string[] | ParsedQs | ParsedQs[].
     // Only treat a literal scalar string '1' / 'true' (case-insensitive) as opt-in; arrays/objects are rejected.
     const restoreParam = req.query?.restore;
@@ -637,12 +641,14 @@ export function createAdminRoutes(metricsCollector: MetricsCollector): Router {
 
       if (wantRestore && importResult.backupId) {
         logInfo('[admin] backup/import auto-restore start', { backupId: importResult.backupId });
-        const restoreResult = adminPanel.restoreBackup(importResult.backupId);
+        const locked = await withCatalogPreparationLock(() => adminPanel.restoreBackup(importResult.backupId!)); // #867 round 4 (R3-1)
+        if (locked.busy) return res.status(503).set('Retry-After', '2').json({ success: false, error: `Imported as ${importResult.backupId}; not restored: ${CATALOG_LOCK_BUSY_MESSAGE}`, backupId: importResult.backupId, timestamp: Date.now() });
+        const restoreResult = locked.value;
         logInfo('[admin] backup/import auto-restore result', { backupId: importResult.backupId, success: restoreResult.success, restored: restoreResult.restored ?? 0, message: restoreResult.message });
         if (!restoreResult.success) {
           return res.status(500).json({ success: false, error: `Imported as ${importResult.backupId} but restore failed: ${restoreResult.message}`, backupId: importResult.backupId, files: importResult.files, restored: 0, timestamp: Date.now() });
         }
-        return res.json({ success: true, message: `Imported and restored ${importResult.backupId} (${restoreResult.restored ?? 0} files)`, backupId: importResult.backupId, files: importResult.files, restored: restoreResult.restored ?? 0, restored_applied: true, timestamp: Date.now() });
+        return res.json({ success: true, message: `Imported and restored ${importResult.backupId} (${restoreResult.restored ?? 0} files)`, backupId: importResult.backupId, files: importResult.files, restored: restoreResult.restored ?? 0, restored_applied: true, ...(restoreResult.sqliteIngest ? { sqliteIngest: restoreResult.sqliteIngest } : {}), timestamp: Date.now() });
       }
 
       return res.json({ success: true, message: importResult.message, backupId: importResult.backupId, files: importResult.files, timestamp: Date.now() });

@@ -23,9 +23,17 @@
 param(
     [switch]$Force,
     [string]$Suite = 'codeql/javascript-queries:codeql-suites/javascript-security-extended.qls',
-    [double]$FailThreshold = 9.0,
+    # 7.0 = CodeQL "high". GitHub code scanning on the public mirror reports high
+    # findings on a pull request; at 9.0 this hook saw them and passed (#872).
+    [double]$FailThreshold = 7.0,
     [string]$DbPath,
-    [string]$BaselinePath = '.codeql/baseline.sarif',
+    # Committed, compact: { "<rule>|<file>": <count> }. Counts, not line numbers,
+    # so an unrelated edit above a known finding does not turn it into a new one.
+    [string]$BaselinePath = '.github/codeql/baseline.json',
+    # Rewrite $BaselinePath from this run's findings and exit 0.
+    [switch]$UpdateBaseline,
+    # Skip the database build and analysis and triage this SARIF file instead.
+    [string]$TriageOnly,
     [string]$OutputPath,
     [string]$LogDir,
     [string]$Language,
@@ -58,6 +66,7 @@ if (-not (Test-Path -LiteralPath $LogDir)) {
     New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 }
 
+if (-not $TriageOnly) {
 if ($env:SKIP_CODEQL -eq '1' -and -not $Force) {
     [Console]::Error.WriteLine('[codeql-pre-push] SKIPPED (SKIP_CODEQL=1) -- audit:' + (Get-Date -Format o))
     exit 0
@@ -107,7 +116,7 @@ if (-not (Test-Path -LiteralPath $dbDir)) {
         Write-Host "[codeql-pre-push] DB at $DbPath is unfinalized -- rebuilding"
     } else {
         $dbStamp = (Get-Item $dbDir).LastWriteTime
-        $newer = Get-ChildItem -Path src, scripts -Recurse -Include *.ts, *.tsx, *.js, *.cjs, *.mjs -File -ErrorAction SilentlyContinue |
+        $newer = Get-ChildItem -Path src, scripts, tests -Recurse -Include *.ts, *.tsx, *.js, *.cjs, *.mjs -File -ErrorAction SilentlyContinue |
             Where-Object { $_.LastWriteTime -gt $dbStamp } |
             Select-Object -First 1
         if ($newer) {
@@ -177,32 +186,32 @@ if ($analyzeExitCode -ne 0) {
 }
 Write-Host "[codeql-pre-push] analyzed in $([math]::Round($sw2.Elapsed.TotalSeconds,1))s"
 
-# 4. Triage SARIF: fail on >= $FailThreshold severity in src/ or scripts/
+} # end: not -TriageOnly
+
+# 4. Triage SARIF: fail on a finding >= $FailThreshold in src/, scripts/ or
+#    tests/ that the committed baseline does not already account for.
+if ($TriageOnly) { $OutputPath = $TriageOnly }
 $sarif = Get-Content $OutputPath -Raw | ConvertFrom-Json
 $rules = @{}
 foreach ($r in $sarif.runs[0].tool.driver.rules) { $rules[$r.id] = $r }
-$baselineKeys = @{}
-if (Test-Path $BaselinePath) {
-    $base = Get-Content $BaselinePath -Raw | ConvertFrom-Json
-    foreach ($r in $base.runs[0].results) {
-        $loc = $r.locations[0].physicalLocation
-        $key = '{0}|{1}|{2}' -f $r.ruleId, $loc.artifactLocation.uri, $loc.region.startLine
-        $baselineKeys[$key] = $true
-    }
+foreach ($ext in @($sarif.runs[0].tool.extensions)) {
+    foreach ($r in @($ext.rules)) { if ($r -and $r.id) { $rules[$r.id] = $r } }
 }
 
-$critical = @()
+$found = @{}
+$details = @{}
 foreach ($r in $sarif.runs[0].results) {
     $loc = $r.locations[0].physicalLocation
     $uri = $loc.artifactLocation.uri
     # Only enforce on first-party source (skip dist/, node_modules, etc.)
-    if ($uri -notmatch '^(src|scripts)/') { continue }
+    if ($uri -notmatch '^(src|scripts|tests)/') { continue }
     $rule = $rules[$r.ruleId]
     $sev = if ($rule.properties.'security-severity') { [double]$rule.properties.'security-severity' } else { 0.0 }
     if ($sev -lt $FailThreshold) { continue }
-    $key = '{0}|{1}|{2}' -f $r.ruleId, $uri, $loc.region.startLine
-    if ($baselineKeys.ContainsKey($key)) { continue }
-    $critical += [pscustomobject]@{
+    $key = '{0}|{1}' -f $r.ruleId, $uri
+    $found[$key] = 1 + [int]$found[$key]
+    if (-not $details.ContainsKey($key)) { $details[$key] = @() }
+    $details[$key] += [pscustomobject]@{
         Severity = $sev
         Rule     = $r.ruleId
         File     = $uri
@@ -211,17 +220,44 @@ foreach ($r in $sarif.runs[0].results) {
     }
 }
 
+if ($UpdateBaseline) {
+    $ordered = [ordered]@{}
+    foreach ($k in ($found.Keys | Sort-Object)) { $ordered[$k] = $found[$k] }
+    $parent = Split-Path -Parent $BaselinePath
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    [System.IO.File]::WriteAllText((Join-Path (Get-Location) $BaselinePath), (($ordered | ConvertTo-Json) -replace "`r`n", "`n") + "`n")
+    $total = ($found.Values | Measure-Object -Sum).Sum
+    Write-Host "[codeql-pre-push] baseline written to ${BaselinePath}: $total finding(s) in $($found.Count) rule/file pair(s) at severity >= $FailThreshold"
+    exit 0
+}
+
+$baseline = @{}
+if (Test-Path -LiteralPath $BaselinePath) {
+    $base = Get-Content -LiteralPath $BaselinePath -Raw | ConvertFrom-Json
+    foreach ($prop in $base.PSObject.Properties) { $baseline[$prop.Name] = [int]$prop.Value }
+}
+
+$critical = @()
+foreach ($key in ($found.Keys | Sort-Object)) {
+    $allowed = [int]$baseline[$key]
+    if ($found[$key] -le $allowed) { continue }
+    $critical += [pscustomobject]@{ Key = $key; Found = $found[$key]; Allowed = $allowed; Items = $details[$key] }
+}
+
 if ($critical.Count -gt 0) {
-    [Console]::Error.WriteLine("`n[codeql-pre-push] FAIL: $($critical.Count) finding(s) at severity >= $FailThreshold (not in baseline):`n")
-    foreach ($f in $critical) {
-        [Console]::Error.WriteLine(("  [{0}] {1}" -f $f.Severity, $f.Rule))
-        [Console]::Error.WriteLine(("    {0}:{1}" -f $f.File, $f.Line))
-        [Console]::Error.WriteLine(("    {0}" -f ($f.Message -replace "`n", ' ')))
+    $over = ($critical | ForEach-Object { $_.Found - $_.Allowed } | Measure-Object -Sum).Sum
+    [Console]::Error.WriteLine("`n[codeql-pre-push] FAIL: $over finding(s) at severity >= $FailThreshold beyond the baseline:`n")
+    foreach ($c in $critical) {
+        [Console]::Error.WriteLine(("  {0}  (found {1}, baseline {2})" -f $c.Key, $c.Found, $c.Allowed))
+        foreach ($f in $c.Items) {
+            [Console]::Error.WriteLine(("    [{0}] {1}:{2}  {3}" -f $f.Severity, $f.File, $f.Line, ($f.Message -replace "`n", ' ')))
+        }
     }
-    [Console]::Error.WriteLine("`nPush blocked. Fix the findings or update baseline:")
-    [Console]::Error.WriteLine("  Copy-Item $OutputPath $BaselinePath  # accept current findings as baseline")
+    [Console]::Error.WriteLine("`nPush blocked. Fix the findings. Only when a finding is a reviewed false positive:")
+    [Console]::Error.WriteLine("  pwsh -NoProfile -File scripts/hooks/run-codeql-pre-push.ps1 -Force -UpdateBaseline")
     exit 1
 }
 
-Write-Host "[codeql-pre-push] OK: 0 new findings >= $FailThreshold severity in src/ or scripts/"
+$known = ($found.Values | Measure-Object -Sum).Sum
+Write-Host "[codeql-pre-push] OK: 0 findings >= $FailThreshold severity beyond the baseline in src/, scripts/ or tests/ ($([int]$known) baselined)"
 exit 0

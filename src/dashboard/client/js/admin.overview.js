@@ -16,6 +16,9 @@
             const healthData = healthRes.status==='fulfilled' ? await healthRes.value.json().catch(()=> ({})) : {};
             if(statsData?.success && statsData.stats){
                 window.statsAvailable = true; displaySystemStats(statsData.stats);
+            } else if (window.adminReadiness && window.adminReadiness.preparing) {
+                // #867: the catalog is being prepared; admin.readiness.js reloads this section when it is ready.
+                window.statsAvailable = false; const statsEl = document.getElementById('system-stats'); if(statsEl) statsEl.innerHTML = '<div class="preparing-message">Waiting for the catalog to be prepared…</div>';
             } else {
                 window.statsAvailable = false; const statsEl = document.getElementById('system-stats'); if(statsEl) statsEl.innerHTML = '<div class="error-message">Stats unavailable</div>';
             }
@@ -64,31 +67,31 @@
             </div>
             <hr style="opacity:.15;margin:6px 0;"/>
             <div class="stat-row">
-                <span class="stat-label" style="opacity:.8">index Accepted</span>
+                <span class="stat-label">Index Accepted</span>
                 <span class="stat-value">${stats.indexStats?.acceptedInstructions ?? stats.indexStats?.totalInstructions ?? '—'}</span>
             </div>
             <div class="stat-row" title="Files scanned on disk during last index load (equals accepted + skipped)">
-                <span class="stat-label" style="opacity:.8">index Files</span>
+                <span class="stat-label">Index Files</span>
                 <span class="stat-value">${stats.indexStats?.rawFileCount ?? '—'}</span>
             </div>
             <div class="stat-row" title="Files that failed validation/normalization during last index load (scanned - accepted)">
-                <span class="stat-label" style="opacity:.8">index Skipped</span>
+                <span class="stat-label">Index Skipped</span>
                 <span class="stat-value">${stats.indexStats?.skippedInstructions ?? '—'}</span>
             </div>
             <div class="stat-row">
-                <span class="stat-label" style="opacity:.8">index Version</span>
+                <span class="stat-label">Index Version</span>
                 <span class="stat-value">${stats.indexStats?.version ?? '—'}</span>
             </div>
             <div class="stat-row">
-                <span class="stat-label" style="opacity:.8">Schema Version</span>
+                <span class="stat-label">Schema Version</span>
                 <span class="stat-value">${stats.indexStats?.schemaVersion ?? 'unknown'}</span>
             </div>
             <div class="stat-row">
-                <span class="stat-label" style="opacity:.8">Last Updated</span>
+                <span class="stat-label">Last Updated</span>
                 <span class="stat-value">${stats.indexStats?.lastUpdated ? new Date(stats.indexStats.lastUpdated).toLocaleString() : 'N/A'}</span>
             </div>
         `;
-        const el = document.getElementById('system-stats'); if(el) el.innerHTML = html;
+        const el = document.getElementById('system-stats'); if(el){ el.innerHTML = html; el.classList.remove('loading'); }
 
         const perfParts = [];
         perfParts.push(`
@@ -118,7 +121,7 @@
                     </div>`);
             }
         } catch(e) { /* ignore */ }
-        const perfEl = document.getElementById('performance-stats'); if(perfEl) perfEl.innerHTML = perfParts.join('');
+        const perfEl = document.getElementById('performance-stats'); if(perfEl){ perfEl.innerHTML = perfParts.join(''); perfEl.classList.remove('loading'); }
 
         displayToolMetrics(stats);
     }
@@ -186,7 +189,7 @@
                 if (rec.lastSignal) { withSignal++; signalCounts[rec.lastSignal] = (signalCounts[rec.lastSignal] || 0) + 1; }
             });
 
-            var colors = { 'outdated': '#f2495c', 'not-relevant': '#ff9830', 'helpful': '#73bf69', 'applied': '#5794f2' };
+            var colors = { 'outdated': '#f87171', 'not-relevant': '#ff9830', 'helpful': '#73bf69', 'applied': '#5794f2' };
             var summaryHtml = '<div class="stat-row"><span class="stat-label">Instructions with Usage</span><span class="stat-value">' + entries.length + '</span></div>';
             summaryHtml += '<div class="stat-row"><span class="stat-label">Total Usage Count</span><span class="stat-value">' + totalUsage + '</span></div>';
             summaryHtml += '<div class="stat-row"><span class="stat-label">Instructions with Signals</span><span class="stat-value">' + withSignal + '</span></div>';
@@ -205,7 +208,7 @@
                     var id = e[0]; var rec = e[1];
                     var c = colors[rec.lastSignal] || '#888';
                     var badge = '<span style="background:' + c + '22;color:' + c + ';border:1px solid ' + c + '44;padding:1px 6px;border-radius:3px;font-size:10px;font-weight:600;">' + rec.lastSignal + '</span>';
-                    var comment = rec.lastComment ? ' <span style="opacity:.5;font-size:10px;" title="' + (rec.lastComment || '').replace(/"/g, '&quot;').slice(0,200) + '">💬</span>' : '';
+                    var comment = rec.lastComment ? ' <span style="font-size:10px;" title="' + (rec.lastComment || '').replace(/"/g, '&quot;').slice(0,200) + '">💬</span>' : '';
                     summaryHtml += '<div style="display:flex;justify-content:space-between;align-items:center;padding:2px 0;font-size:11px;"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%;" title="' + id + '">' + id + '</span><span>' + badge + ' <span style="opacity:.6;">(' + (rec.usageCount || 0) + ' uses)</span>' + comment + '</span></div>';
                 });
             }

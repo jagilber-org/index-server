@@ -4,7 +4,11 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Index Server Admin</title>
+    <link rel="icon" href="data:,">
     <link rel="stylesheet" href="css/admin.css">
+    <link rel="stylesheet" href="css/admin.revisions.css">
+    <!-- Not deferred: it must see the first requests the page makes (catalog preparation, #867). -->
+    <script src="js/admin.readiness.js"></script>
     <script defer src="js/admin.utils.js"></script>
     <script defer src="js/admin.auth.js"></script>
     <script defer src="js/admin.overview.js"></script>
@@ -14,6 +18,8 @@
     <script defer src="js/admin.graph.js"></script>
     <script defer src="js/marked.umd.js"></script>
     <script defer src="js/admin.instructions.js"></script>
+    <script defer src="js/admin.revisions.js"></script>
+    <script defer src="js/admin.revisions.tab.js"></script>
     <script defer src="js/admin.logs.js"></script>
     <script defer src="js/admin.maintenance.js"></script>
     <script defer src="js/admin.config.render.js"></script>
@@ -26,6 +32,7 @@
     <script defer src="js/admin.embeddings.js"></script>
     <script defer src="js/admin.messaging.js"></script>
     <script defer src="js/admin.sqlite.js"></script>
+    <script defer src="js/admin.storage.js"></script>
     <script defer src="js/admin.boot.js"></script>
     <script defer src="js/admin.feedback.js"></script>
     <script defer src="js/admin.nav-bubbles.js"></script>
@@ -39,7 +46,7 @@
                 <div class="hdr-status-right">
                     <span id="auth-indicator" class="auth-indicator"></span>
                     <span id="health-badge" class="health-badge" title="Server health">…</span>
-                    <span id="storage-badge" class="storage-badge" style="display:none;"></span>
+                    <span id="storage-badge" class="storage-badge" hidden></span>
                     <div id="instances-widget" class="instances-widget" style="display:none;">
                         <button id="instances-badge" class="instances-badge" title="Running instances">
                             <span id="instances-count">1</span> instance<span id="instances-plural">s</span>
@@ -56,21 +63,26 @@
                 <div id="buildMeta" class="build-meta">Loading build metadata…</div>
                 <div id="headerLinks" class="header-links"></div>
             </div>
+            <div id="storage-unusable-banner" class="storage-unusable-banner" role="alert" hidden><span class="storage-unusable-title">⛔ The catalog database cannot be used.</span> <span data-storage-unusable-text></span> <span class="storage-unusable-effect">Reads come from the catalog's JSON files and writes are refused until this is fixed.</span></div>
+            <div id="storage-warning-banner" class="storage-warning-banner" role="status" hidden><span class="storage-warning-icon" aria-hidden="true">⚠</span><span class="storage-warning-label">Storage:</span> <span data-storage-warning-text></span><button type="button" class="action-btn xs" data-storage-warning-dismiss aria-label="Dismiss the storage warning for this session">Dismiss</button></div>
+            <div id="storage-note" class="storage-note" hidden></div>
+            <div id="catalog-preparing-note" class="catalog-preparing-note" role="status" hidden></div>
             <!-- Row 3: navigation -->
             <div class="admin-nav">
                 <!-- Added explicit data-section attributes so JS can reliably map buttons to sections after HTML refactor -->
                 <!-- Redundant inline onclick fallback keeps basic navigation working even if JS wiring changes -->
-                <button class="nav-btn active" data-section="overview" onclick="window.showSection && window.showSection('overview')">Overview</button>
-                <button class="nav-btn" data-section="config" onclick="window.showSection && window.showSection('config')">Configuration</button>
-                <button id="nav-sessions" class="nav-btn" data-section="sessions" onclick="window.showSection && window.showSection('sessions')">Sessions</button>
-                <button class="nav-btn" data-section="maintenance" onclick="window.showSection && window.showSection('maintenance')">Maintenance</button>
-                <button class="nav-btn" data-section="monitoring" onclick="window.showSection && window.showSection('monitoring')">Monitoring<span id="nav-events-bubble" class="nav-bubble" hidden></span></button>
-                <button class="nav-btn" data-section="instructions" onclick="window.showSection && window.showSection('instructions')">Instructions<span id="nav-instructions-bubble" class="nav-bubble" hidden></span></button>
-                <button class="nav-btn" data-section="graph" onclick="window.showSection && window.showSection('graph')">Graph</button>
-                <button class="nav-btn" data-section="embeddings" onclick="window.showSection && window.showSection('embeddings')">Embeddings</button>
-                <button class="nav-btn" data-section="messaging" data-feature="messaging" onclick="window.showSection && window.showSection('messaging')">Messaging<span id="nav-messaging-bubble" class="nav-bubble" hidden></span></button>
-                <button class="nav-btn" data-section="feedback" onclick="window.showSection && window.showSection('feedback')">Feedback<span id="nav-feedback-bubble" class="nav-bubble" hidden></span></button>
-                <button class="nav-btn" data-section="sqlite" id="nav-sqlite" onclick="window.showSection && window.showSection('sqlite')" style="display:none">SQLite</button>
+                <button class="nav-btn active" data-section="overview" data-onclick="window.showSection && window.showSection('overview')">Overview</button>
+                <button class="nav-btn" data-section="config" data-onclick="window.showSection && window.showSection('config')">Configuration</button>
+                <button id="nav-sessions" class="nav-btn" data-section="sessions" data-onclick="window.showSection && window.showSection('sessions')">Sessions</button>
+                <button class="nav-btn" data-section="maintenance" data-onclick="window.showSection && window.showSection('maintenance')">Maintenance</button>
+                <button class="nav-btn" data-section="monitoring" data-onclick="window.showSection && window.showSection('monitoring')">Monitoring<span id="nav-events-bubble" class="nav-bubble" hidden></span></button>
+                <button class="nav-btn" data-section="instructions" data-onclick="window.showSection && window.showSection('instructions')">Instructions<span id="nav-instructions-bubble" class="nav-bubble" hidden></span></button>
+                <button class="nav-btn" data-section="revisions" title="Revision history: saved versions, retention and restore" data-onclick="window.showSection && window.showSection('revisions')">Revisions</button>
+                <button class="nav-btn" data-section="graph" data-onclick="window.showSection && window.showSection('graph')">Graph</button>
+                <button class="nav-btn" data-section="embeddings" data-onclick="window.showSection && window.showSection('embeddings')">Embeddings</button>
+                <button class="nav-btn" data-section="messaging" data-feature="messaging" data-onclick="window.showSection && window.showSection('messaging')">Messaging<span id="nav-messaging-bubble" class="nav-bubble" hidden></span></button>
+                <button class="nav-btn" data-section="feedback" data-onclick="window.showSection && window.showSection('feedback')">Feedback<span id="nav-feedback-bubble" class="nav-bubble" hidden></span></button>
+                <button class="nav-btn" data-section="sqlite" id="nav-sqlite" data-onclick="window.showSection && window.showSection('sqlite')" style="display:none">SQLite</button>
             </div>
         </div>
 
@@ -202,15 +214,15 @@
                 </div>
                 <div id="graph-toolbar" class="graph-toolbar toolbar mb-lg">
                     <label class="block order-0">Sel Categories
-                        <select id="drill-categories" multiple size="5" onchange="coordinatedFilterChanged()"></select>
+                        <select id="drill-categories" multiple size="5"></select>
                     </label>
                     <label class="block order-1">Sel Instructions
-                        <select id="drill-instructions" multiple size="5" onchange="coordinatedFilterChanged()"></select>
+                        <select id="drill-instructions" multiple size="5"></select>
                     </label>
                     <div class="stack order-2">
-                        <button class="action-btn sm" title="Reload categories list" onclick="refreshDrillCategories()">🔄 Load Categories</button>
-                        <button class="action-btn sm btn-info" title="Load instructions (all or filtered by selected categories)" onclick="loadDrillInstructions()">📥 Load Instructions</button>
-                        <button class="action-btn sm btn-success-gradient" title="Clear selections" onclick="clearSelections()">🧹 Clear Selections</button>
+                        <button class="action-btn sm" title="Reload categories list" data-onclick="refreshDrillCategories()">🔄 Load Categories</button>
+                        <button class="action-btn sm btn-info" title="Load instructions (all or filtered by selected categories)" data-onclick="loadDrillInstructions()">📥 Load Instructions</button>
+                        <button class="action-btn sm btn-success-gradient" title="Clear selections" data-onclick="clearSelections()">🧹 Clear Selections</button>
                     </div>
                     <label class="block layout-label" title="Graph layout engine (elk = hierarchical; default = Mermaid native)"><span class="lbl-icon">🧩</span><span>Layout</span>
                         <select id="graph-layout" class="form-input pill">
@@ -273,10 +285,10 @@
                 <summary>📝 Mermaid Source</summary>
                 <div class="admin-card">
                     <div class="source-actions">
-                        <button id="graph-copy-btn" class="action-btn btn-info" title="Copy Mermaid source to clipboard" onclick="window.copyMermaidSource && window.copyMermaidSource()">📋 Copy Source</button>
-                        <button id="graph-edit-btn" class="action-btn btn-edit" title="Edit Mermaid source inline" onclick="window.toggleGraphEdit && window.toggleGraphEdit()">✏️ Edit Source</button>
-                        <button id="graph-apply-btn" class="action-btn btn-success-gradient" style="display:none" title="Apply manual edits" onclick="window.applyGraphEdit && window.applyGraphEdit()">💾 Apply Edits</button>
-                        <button id="graph-cancel-btn" class="action-btn danger" style="display:none;" title="Cancel manual edits" onclick="window.cancelGraphEdit && window.cancelGraphEdit()">↩️ Cancel Edit</button>
+                        <button id="graph-copy-btn" class="action-btn btn-info" title="Copy Mermaid source to clipboard" data-onclick="window.copyMermaidSource && window.copyMermaidSource()">📋 Copy Source</button>
+                        <button id="graph-edit-btn" class="action-btn btn-edit" title="Edit Mermaid source inline" data-onclick="window.toggleGraphEdit && window.toggleGraphEdit()">✏️ Edit Source</button>
+                        <button id="graph-apply-btn" class="action-btn btn-success-gradient" style="display:none" title="Apply manual edits" data-onclick="window.applyGraphEdit && window.applyGraphEdit()">💾 Apply Edits</button>
+                        <button id="graph-cancel-btn" class="action-btn danger" style="display:none;" title="Cancel manual edits" data-onclick="window.cancelGraphEdit && window.cancelGraphEdit()">↩️ Cancel Edit</button>
                         <label class="graph-auto-label"><input type="checkbox" id="graph-auto-render" checked> auto-render</label>
                     </div>
                     <div id="graph-mermaid-wrapper" class="graph-wrapper">
@@ -309,12 +321,12 @@
                     </div>
                     <div id="sessions-list" class="loading index-list">Loading sessions...</div>
                     <div id="sessions-pagination" class="index-pagination sessions-pagination" style="display:none">
-                        <button data-role="prev-page" class="action-btn page-btn" onclick="setSessionsPage(window.__sessionsPage-1)">Prev</button>
+                        <button data-role="prev-page" class="action-btn page-btn">Prev</button>
                         <div data-role="page-info" class="page-info">Page 1 / 1</div>
-                        <button data-role="next-page" class="action-btn page-btn" onclick="setSessionsPage(window.__sessionsPage+1)">Next</button>
+                        <button data-role="next-page" class="action-btn page-btn">Next</button>
                         <label class="page-size-label">
                             Size
-                            <select data-role="page-size" class="form-input page-size-select" onchange="changeSessionsPageSize(parseInt(this.value,10))">
+                            <select data-role="page-size" class="form-input page-size-select">
                                 <option value="10">10</option>
                                 <option value="25" selected>25</option>
                                 <option value="50">50</option>
@@ -323,8 +335,8 @@
                         </label>
                     </div>
                     <div class="session-actions">
-                        <button class="action-btn">Create Test Session</button>
-                        <button class="action-btn">🔄 Refresh</button>
+                        <button class="action-btn" data-session-action="create-test">Create Test Session</button>
+                        <button class="action-btn" data-session-action="refresh">🔄 Refresh</button>
                     </div>
                 </div>
                 <div class="admin-card mt-xxl">
@@ -341,14 +353,14 @@
                     </div>
                     <div class="flex-row mb-md">
                         <label class="form-label-sm">Limit
-                            <select id="session-history-limit" class="form-input w-80" onchange="refreshSessionHistory()">
+                            <select id="session-history-limit" class="form-input w-80" data-onchange="refreshSessionHistory()">
                                 <option value="25">25</option>
                                 <option value="50" selected>50</option>
                                 <option value="100">100</option>
                                 <option value="250">250</option>
                             </select>
                         </label>
-                        <button class="action-btn">🔄 Refresh History</button>
+                        <button class="action-btn" data-session-action="refresh-history">🔄 Refresh History</button>
                     </div>
                     <div id="session-history-list" class="loading index-list">History not loaded...</div>
                 </div>
@@ -377,14 +389,14 @@
                         <button id="btn-restart-server" class="action-btn danger" data-op="restart-server" title="Gracefully restart the server">🔄 Restart Server</button>
                     </div>
                     <div class="action-buttons sys-ops flex-row" style="margin-top:8px;">
-                        <button class="action-btn success" onclick="exportBackupToFile()" title="Export the selected backup to a downloadable backup file">📥 Backup to File</button>
-                        <button class="action-btn primary" onclick="importBackupFromFile()" title="Import a backup from a JSON bundle or zip file">📤 Restore from File</button>
-                        <input type="file" id="backup-file-input" accept=".json,.zip,application/zip" style="display:none" onchange="handleBackupFileSelected(event)" />
+                        <button class="action-btn success" data-onclick="exportBackupToFile()" title="Export the selected backup to a downloadable backup file">📥 Backup to File</button>
+                        <button class="action-btn primary" data-onclick="importBackupFromFile()" title="Import a backup from a JSON bundle or zip file">📤 Restore from File</button>
+                        <input type="file" id="backup-file-input" aria-label="Backup file to restore" accept=".json,.zip,application/zip" style="display:none" data-onchange="handleBackupFileSelected(event)" />
                     </div>
                     <div class="mt-lg">
-                        <div class="restore-header">Restore Backup <button class="action-btn page-btn font-sm">Refresh</button></div>
+                        <div class="restore-header">Restore Backup <button id="btn-refresh-backups" class="action-btn page-btn font-sm" title="Reload the backup list">Refresh</button></div>
                         <div id="backup-restore-area" class="restore-area">
-                            <select id="backup-select" class="form-input backup-select">
+                            <select id="backup-select" aria-label="Backup to restore" class="form-input backup-select">
                                 <option value="">(no backups)</option>
                             </select>
                             <button id="btn-restore-backup" class="action-btn success" data-op="restore-backup" title="Restore selected backup">♻️ Restore</button>
@@ -398,14 +410,14 @@
                 <div class="admin-card">
                     <div class="card-header">
                         <div class="card-icon">📡</div>
-                        <div class="card-title">Signal Feedback Groom</div>
+                        <div class="card-title">Signal Review Groom</div>
                     </div>
                     <div style="padding:8px 0;font-size:12px;opacity:.7;">
-                        Apply usage signals (helpful/applied/not-relevant/outdated) to instruction priority and requirement fields.
+                        Run groom and list instructions with <em>outdated</em> usage signals for review. Signals never change priority or requirement; deprecate reviewed entries via governance update.
                     </div>
                     <div class="action-buttons sys-ops flex-row">
-                        <button class="action-btn primary" onclick="runSignalGroom(true)">🔍 Dry Run</button>
-                        <button class="action-btn warning" onclick="if(confirm('Apply signal feedback to instructions?')) runSignalGroom(false)">⚡ Apply Signals</button>
+                        <button id="btn-groom-dry-run" class="action-btn primary" data-onclick="runSignalGroom(true)" title="Preview what groom would change; writes nothing">🔍 Dry Run</button>
+                        <button id="btn-run-groom" class="action-btn warning" title="Rewrites catalog entries; asks for confirmation first">⚡ Run Groom</button>
                     </div>
                     <div id="signal-groom-status" class="mt-sm" style="font-size:12px;"></div>
                 </div>
@@ -419,8 +431,8 @@
                     <div class="card-icon">⚠️</div>
                     <div class="card-title">Recent Events <span id="events-counts-summary" class="muted small"></span></div>
                     <div class="card-actions">
-                        <input id="events-search" class="form-input form-input-sm events-search" type="search" placeholder="Search msg/detail…" />
-                        <select id="events-level-filter" class="form-input form-input-sm">
+                        <input id="events-search" aria-label="Search events" class="form-input form-input-sm events-search" type="search" placeholder="Search msg/detail…" />
+                        <select id="events-level-filter" aria-label="Filter events by level" class="form-input form-input-sm">
                             <option value="">All severities</option>
                             <option value="WARN">WARN only</option>
                             <option value="ERROR">ERROR only</option>
@@ -431,8 +443,8 @@
                             <option value="100">100 / page</option>
                             <option value="200">200 / page</option>
                         </select>
-                        <button id="events-refresh-btn" class="action-btn-sm" onclick="window.loadEvents && window.loadEvents()">Refresh</button>
-                        <button id="events-clear-btn" class="action-btn-sm" onclick="window.clearEvents && window.clearEvents()">Mark All Read</button>
+                        <button id="events-refresh-btn" class="action-btn-sm" data-onclick="window.loadEvents && window.loadEvents()">Refresh</button>
+                        <button id="events-clear-btn" class="action-btn-sm" data-onclick="window.clearEvents && window.clearEvents()">Mark All Read</button>
                     </div>
                 </div>
                 <div id="events-panel" class="loading">Loading events…</div>
@@ -457,11 +469,11 @@
                 <div class="synthetic-form">
                     <div>
                         <label class="form-label form-label-sm">Iterations</label>
-                        <input id="synthetic-iterations" class="form-input form-input-sm" type="number" value="25" />
+                        <input id="synthetic-iterations" aria-label="Synthetic activity iterations" class="form-input form-input-sm" type="number" value="25" />
                     </div>
                     <div>
                         <label class="form-label form-label-sm">Concurrency</label>
-                        <input id="synthetic-concurrency" class="form-input form-input-sm" type="number" value="3" />
+                        <input id="synthetic-concurrency" aria-label="Synthetic activity concurrency" class="form-input form-input-sm" type="number" value="3" />
                     </div>
                     <button id="synthetic-run-btn" class="action-btn">Run Synthetic Activity</button>
                     <div id="synthetic-output" class="synthetic-output"></div>
@@ -471,7 +483,7 @@
                                     <div class="trace-header">
                                         Per‑Call Trace
                                         <label class="trace-toggle-label">
-                                            <input id="synthetic-trace-toggle" type="checkbox" checked onchange="toggleSyntheticTraceVisibility()" /> show
+                                            <input id="synthetic-trace-toggle" type="checkbox" checked data-onchange="toggleSyntheticTraceVisibility()" /> show
                                         </label>
                                     </div>
                                     <div class="trace-scroll">
@@ -500,11 +512,11 @@
                 <div class="log-controls">
                     <div>
                         <label class="form-label text-xs">Lines</label>
-                        <input id="log-lines" class="form-input w-80" type="number" value="100" />
+                        <input id="log-lines" aria-label="Number of log lines" class="form-input w-80" type="number" value="100" />
                     </div>
-                    <button id="log-refresh-btn" class="action-btn" onclick="window.loadLogs && window.loadLogs()">🔄 Refresh</button>
-                    <button id="log-tail-btn" class="action-btn" onclick="window.toggleLogTail && window.toggleLogTail()">▶️ Start Tail</button>
-                    <button id="log-clear-btn" class="action-btn" onclick="window.clearLogViewer && window.clearLogViewer()">🗑️ Clear</button>
+                    <button id="log-refresh-btn" class="action-btn" data-onclick="window.loadLogs && window.loadLogs()">🔄 Refresh</button>
+                    <button id="log-tail-btn" class="action-btn" data-onclick="window.toggleLogTail && window.toggleLogTail()">▶️ Start Tail</button>
+                    <button id="log-clear-btn" class="action-btn" data-onclick="window.clearLogViewer && window.clearLogViewer()">🗑️ Clear</button>
                     <div id="log-status" class="log-status-text"></div>
                 </div>
                 <!-- Log content container id expected by scripts (was log-viewer) -->
@@ -525,7 +537,7 @@
                     <!-- Sidebar -->
                     <div class="emb-sidebar">
                         <div class="emb-section">
-                            <input id="emb-search" class="emb-search-box" type="text" placeholder="Search instruction IDs…" />
+                            <input id="emb-search" aria-label="Search embeddings by instruction ID" class="emb-search-box" type="text" placeholder="Search instruction IDs…" />
                             <div class="emb-controls">
                                 <button class="emb-btn" data-emb-action="compute">Compute</button>
                                 <button class="emb-btn" data-emb-action="load">Load</button>
@@ -561,6 +573,48 @@
             </div>
         </div>
 
+        <!-- Revision History Section (#842): catalog-wide view of saved versions (Epic #668) -->
+        <div id="revisions-section" class="admin-section hidden">
+            <div class="admin-grid revtab-grid">
+                <div class="admin-card">
+                    <div class="card-header">
+                        <div class="card-icon">🕘</div>
+                        <div class="card-title">Revision policy &amp; health <a class="doc-link" href="/api/docs/revisions" target="_blank" title="Panel documentation">?</a></div>
+                    </div>
+                    <div id="revtab-policy" class="revtab-body">Loading…</div>
+                </div>
+                <div class="admin-card">
+                    <div class="card-header">
+                        <div class="card-icon">✂️</div>
+                        <div class="card-title">Retention preview</div>
+                    </div>
+                    <div id="revtab-retention" class="revtab-body"></div>
+                </div>
+            </div>
+            <div class="admin-card revtab-card">
+                <div class="card-header">
+                    <div class="card-icon">🗂️</div>
+                    <div class="card-title">Entries with history</div>
+                </div>
+                <div id="revtab-entries" class="revtab-body">Loading…</div>
+            </div>
+            <div class="admin-card revtab-card" id="revtab-detail-card" hidden>
+                <div class="card-header revtab-detail-header">
+                    <div class="card-icon">📜</div>
+                    <div class="card-title" id="revtab-detail-title">History</div>
+                    <button type="button" class="action-btn sm" data-revtab-detail-close>✕ Close</button>
+                </div>
+                <div id="revtab-detail"></div>
+            </div>
+            <div class="admin-card revtab-card">
+                <div class="card-header">
+                    <div class="card-icon">⏱️</div>
+                    <div class="card-title">Recent activity</div>
+                </div>
+                <div id="revtab-recent" class="revtab-body">Loading…</div>
+            </div>
+        </div>
+
     <!-- Instruction Management Section -->
         <div id="instructions-section" class="admin-section hidden">
             <div class="admin-card">
@@ -569,29 +623,29 @@
                     <div class="card-title">Instruction index <a class="doc-link" href="/api/docs/instructions" target="_blank" title="Panel documentation">?</a></div>
                 </div>
                 <div class="instr-toolbar">
-                    <button class="action-btn" onclick="loadInstructions()">🔄 Refresh</button>
-                    <button class="action-btn" onclick="showCreateInstruction()">➕ Create</button>
+                    <button class="action-btn" data-onclick="loadInstructions()">🔄 Refresh</button>
+                    <button class="action-btn" data-onclick="showCreateInstruction()">➕ Create</button>
                     <div class="instr-view-toggle" role="group" aria-label="Active or archived instructions">
-                        <button type="button" id="instruction-view-active" class="action-btn btn-active" onclick="setInstructionView('active')">Active</button>
-                        <button type="button" id="instruction-view-archived" class="action-btn" onclick="setInstructionView('archived')">Archived</button>
+                        <button type="button" id="instruction-view-active" class="action-btn btn-active" data-onclick="setInstructionView('active')">Active</button>
+                        <button type="button" id="instruction-view-archived" class="action-btn" data-onclick="setInstructionView('archived')">Archived</button>
                     </div>
                     <div class="instr-view-mode-toggle" role="group" aria-label="Tree or flat instruction view">
-                        <button type="button" id="instruction-mode-tree" class="action-btn btn-active" onclick="setInstructionViewMode('tree')" title="Tree view grouped by category with markdown preview">🌳 Tree</button>
-                        <button type="button" id="instruction-mode-flat" class="action-btn" onclick="setInstructionViewMode('flat')" title="Flat list view">☰ Flat</button>
+                        <button type="button" id="instruction-mode-tree" class="action-btn btn-active" data-onclick="setInstructionViewMode('tree')" title="Tree view grouped by category with markdown preview">🌳 Tree</button>
+                        <button type="button" id="instruction-mode-flat" class="action-btn" data-onclick="setInstructionViewMode('flat')" title="Flat list view">☰ Flat</button>
                     </div>
-                    <input id="instruction-filter" placeholder="Filter by name (supports regex)..." class="form-input instr-filter" oninput="filterInstructions()" />
-                    <label class="regex-toggle" title="Enable regex matching"><input type="checkbox" id="instruction-regex-toggle" onchange="filterInstructions()" /><span class="regex-label">.*</span></label>
-                    <select id="instruction-category-filter" class="form-input w-130" onchange="filterInstructions()">
+                    <input id="instruction-filter" aria-label="Filter instructions by name" placeholder="Filter by name (supports regex)..." class="form-input instr-filter" data-oninput="filterInstructions()" />
+                    <label class="regex-toggle" title="Enable regex matching"><input type="checkbox" id="instruction-regex-toggle" data-onchange="filterInstructions()" /><span class="regex-label">.*</span></label>
+                    <select id="instruction-category-filter" aria-label="Filter instructions by category" class="form-input w-130" data-onchange="filterInstructions()">
                         <option value="">All Categories</option>
                         <!-- Categories will be populated dynamically -->
                     </select>
-                    <select id="instruction-size-filter" class="form-input w-120" onchange="filterInstructions()">
+                    <select id="instruction-size-filter" aria-label="Filter instructions by size" class="form-input w-120" data-onchange="filterInstructions()">
                         <option value="">All Sizes</option>
                         <option value="small">small</option>
                         <option value="medium">medium</option>
                         <option value="large">large</option>
                     </select>
-                    <select id="instruction-sort" class="form-input w-150" onchange="filterInstructions()">
+                    <select id="instruction-sort" aria-label="Sort instructions" class="form-input w-150" data-onchange="filterInstructions()">
                         <option value="name-asc">Name A-Z</option>
                         <option value="name-desc">Name Z-A</option>
                         <option value="size-asc">Size ↑</option>
@@ -605,10 +659,10 @@
                 </div>
                 <!-- Global Search Row -->
                 <div class="instr-search-row">
-                    <input id="instruction-global-search" placeholder="Global search (id, title, body, categories — supports regex)..." class="form-input instr-global" />
+                    <input id="instruction-global-search" aria-label="Global search across all instructions" placeholder="Global search (id, title, body, categories — supports regex)..." class="form-input instr-global" />
                     <label class="regex-toggle" title="Enable regex matching for global search"><input type="checkbox" id="instruction-global-regex-toggle" /><span class="regex-label">.*</span></label>
-                    <button id="instruction-global-search-btn" class="action-btn btn-purple" onclick="(function(){ try { if(window.performGlobalInstructionSearch){ const v = document.getElementById('instruction-global-search')?.value||''; window.performGlobalInstructionSearch(v); } } catch(e){ console.warn('inline global search fallback failed', e); } })();">🌍 Search All</button>
-                    <span class="text-dim">Fallback substring search across all instruction files.</span>
+                    <button id="instruction-global-search-btn" class="action-btn btn-purple">🌍 Search All</button>
+                    <span class="text-dim">Search indexed instructions for matching text.</span>
                 </div>
                 <div id="instruction-global-results" class="instr-results"></div>
                 <div id="instructions-list" class="loading">Loading instructions...</div>
@@ -618,11 +672,11 @@
                     <h3 id="instruction-editor-title" class="mb-sm">New Instruction</h3>
                     <div class="form-group">
                         <label class="form-label">File Name (no extension)</label>
-                        <input id="instruction-filename" class="form-input" placeholder="example-instruction" />
+                        <input id="instruction-filename" aria-label="Instruction ID" class="form-input" placeholder="example-instruction" />
                     </div>
                     <div class="form-group mt-sm">
                         <label class="form-label">JSON Content</label>
-                        <textarea id="instruction-content" class="form-input instr-textarea" oninput="updateInstructionEditorDiagnostics()" placeholder="{\n  \"id\": \"example\",\n  \"title\": \"Example Instruction\"\n}"></textarea>
+                        <textarea id="instruction-content" aria-label="Instruction JSON" class="form-input instr-textarea" data-oninput="updateInstructionEditorDiagnostics()" placeholder="{\n  \"id\": \"example\",\n  \"title\": \"Example Instruction\"\n}"></textarea>
                         <div id="instruction-diagnostics" class="instr-diagnostics">
                             <em>Editor idle.</em>
                         </div>
@@ -637,13 +691,17 @@
                             <pre id="instruction-diff" class="instr-diff-pre"></pre>
                         </div>
                     </div>
+                    <div id="instruction-summary-group" class="form-group mt-sm hidden">
+                        <label class="form-label" for="instruction-summary">What changed? <span class="text-dim">(optional; shown in the entry's history)</span></label>
+                        <input id="instruction-summary" class="form-input" maxlength="500" autocomplete="off" placeholder="e.g. Add backoff with jitter" />
+                    </div>
                     <div class="instr-actions">
-                        <button id="instruction-save-btn" class="action-btn" onclick="saveInstruction()">💾 Save</button>
-                        <button id="instruction-preview-btn" class="action-btn btn-green" onclick="toggleInstructionPreview()">📖 Preview</button>
-                        <button id="instruction-format-btn" class="action-btn btn-info" onclick="formatInstructionJson()">🧹 Format</button>
-                        <button id="instruction-diff-btn" class="action-btn btn-purple" onclick="toggleInstructionDiff()">🔍 Diff</button>
-                        <button id="instruction-template-btn" class="action-btn btn-teal" onclick="applyInstructionTemplate()">📐 Template</button>
-                        <button id="instruction-cancel-btn" class="action-btn warning" onclick="cancelEditInstruction()">✖ Cancel</button>
+                        <button id="instruction-save-btn" class="action-btn" data-onclick="saveInstruction()">💾 Save</button>
+                        <button id="instruction-preview-btn" class="action-btn btn-green" data-onclick="toggleInstructionPreview()">📖 Preview</button>
+                        <button id="instruction-format-btn" class="action-btn btn-info" data-onclick="formatInstructionJson()">🧹 Format</button>
+                        <button id="instruction-diff-btn" class="action-btn btn-purple" data-onclick="toggleInstructionDiff()">🔍 Diff</button>
+                        <button id="instruction-template-btn" class="action-btn btn-teal" data-onclick="applyInstructionTemplate()">📐 Template</button>
+                        <button id="instruction-cancel-btn" class="action-btn warning" data-onclick="cancelEditInstruction()">✖ Cancel</button>
                     </div>
                 </div>
             </div>
@@ -669,16 +727,16 @@
                     <div class="msg-main">
                         <!-- Toolbar -->
                         <div class="msg-toolbar">
-                            <input id="msg-search" type="text" placeholder="Search messages…" class="form-input"
+                            <input id="msg-search" aria-label="Search messages" type="text" placeholder="Search messages…" class="form-input"
                                    data-action="filter-input" />
-                            <select id="msg-priority-filter" data-action="filter-priority">
+                            <select id="msg-priority-filter" aria-label="Filter messages by priority" data-action="filter-priority">
                                 <option value="">Priority</option>
                                 <option value="critical">Critical</option>
                                 <option value="high">High</option>
                                 <option value="normal">Normal</option>
                                 <option value="low">Low</option>
                             </select>
-                            <select id="msg-sort" data-action="sort">
+                            <select id="msg-sort" aria-label="Sort messages" data-action="sort">
                                 <option value="newest">Newest</option>
                                 <option value="oldest">Oldest</option>
                                 <option value="priority">Priority</option>
@@ -709,20 +767,20 @@
                 <div class="msg-compose">
                     <h4>Compose Message</h4>
                     <div class="msg-compose-row">
-                        <input id="msg-compose-channel" type="text" placeholder="Channel" class="form-input" />
-                        <input id="msg-compose-sender" type="text" placeholder="Sender (default: dashboard)" class="form-input" />
-                        <input id="msg-compose-recipients" type="text" placeholder="Recipients (* = broadcast)" class="form-input" value="*" />
+                        <input id="msg-compose-channel" aria-label="Channel" type="text" placeholder="Channel" class="form-input" />
+                        <input id="msg-compose-sender" aria-label="Sender" type="text" placeholder="Sender (default: dashboard)" class="form-input" />
+                        <input id="msg-compose-recipients" aria-label="Recipients" type="text" placeholder="Recipients (* = broadcast)" class="form-input" value="*" />
                     </div>
                     <div class="msg-compose-row">
-                        <input id="msg-compose-tags" type="text" placeholder="Tags (comma-separated)" class="form-input" />
-                        <select id="msg-compose-priority" class="form-input" style="max-width:140px">
+                        <input id="msg-compose-tags" aria-label="Tags" type="text" placeholder="Tags (comma-separated)" class="form-input" />
+                        <select id="msg-compose-priority" aria-label="Priority" class="form-input" style="max-width:140px">
                             <option value="normal">Normal</option>
                             <option value="low">Low</option>
                             <option value="high">High</option>
                             <option value="critical">Critical</option>
                         </select>
                     </div>
-                    <textarea id="msg-compose-body" placeholder="Message body…" class="form-input" rows="3" style="width:100%;resize:vertical"></textarea>
+                    <textarea id="msg-compose-body" aria-label="Message body" placeholder="Message body…" class="form-input" rows="3" style="width:100%;resize:vertical"></textarea>
                     <button class="action-btn" style="margin-top:8px" data-action="send">📤 Send</button>
                 </div>
             </div>
@@ -739,8 +797,8 @@
                 <div class="feedback-toolbar">
                     <button id="feedback-create-btn" class="action-btn" data-fb-action="create">➕ New Entry</button>
                     <button class="action-btn" data-fb-action="refresh">🔄 Refresh</button>
-                    <input id="feedback-filter" class="form-input" type="text" placeholder="Filter entries…" />
-                    <select id="feedback-status-filter" class="form-input feedback-status-filter">
+                    <input id="feedback-filter" aria-label="Filter feedback entries" class="form-input" type="text" placeholder="Filter entries…" />
+                    <select id="feedback-status-filter" aria-label="Filter feedback by status" class="form-input feedback-status-filter">
                         <option value="">All Status</option>
                         <option value="new">New</option>
                         <option value="acknowledged">Acknowledged</option>
@@ -748,6 +806,17 @@
                         <option value="resolved">Resolved</option>
                         <option value="closed">Closed</option>
                     </select>
+                    <select id="feedback-sort" aria-label="Sort feedback entries" class="form-input feedback-sort" data-fb-action="sort">
+                        <option value="newest">Newest</option>
+                        <option value="oldest">Oldest</option>
+                        <option value="severity">Severity</option>
+                    </select>
+                    <label class="msg-toolbar-toggle">
+                        <input type="checkbox" id="fb-select-all" data-fb-action="select-all"> Select All
+                    </label>
+                    <span class="msg-toolbar-count" id="fb-count"></span>
+                    <span class="msg-toolbar-count fb-selected-count hidden" id="fb-selected-count"></span>
+                    <button class="action-btn danger" data-fb-action="delete-selected" id="fb-delete-selected" disabled>🗑 Delete</button>
                 </div>
                 <div id="feedback-table" class="feedback-table-wrap" role="region" aria-label="Feedback entries">
                     <div class="feedback-empty">Click <strong>Refresh</strong> or <strong>New Entry</strong> to get started.</div>
@@ -870,7 +939,7 @@
                     <div style="display:flex;gap:8px;flex-wrap:wrap;padding:8px 0">
                         <button class="action-btn" data-sqlite-action="migrate">📥 Import from JSON</button>
                         <button class="action-btn" data-sqlite-action="export">📤 Export to JSON</button>
-                        <button class="action-btn" data-sqlite-action="reset" style="background:#7f1d1d;border-color:#ef4444">🗑️ Reset Database</button>
+                        <button class="action-btn destructive" data-sqlite-action="reset">🗑️ Reset Database</button>
                     </div>
                     <div id="sqlite-migration-result" style="margin-top:8px;font-size:13px"></div>
                 </div>
@@ -881,7 +950,7 @@
                     <div class="card-title">Query Console</div>
                 </div>
                 <div style="padding:8px 0">
-                    <textarea id="sqlite-query-input" class="form-input" rows="4" style="width:100%;font-family:monospace;font-size:13px;resize:vertical" placeholder="SELECT * FROM instructions LIMIT 10"></textarea>
+                    <textarea id="sqlite-query-input" aria-label="SQL query (read-only)" class="form-input" rows="4" style="width:100%;font-family:monospace;font-size:13px;resize:vertical" placeholder="SELECT * FROM instructions LIMIT 10"></textarea>
                     <div style="display:flex;gap:8px;margin-top:8px;align-items:center">
                         <button class="action-btn" data-sqlite-action="run-query">▶ Run Query</button>
                         <span id="sqlite-query-status" style="font-size:12px;color:var(--admin-text-dim)"></span>
@@ -974,7 +1043,7 @@
 
             // Update nav buttons without relying on implicit event
             document.querySelectorAll('.nav-btn').forEach(btn => {
-                const isTarget = btn.getAttribute('onclick')?.includes(`showSection('${section}')`);
+                const isTarget = btn.getAttribute('data-section') === section;
                 if (isTarget) {
                     btn.classList.add('active');
                 } else {
@@ -1016,6 +1085,9 @@
                     break;
                 case 'feedback':
                     if (window.initFeedback) window.initFeedback();
+                    break;
+                case 'revisions':
+                    if (window.adminRevisionsTab) window.adminRevisionsTab.show();
                     break;
             }
         }
@@ -1173,7 +1245,7 @@
             }
 
             // If stats are unavailable, degrade overall status (but don't alarm) – rely on shared window.statsAvailable
-            if (!window.statsAvailable) {
+            if (!window.statsAvailable && !(window.adminReadiness && window.adminReadiness.preparing)) {
                 // degrade to 'unknown' instead of forced failure to avoid alarming UI when stats temporarily missing
                 if (!normalized.issues.some(i => /statistics unavailable/i.test(i))) normalized.issues.push('Statistics unavailable');
                 if (statusOverride === 'healthy') statusOverride = 'unknown';
@@ -1280,6 +1352,7 @@
             } catch {/* ignore */}
 
             document.getElementById('system-health').innerHTML = html;
+            document.getElementById('system-health').classList.remove('loading');
 
             // Draw resource canvases after DOM insertion
             try {
@@ -1830,7 +1903,7 @@
                     const samples = json?.data?.samples || [];
                     const trend = json?.data?.trend || { cpuSlope:0, memSlope:0 };
                     if(samples.length === 0){
-                        window.__resourceTrendCache = { windowSec:0, sampleCount:0, latestCpu:0, latestHeap:0, cpuSlope:0, memSlope:0, spark:'' };
+                        window.__resourceTrendCache = { windowSec:0, sampleCount:0, latestCpu:0, latestHeap:0, minCpu:0, maxCpu:0, minHeap:0, maxHeap:0, cpuSlope:0, memSlope:0, spark:'' };
                         // trigger re-render next stats update
                         return;
                     }
@@ -1944,7 +2017,7 @@
                             try {
                                 const rr = await fetch('/api/system/reveal-path', {
                                     method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
+                                    headers: { 'Content-Type': 'application/json', 'X-Index-Server': '1' },
                                     body: JSON.stringify({ key })
                                 });
                                 if (!rr.ok) {
@@ -1964,6 +2037,11 @@
                     if (!isSqlite) addPathChip('Instructions Path', p.instructionsDir, 'instructions');
                     if (isSqlite) addPathChip('SQLite Path', p.sqlitePath, 'sqlite');
                     addPathChip('Backup Path', p.backupsDir, 'backups');
+                    // Which backend, and why, in the one header badge; a storage warning in a banner (#867 round 4).
+                    // This inline script can finish before the deferred admin.storage.js runs:
+                    // leave the status for it, and render now if it is already loaded.
+                    window.__storageStatus = p;
+                    if (window.adminStorage) window.adminStorage.render(p);
 
                     // Client scripts: downloadable REST clients rendered as chips
                     // (the underlying absolute URL is preserved via href/title).
@@ -1990,6 +2068,9 @@
             const el = document.getElementById('health-badge');
             if(!el) return;
             async function refresh(){
+                // While the catalog is being prepared, admin.readiness.js owns the
+                // badge (PREPARING); it fires 'index-server:catalog-ready' when done.
+                if (window.adminReadiness && window.adminReadiness.preparing) return;
                 try {
                     const r = await fetch('/api/health?t=' + Date.now());
                     const j = await r.json().catch(() => ({}));
@@ -2008,7 +2089,18 @@
             }
             await refresh();
             setInterval(refresh, 30000);
+            window.addEventListener('index-server:catalog-ready', refresh);
         })();
+
+        // #867: when the catalog's start-up preparation ends, reload what the
+        // visible section shows at once instead of waiting for its own timers.
+        window.addEventListener('index-server:catalog-ready', () => {
+            try { loadSectionData(currentSection); } catch { /* section without loader */ }
+            if (currentSection === 'overview') {
+                try { window.__adminActivity && window.__adminActivity.refresh(); } catch { /* ignore */ }
+                try { window.__adminGrowth && window.__adminGrowth.refresh(); } catch { /* ignore */ }
+            }
+        });
 
         // Issue #353: hide UI elements gated by server feature flags.
         // Currently: messaging tab + section when INDEX_SERVER_MESSAGING_ENABLED=0.

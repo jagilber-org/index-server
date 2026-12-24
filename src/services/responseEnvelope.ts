@@ -1,15 +1,8 @@
 import { flagEnabled } from './featureFlags';
-import fs from 'fs';
-import path from 'path';
+import { findPackageVersion } from '../utils/version';
 
-// Resolve version once (lazy) for envelope
-let version = '0.0.0';
-try {
-  const pkg = path.join(process.cwd(),'package.json');
-  if(fs.existsSync(pkg)){
-    const raw = JSON.parse(fs.readFileSync(pkg,'utf8')); if(raw.version) version = raw.version;
-  }
-} catch { /* ignore */ }
+// Resolve version once for envelope (install-relative, never cwd)
+const version = findPackageVersion(__dirname);
 
 export interface EnvelopeV1<T=unknown>{ version: number; serverVersion: string; data: T }
 

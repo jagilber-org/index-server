@@ -7,8 +7,8 @@ import { getEmbeddingStore } from '../../../services/storage/factory.js';
 import { Router, Request, Response } from 'express';
 import fs from 'node:fs';
 import { getRuntimeConfig } from '../../../config/runtimeConfig.js';
-import { getInstructionEmbeddings, checkModelReadiness } from '../../../services/embeddingService.js';
-import type { IEmbeddingStore } from '../../../services/storage/types.js';
+import { getInstructionEmbeddings, checkModelReadiness, planEmbeddingReuse } from '../../../services/embeddingService.js';
+import type { EmbeddingCacheData, IEmbeddingStore } from '../../../services/storage/types.js';
 import type { IndexLocals } from '../middleware/ensureLoadedMiddleware.js';
 import { dashboardAdminAuth } from './adminAuth.js';
 
@@ -392,7 +392,7 @@ export function createEmbeddingsRoutes(embeddingPathOverride?: string, embedding
       // Pre-flight: detect a no-op (full cache hit) so we can return a clearer
       // signal to the dashboard instead of pretending we just computed N items.
       const readiness = checkModelReadiness(sem.model, sem.cacheDir, sem.localOnly);
-      let preCached: { indexHash?: string; modelName?: string; entryHashes?: Record<string, string>; embeddings?: Record<string, number[]> } | null = null;
+      let preCached: EmbeddingCacheData | null = null;
       try {
         if (embeddingStore) {
           preCached = embeddingStore.load();
@@ -404,17 +404,8 @@ export function createEmbeddingsRoutes(embeddingPathOverride?: string, embedding
         }
       } catch { /* tolerate */ }
 
-      const currentIds = new Set(state.list.map(i => i.id));
-      const cachedIds = preCached?.embeddings ? new Set(Object.keys(preCached.embeddings)) : new Set<string>();
-      const cachedHashes = preCached?.entryHashes ?? {};
-      const sameModel = preCached?.modelName === sem.model;
-      const sameIndex = preCached?.indexHash === state.hash;
-      const toCompute = state.list.filter(inst => {
-        if (!sameModel) return true;
-        const h = cachedHashes[inst.id];
-        return !h || h !== inst.sourceHash || !cachedIds.has(inst.id);
-      });
-      const fullHit = sameModel && sameIndex && toCompute.length === 0 && cachedIds.size > 0;
+      // Same freshness decision the service makes (embedded-text keys, #675).
+      const { toCompute, fullHit } = planEmbeddingReuse(state.list, preCached, sem.model);
 
       const start = performance.now();
       const embeddings = await getInstructionEmbeddings(
@@ -423,7 +414,7 @@ export function createEmbeddingsRoutes(embeddingPathOverride?: string, embedding
       );
       const elapsed = (performance.now() - start).toFixed(0);
       const count = Object.keys(embeddings).length;
-      const computed = fullHit ? 0 : toCompute.length;
+      const computed = toCompute.length;
       const reused = count - computed;
 
       return res.json({

@@ -120,6 +120,22 @@ for (const backend of backends) {
       expect(loaded!.entryHashes).toEqual({ 'inst-1': 'hash-a', 'inst-2': 'hash-b' });
     });
 
+    // #674: SqliteEmbeddingStore silently dropped derivationVersion, so the
+    // service never saw a cache hit and re-embedded the catalog on every search.
+    it('save() then load() roundtrips derivationVersion (#674)', () => {
+      store.save(makeCacheData({ derivationVersion: 7 }));
+      expect(store.load()!.derivationVersion).toBe(7);
+    });
+
+    it('derivationVersion is undefined when saved without one, including after an overwrite (#674)', () => {
+      store.save(makeCacheData());
+      expect(store.load()!.derivationVersion).toBeUndefined();
+
+      store.save(makeCacheData({ derivationVersion: 7 }));
+      store.save(makeCacheData());
+      expect(store.load()!.derivationVersion).toBeUndefined();
+    });
+
     it('save() with empty embeddings map succeeds', () => {
       const data = makeCacheData({ embeddings: {} });
       store.save(data);

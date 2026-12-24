@@ -23,4 +23,4 @@ pwsh -File scripts/client/index-server-client.ps1
 pwsh -File scripts/client/index-server-client.ps1 -Uri http://localhost:9100
 ```
 
-> See `docs/client_scripts.md` and `docs/powershell_mcp_guide.md` for full usage.
+> See `docs/client_scripts.md` for full usage.

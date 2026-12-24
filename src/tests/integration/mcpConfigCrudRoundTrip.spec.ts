@@ -1,14 +1,21 @@
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { McpProfile, McpTarget, assertConfigValid, bootFromConfig, getServerEntry, readConfig } from '../helpers/mcpConfig';
+import { diffConfigSurfaces, realConfigSurfaces, snapshotConfigSurfaces } from '../helpers/realConfigGuard';
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 const SERVER_ENTRY = path.join(ROOT, 'dist', 'server', 'index-server.js');
 const PROFILES: McpProfile[] = ['default', 'enhanced', 'experimental'];
-const TARGETS: McpTarget[] = ['vscode', 'vscode-global', 'copilot-cli', 'claude'];
+// #872: the VS Code Local files (`vscode`, `vscode-global`) are no longer
+// written; mcpConfigCli.spec.ts proves the refusal.
+const TARGETS: McpTarget[] = ['copilot-cli', 'claude'];
+// #704 Copilot CLI workspace files: same `copilot-cli` format, repo-relative paths.
+// #872 Claude Code's user file (~/.claude.json): Claude's `mcpServers` format.
+const WORKSPACE_TARGETS = ['copilot-cli-workspace', 'copilot-cli-github', 'claude-code'] as const;
+type WorkspaceTarget = typeof WORKSPACE_TARGETS[number];
 
 function runCli(args: string[], env: NodeJS.ProcessEnv) {
   return spawnSync(process.execPath, [SERVER_ENTRY, ...args], {
@@ -19,7 +26,10 @@ function runCli(args: string[], env: NodeJS.ProcessEnv) {
   });
 }
 
-function targetConfigPath(target: McpTarget, root: string, home: string): string {
+function targetConfigPath(target: McpTarget | WorkspaceTarget, root: string, home: string): string {
+  if (target === 'copilot-cli-workspace') return path.join(root, '.mcp.json');
+  if (target === 'copilot-cli-github') return path.join(root, '.github', 'mcp.json');
+  if (target === 'claude-code') return path.join(home, '.claude.json');
   if (target === 'vscode') return path.join(root, '.vscode', 'mcp.json');
   if (target === 'vscode-global') {
     return process.platform === 'win32'
@@ -33,7 +43,19 @@ function targetConfigPath(target: McpTarget, root: string, home: string): string
 }
 
 describe('mcpConfig generated config CRUD and behavioral boot matrix', () => {
-  it.each(PROFILES.flatMap(profile => TARGETS.map(target => [profile, target] as const)))(
+  // #704: the CLI children get a temp HOME/USERPROFILE/APPDATA/COPILOT_HOME.
+  // This proves it: the real client configs are byte-identical afterwards.
+  const watched = realConfigSurfaces();
+  let realBefore: Map<string, string>;
+  beforeAll(() => {
+    realBefore = snapshotConfigSurfaces(watched);
+  });
+
+  const MATRIX: Array<readonly [McpProfile, McpTarget | WorkspaceTarget]> = [
+    ...PROFILES.flatMap(profile => TARGETS.map(target => [profile, target] as const)),
+    ...WORKSPACE_TARGETS.map(target => ['default', target] as const),
+  ];
+  it.each(MATRIX)(
     'upsert/remove/restore and boots from generated file for %s x %s',
     async (profile, target) => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), `mcp-roundtrip-${profile}-${target}-`));
@@ -43,25 +65,29 @@ describe('mcpConfig generated config CRUD and behavioral boot matrix', () => {
         HOME: home,
         USERPROFILE: home,
         APPDATA: path.join(home, 'AppData', 'Roaming'),
+        // Honoured by the copilot-cli target since #704; never inherit the real one.
+        COPILOT_HOME: path.join(home, '.copilot'),
+        CLAUDE_CONFIG_DIR: home,
+        CODEX_HOME: path.join(home, '.codex'),
       };
+      const format: McpTarget = target === 'copilot-cli-workspace' || target === 'copilot-cli-github' ? 'copilot-cli' : target === 'claude-code' ? 'claude' : target;
       try {
-        const cliTarget = target === 'vscode-global' ? 'vscode' : target;
-        const scopeArgs = target === 'vscode-global' ? ['--scope', 'global'] : [];
+        const cliTarget = target;
+        const scopeArgs: string[] = [];
         const upsert = runCli(['--mcp-upsert', '--target', cliTarget, ...scopeArgs, '--from-profile', profile, '--json'], env);
         expect(upsert.status, `${upsert.stdout}\n${upsert.stderr}`).toBe(0);
 
         const configPath = targetConfigPath(target, root, home);
-        assertConfigValid(configPath, target);
-        const config = readConfig(configPath, target);
-        expect(getServerEntry(config, target).env?.INDEX_SERVER_PROFILE).toBe(profile);
-        await bootFromConfig({ configPath, serverName: 'index-server', format: target, timeoutMs: 25_000 });
+        assertConfigValid(configPath, format);
+        const config = readConfig(configPath, format);
+        expect(getServerEntry(config, format).env?.INDEX_SERVER_PROFILE).toBe(profile);
+        await bootFromConfig({ configPath, serverName: 'index-server', format, timeoutMs: 25_000 });
 
         const beforeRemove = fs.readFileSync(configPath, 'utf8');
         const remove = runCli(['--mcp-remove', '--target', cliTarget, ...scopeArgs, '--name', 'index-server', '--json'], env);
         expect(remove.status, `${remove.stdout}\n${remove.stderr}`).toBe(0);
-        const removedConfig = readConfig(configPath, target);
-        const rootKey = target === 'vscode' || target === 'vscode-global' ? 'servers' : 'mcpServers';
-        expect(Object.keys(removedConfig[rootKey] as Record<string, unknown>)).toEqual([]);
+        const removedConfig = readConfig(configPath, format);
+        expect(Object.keys(removedConfig.mcpServers as Record<string, unknown>)).toEqual([]);
 
         const restore = runCli(['--mcp-restore', '--target', cliTarget, ...scopeArgs, '--json'], env);
         expect(restore.status, `${restore.stdout}\n${restore.stderr}`).toBe(0);
@@ -73,4 +99,8 @@ describe('mcpConfig generated config CRUD and behavioral boot matrix', () => {
     },
     60_000,
   );
+
+  it('left the real ~/.copilot, VS Code, Claude and workspace MCP configs untouched', () => {
+    expect(diffConfigSurfaces(realBefore, snapshotConfigSurfaces(watched))).toEqual([]);
+  });
 });

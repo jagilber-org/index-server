@@ -43,7 +43,8 @@ async function loadHandler(method: 'index_add' | 'index_import') {
     state.fileCount = state.list.length;
     state.hash = `hash-${state.fileCount}`;
     state.loadedAt = new Date().toISOString();
-    return undefined;
+    // #682: writeEntryAsync reports the revision the store assigned.
+    return { contentRevision: 1, contentChanged: true };
   });
 
   vi.doMock('../../services/indexContext', () => ({

@@ -1,0 +1,21 @@
+# Policy tooling for .github/workflows/precommit.yml (#867 F012).
+#
+# Top-level pins only. requirements.txt next to this file is generated from it
+# with exact versions and SHA-256 hashes for every dependency, and CI installs
+# that file with `pip install --require-hashes`. Do not edit requirements.txt by
+# hand; Dependabot (pip ecosystem) recompiles it, or run, from this folder and
+# on Linux with Python 3.12 against the same package index CI uses:
+#
+#   pip-compile --allow-unsafe --generate-hashes --no-emit-index-url \
+#     --output-file=requirements.txt --strip-extras requirements.in
+#
+# detect-secrets must match the hook `rev` in .pre-commit-config.yaml and the
+# "version" in .secrets.baseline (checked by
+# src/tests/unit/workflowPinRules.spec.ts).
+#
+# Versions as installed by the last green Pre-commit run before pinning
+# (2026-12-18, push to main).
+pip==26.3.1
+pre-commit==4.7.0
+detect-secrets==1.5.0
+ggshield==1.57.0

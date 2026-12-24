@@ -1,9 +1,7 @@
 # Index Content Guidance
 
-**Version:** 1.1.0  
-**Owner:** AI Engineering Team  
-**Last Updated:** February 3, 2026  
-**Next Review:** May 3, 2026  
+What belongs in the index and what does not, and how to split instructions between repository-local
+files and a shared server.
 
 ---
 

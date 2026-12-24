@@ -148,7 +148,13 @@ export function writeManifestFromIndex(): IndexManifest | null {
 }
 
 export interface DriftDetail { id: string; change: 'added' | 'removed' | 'hash-mismatch' }
-export interface ManifestDriftReport { present: boolean; drift: number; details: DriftDetail[] }
+/**
+ * `verified` distinguishes "we hashed every entry and found no drift" from
+ * "we did not look". The fastload shortcut returns drift:0 after comparing
+ * only entry COUNTS, which cannot detect a body or hash change at all (#643).
+ * Callers that treat drift:0 as an integrity guarantee must check this first.
+ */
+export interface ManifestDriftReport { present: boolean; drift: number; verified: boolean; details: DriftDetail[] }
 
 /**
  * Compare the on-disk manifest against the live in-memory index and report any drift.
@@ -157,16 +163,22 @@ export interface ManifestDriftReport { present: boolean; drift: number; details:
 export function computeManifestDrift(): ManifestDriftReport {
   const st = ensureLoaded();
   const manifest = loadManifest();
-  if(!manifest) return { present:false, drift: st.list.length? st.list.length: 0, details: st.list.map(e=> ({ id:e.id, change:'added' as const })) };
+  if(!manifest) return { present:false, drift: st.list.length? st.list.length: 0, verified:true, details: st.list.map(e=> ({ id:e.id, change:'added' as const })) };
 
   // FASTLOAD SHORTCUT: if enabled and counts match we trust the manifest without recomputing hashes.
   // Rationale: On typical startup we only need to know "is there obvious drift?" to skip O(N) hashing.
   // If a subsequent mutation occurs we will rewrite manifest anyway. Safety: if counts differ we fall through
   // to full verification.
+  //
+  // #643: this returns drift:0 having compared nothing but entry counts -- a
+  // check that cannot fail. It is reported as verified:false so no caller can
+  // mistake "not inspected" for "inspected and clean". repairManifest() below
+  // refuses to treat an unverified zero as a reason to skip work; previously
+  // the early-return made manifest repair a permanent no-op under fastload.
   const fastEnabled = manifestFastLoadEnabled();
   if(fastEnabled && manifest.count === st.list.length){
     if(traceEnabled(2)) emitTrace('[trace:manifest:fastload]', { count: st.list.length });
-    return { present:true, drift: 0, details: [] };
+    return { present:true, drift: 0, verified:false, details: [] };
   }
 
   const map = new Map(manifest.entries.map(e=> [e.id,e] as const));
@@ -180,7 +192,7 @@ export function computeManifestDrift(): ManifestDriftReport {
   for(const id of map.keys()){
     if(!st.byId.has(id)) details.push({ id, change:'removed' });
   }
-  const report = { present:true, drift: details.length, details } as ManifestDriftReport;
+  const report = { present:true, drift: details.length, verified:true, details } as ManifestDriftReport;
   if(traceEnabled(1)) emitTrace('[trace:manifest:drift]', { drift: report.drift, added: report.details.filter(d=>d.change==='added').length, removed: report.details.filter(d=>d.change==='removed').length, mismatch: report.details.filter(d=>d.change==='hash-mismatch').length, count: st.list.length, manifestCount: manifest.count });
   return report;
 }
@@ -191,7 +203,10 @@ export function computeManifestDrift(): ManifestDriftReport {
  */
 export function repairManifest(): { repaired:boolean; driftBefore:number; driftAfter:number } {
   const before = computeManifestDrift();
-  if(before.drift === 0){
+  // Only an INSPECTED zero justifies skipping the rewrite. Under the fastload
+  // shortcut drift is 0 because nothing was hashed, and the old unconditional
+  // early-return turned manifest_repair into a permanent no-op there (#643).
+  if(before.drift === 0 && before.verified){
     return { repaired:false, driftBefore:0, driftAfter:0 };
   }
   writeManifestFromIndex();

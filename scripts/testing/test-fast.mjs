@@ -43,6 +43,7 @@ const isolatedSpecs = [
   'src/tests/unit/serverIndex.p1.spec.ts',
   'src/tests/unit/transportScenarios.spec.ts',
   'src/tests/unit/issue592UndeclaredToolCallability.spec.ts',
+  'src/tests/unit/issue759SqliteRestore.spec.ts',
 ].map(normalizeSpecPath);
 const fastSpecs = allSpecs.filter(f => !isSlowTest(f) && !configExcludedSpecs.has(normalizeSpecPath(f)) && !isolatedSpecs.includes(normalizeSpecPath(f)));
 

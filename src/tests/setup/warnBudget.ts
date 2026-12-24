@@ -17,9 +17,7 @@
 import { afterAll, beforeAll } from 'vitest';
 
 const ENV = 'INDEX_SERVER_WARN_BUDGET';
-const allowlist: RegExp[] = [
-  /EXPERIMENTAL: SQLite (storage )?backend/,
-];
+const allowlist: RegExp[] = [];
 const counts = new Map<string, { level: 'WARN' | 'ERROR'; count: number; sample: string }>();
 let budget = 0;
 

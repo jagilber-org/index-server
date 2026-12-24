@@ -67,10 +67,10 @@ describe('index_remove archive-mode (Phase D / D2)', () => {
     expect(fs.existsSync(path.join(TMP_DIR, '.archive', 'two.json'))).toBe(false);
   });
 
-  it('omitted mode purges and surfaces defaultBehaviorChangeWarning', async () => {
+  it('omitted mode deletes, reports mode "delete" and surfaces defaultBehaviorChangeWarning', async () => {
     writeEntry('three'); await refresh();
     const r = await getHandler('index_remove')!({ ids: ['three'] }) as Record<string, unknown>;
-    expect(r.mode).toBe('purge');
+    expect(r.mode, 'Morpheus R5 on #820: the default deletes the record and keeps its history, so it is not a purge').toBe('delete');
     expect(r.defaultBehaviorChangeWarning).toBeDefined();
     expect(String(r.defaultBehaviorChangeWarning)).toMatch(/archive/i);
     expect(fs.existsSync(path.join(TMP_DIR, 'three.json'))).toBe(false);

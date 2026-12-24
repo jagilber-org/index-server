@@ -1,6 +1,6 @@
 {
   "name": "@jagilber-org/index-server",
-  "version": "1.42.4",
+  "version": "1.50.0-rc.1",
   "mcpName": "io.github.jagilber-org/index-server",
   "description": "MCP instruction indexing server with search, CRUD, validation, and cross-repo knowledge promotion.",
   "publishConfig": {
@@ -9,15 +9,15 @@
   },
   "type": "commonjs",
   "engines": {
-    "node": ">=22"
+    "node": "^22.22.2 || ^24.15.0 || >=26"
   },
   "files": [
     "dist/",
     "!dist/tests/",
+    "!dist/services/handlers.testPrimitive.*",
     "schemas/",
     "!schemas/json-schema/",
     "!schemas/archive/",
-    "templates/",
     "scripts/client/",
     "!scripts/client/tests/",
     "scripts/build/copy-dashboard-assets.mjs",
@@ -27,8 +27,10 @@
     "scripts/build/setup-wizard-paths.mjs",
     "scripts/build/uninstall-wizard.mjs",
     "server.json",
+    "docs/panels/",
     "README.md",
     "LICENSE",
+    "THIRD-PARTY-LICENSES.md",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
@@ -58,7 +60,8 @@
     "contract:tools": "node scripts/build/generate-tools-snapshot.mjs && node scripts/build/generate-tools-doc.mjs --check && node scripts/build/generate-tool-inventory.mjs --check",
     "verify:manifest": "node scripts/governance/verify-manifest.mjs",
     "check:version-parity": "node scripts/governance/check-version-parity.mjs",
-    "validate:npm-files": "node scripts/governance/validate-npm-files.mjs",
+    "validate:npm-files": "node scripts/governance/validate-npm-files.mjs && node scripts/build/generate-third-party-licenses.mjs --check",
+    "licenses:generate": "node scripts/build/generate-third-party-licenses.mjs",
     "test": "npm run test:fast",
     "test:all": "vitest run",
     "test:watch": "vitest",
@@ -73,7 +76,8 @@
     "lint:logs": "node scripts/diagnostics/crawl-logs.mjs --dir logs --file test-results/test-output.log --allowlist .crawl-logs-allowlist --strict",
     "format": "prettier --write .",
     "prepare": "node scripts/hooks/setup-hooks.cjs",
-    "audit": "npm audit --omit=dev --audit-level=high",
+    "audit": "npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org/",
+    "audit:consumer": "node scripts/ci/audit-consumer-install.mjs",
     "prepublishOnly": "npm run build && npm run typecheck && npm run audit",
     "scan:security": "node scripts/governance/security-scan.mjs",
     "publish:dry-run": "pwsh -NoProfile -File scripts/Invoke-ReleaseWorkflow.ps1 -DryRun",
@@ -89,6 +93,7 @@
     "perf:trend": "node scripts/perf/perf-trend.mjs",
     "perf:summary": "node scripts/perf/perf-summary-md.mjs",
     "perf:ci": "npm run perf:drift && npm run perf:trend && npm run perf:summary",
+    "eval:search": "tsc -p tsconfig.json && node scripts/eval/search-eval.mjs",
     "guard:env": "ts-node scripts/governance/enforce-config-usage.ts",
     "build:verify": "npm run typecheck && npm run build && npm run test:fast && npm run guard:env && npm run guard:decl",
     "validate": "npm run build:verify",
@@ -97,6 +102,7 @@
     "test:unit": "vitest run --config vitest.config.unit.ts",
     "test:unit:watch": "vitest --config vitest.config.unit.ts",
     "test:fast": "node scripts/testing/test-fast.mjs",
+    "test:storage-matrix": "vitest run --config vitest.config.matrix.ts",
     "test:slow": "node scripts/testing/test-slow.mjs",
     "docs:tools": "node scripts/build/generate-tools-doc.mjs && node scripts/build/generate-tool-inventory.mjs",
     "docs:index": "node scripts/build/generate-docs-index.mjs",
@@ -106,7 +112,8 @@
     "guard:coverage": "node scripts/governance/check-coverage.mjs",
     "guard:constitution": "node scripts/governance/check-constitution-enforcement.mjs",
     "guard:config": "node scripts/governance/check-config-parity.mjs",
-    "guard:all": "npm run guard:env && npm run guard:skips && npm run guard:decl && npm run guard:constitution && npm run guard:changelog && npm run guard:docs && npm run guard:config",
+    "guard:all": "npm run guard:env && npm run guard:skips && npm run guard:decl && npm run guard:constitution && npm run guard:changelog && npm run guard:workflows && npm run guard:docs && npm run guard:config && npm run guard:publish-exclude && npm run guard:published-links && npm run guard:lockfile-registry",
+    "guard:workflows": "node scripts/governance/check-workflows.mjs",
     "guard:decl": "node scripts/governance/guard-declarations.mjs",
     "guard:decl:fix": "node scripts/governance/purge-extra-decls.mjs && node scripts/governance/guard-declarations.mjs",
     "pw:init": "npx playwright install --with-deps chromium firefox webkit",
@@ -119,12 +126,17 @@
     "pw:adversarial": "node scripts/testing/run-adversarial-tests.mjs",
     "dash:seed": "node scripts/testing/seed-dashboard-fixtures.mjs",
     "guard:changelog": "node scripts/governance/check-changelog-freshness.mjs",
-    "guard:docs": "node scripts/build/generate-docs-index.mjs --check && node scripts/governance/check-docs-reachability.mjs"
+    "guard:docs": "node scripts/build/generate-docs-index.mjs --check && node scripts/governance/check-docs-reachability.mjs",
+    "guard:publish-exclude": "node scripts/governance/check-publish-exclude.mjs",
+    "guard:published-links": "node scripts/governance/check-published-links.mjs",
+    "guard:lockfile-registry": "node scripts/build/normalize-lockfile-registry.mjs --check",
+    "lockfile:normalize": "node scripts/build/normalize-lockfile-registry.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",
+    "@mermaid-js/layout-elk": "^0.2.1",
     "@playwright/test": "^1.58.2",
-    "@types/adm-zip": "^0.5.8",
+    "@types/adm-zip": "^0.6.0",
     "@types/express": "^5.0.6",
     "@types/jsdom": "^30.0.0",
     "@types/node": "^20.19.42",
@@ -146,7 +158,6 @@
   "dependencies": {
     "@huggingface/transformers": "^3.8.1",
     "@inquirer/prompts": "^8.5.2",
-    "@mermaid-js/layout-elk": "^0.2.1",
     "@modelcontextprotocol/sdk": "^1.28.0",
     "adm-zip": "^0.6.0",
     "ajv": "^8.18.0",
@@ -154,18 +165,21 @@
     "express": "^5.2.1",
     "express-rate-limit": "^8.3.2",
     "jsonc-parser": "^3.3.1",
+    "re2js": "2.11.0",
     "safe-regex2": "^5.1.1",
+    "smol-toml": "1.9.1",
     "sqlite-vec": "0.1.9",
     "ws": "^8.21.0",
-    "zod": "^3.23.8"
+    "zod": "^4.6.7"
   },
   "overrides": {
+    "body-parser": "^2.4.0",
     "mermaid": {
       ".": "^11.15.0",
       "uuid": "^14.0.0"
     },
     "@mermaid-js/layout-elk": {
-      ".": "^0.2.1",
+      ".": "$@mermaid-js/layout-elk",
       "mermaid": "^11.15.0",
       "uuid": "^14.0.0"
     },
@@ -177,7 +191,10 @@
     "minimatch@10.2.5": {
       "brace-expansion": "5.0.7"
     },
-    "sharp": "^0.35.4"
+    "sharp": "^0.35.5",
+    "onnxruntime-node": {
+      "tar": "^8.1.7"
+    }
   },
   "optionalScripts": {},
   "promptReviewCriteriaVersion": "1.0.0",

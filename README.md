@@ -1,326 +1,398 @@
 # Index Server
 
-**Governed knowledge base for AI agents via the Model Context Protocol (MCP).**
+**A shared, versioned knowledge base that AI agents search and add to over the [Model Context Protocol (MCP)](https://modelcontextprotocol.io).**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![npm version](https://img.shields.io/github/v/tag/jagilber-org/index-server?label=GitHub%20Packages)](https://github.com/jagilber-org/index-server/packages)
-[![Node.js Version](https://img.shields.io/badge/node-%3E%3D22%20LTS-brightgreen)](package.json)
+[![npm version](https://img.shields.io/npm/v/@jagilber-org/index-server)](https://www.npmjs.com/package/@jagilber-org/index-server)
+[![Node.js Version](https://img.shields.io/badge/node-%5E22.22.2%20%7C%7C%20%5E24.15.0%20%7C%7C%20%3E%3D26-brightgreen)](package.json)
 [![codecov](https://codecov.io/gh/jagilber-org/index-server/graph/badge.svg)](https://codecov.io/gh/jagilber-org/index-server)
 
----
+## What it is, and why you would use it
 
-> **🚀 [Quick Start Guide](docs/quickstart.md)** — Get running in 5 minutes with HTTPS and semantic search
->
-> **📖 [Use Case Scenarios](docs/use-cases.md)** — Real-world examples for support engineers, dev teams, and knowledge management
+An AI coding agent starts every session knowing nothing about what your team
+learned last week: which build flag breaks CI, which API fails silently, how a
+deployment is really done. Index Server gives agents a place to keep that
+knowledge between sessions and across repositories.
 
-## What Is Index Server?
+- Agents **search** it before they start a task, and **read** the entries that match.
+- When they learn something worth keeping, they **add** it, or update an existing entry.
+- Every entry has an owner, a version and a change log, and earlier versions are kept,
+  so you can see what changed and restore it.
 
-Index Server is a central knowledge base that AI agents connect to via the [Model Context Protocol (MCP)](https://modelcontextprotocol.io). Agents search, read, and contribute knowledge that persists across sessions and repositories — building a governed catalog with versioning, audit trails, and approval workflows. An optional admin dashboard provides real-time monitoring of catalog health, usage analytics, and drift detection.
+It runs locally as an MCP server that your client (Claude Code, GitHub Copilot
+in VS Code or the Copilot CLI, Claude Desktop, or any other MCP client) starts for
+you. It
+stores its catalog on your disk, makes no telemetry calls, and includes an
+optional local dashboard for browsing and maintaining the catalog.
 
----
+## How agents use it
 
-## Prerequisite: Node.js
+```text
+task arrives ──► index_search "what am I about to do"
+                    │
+                    ▼
+              index_dispatch get <id>  ──► apply the guidance
+                    │
+                    ▼
+              usage_track <id> helpful | applied | outdated
+                    │
+learned something new and reusable? ──► index_dispatch add / patch
+```
 
-Index Server requires **Node.js 22 or newer** before using the `npx` or source install options. Download Node.js from [nodejs.org](https://nodejs.org/) or install it with Windows Package Manager from administrator prompt:
+See the [agent learning loop example](docs/examples/agent_learning_loop/README.md)
+for a complete agent configuration that follows this loop.
+
+## Quick start
+
+**1. Install Node.js** 22.22.2 or later on 22.x, 24.15.0 or later on 24.x, or 26
+and newer (`engines`: `^22.22.2 || ^24.15.0 || >=26`). Download it from
+[nodejs.org](https://nodejs.org/), or on Windows:
 
 ```powershell
 winget install OpenJS.NodeJS.LTS
 ```
 
-## Quick Start Options
-
-### Option A: MCP-native via `npx` (recommended)
-
-Run the latest published package without cloning the repo. Choose this when you want the fastest local start and already have Node.js installed.
-
-Start with the setup wizard so it can generate the right MCP client config for VS Code, Copilot CLI, or Claude Desktop:
+**2. Run the setup wizard.** It asks a few questions (storage, semantic search,
+dashboard, data folder) and writes the MCP configuration for the clients you
+choose:
 
 ```bash
 npx -y @jagilber-org/index-server@latest --setup
 ```
 
-To launch the server directly without the wizard:
+> **Linux x64:** prefix the command with `ONNXRUNTIME_NODE_INSTALL_CUDA=skip`.
+> Without it, installing `onnxruntime-node` (an embeddings dependency) also
+> downloads its CUDA binaries, about 215 MiB, from a GitHub release. Index Server
+> does not need them unless you set `INDEX_SERVER_SEMANTIC_DEVICE=cuda`, and when
+> that download has failed in the past, `npx` exited 1 with no message. Windows
+> and macOS are unaffected.
+
+**3. Restart your MCP client and ask your agent** something like
+*"use index-server's health_check"*, then *"search index-server for
+onboarding"*. The dashboard is at `http://127.0.0.1:8787` (the port moves up if
+8787 is busy).
+
+New installs store the catalog in SQLite. Existing JSON catalogs stay on JSON.
+
+### Or configure your client by hand
+
+**One project file for Claude Code and GitHub Copilot.** Put this in `.mcp.json`
+at the root of a project. Claude Code, the VS Code Copilot harness and the Copilot
+CLI all read it. Claude Code ignores the `tools` field, and asks you to approve a
+project's servers the first time it starts there.
+
+```json
+{
+  "mcpServers": {
+    "index-server": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@jagilber-org/index-server@latest"],
+      "tools": ["*"]
+    }
+  }
+}
+```
+
+No settings are needed. Every client you run as the same user then shares one
+catalog, wherever it starts the server: it lives in your state folder
+(`%LOCALAPPDATA%\index-server` on Windows, `$XDG_STATE_HOME/index-server` or
+`~/.local/state/index-server` elsewhere). If the folder a client starts the server
+in already holds an `instructions/` catalog from an earlier version, the server
+keeps using that one, so an existing catalog never moves.
+
+**For every project (user scope):**
+
+- Copilot: add the same entry to `~/.copilot/mcp-config.json`
+  (`$COPILOT_HOME/mcp-config.json` when `COPILOT_HOME` is set).
+- Claude Code: run
+
+  ```bash
+  claude mcp add --transport stdio --scope user index-server -- npx -y @jagilber-org/index-server@latest
+  ```
+
+  Claude Code stores user-scope servers in `~/.claude.json`.
+
+> VS Code's older "Local" harness format (`.vscode/mcp.json` or the profile
+> `mcp.json`, with a top-level `servers` key) is deprecated, and Microsoft removes
+> the Local harness in February 2027. The setup wizard can find old entries and
+> move them to the files above.
+
+<details>
+<summary>Claude Desktop (<code>claude_desktop_config.json</code>)</summary>
+
+The file is `%APPDATA%\Claude\claude_desktop_config.json` on Windows,
+`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS and
+`~/.config/Claude/claude_desktop_config.json` on Linux.
+
+```json
+{
+  "mcpServers": {
+    "index-server": {
+      "command": "npx",
+      "args": ["-y", "@jagilber-org/index-server@latest"]
+    }
+  }
+}
+```
+
+</details>
+
+**To keep the catalog somewhere else**, for example in a folder you back up, add
+an `env` block to the entry:
+
+```json
+"env": { "INDEX_SERVER_DIR": "~/index-data/instructions" }
+```
+
+A leading `~` means your home folder; absolute paths such as
+`C:/mcp/index-data/instructions` work too. A relative path is resolved against the
+folder the client starts the server in, so avoid it. For Claude Code at user
+scope, pass it as `-e INDEX_SERVER_DIR=~/index-data/instructions` and keep another
+option, such as `--transport stdio`, between that pair and the server name: the CLI
+otherwise reads the name as another `KEY=value` pair and refuses it. More patterns:
+[MCP Configuration Guide](docs/mcp_configuration.md).
+
+## What is new in 1.50.0
+
+- **Revision history, on by default.** Editing or removing an entry keeps the
+  content it replaced. List, compare and restore earlier versions with
+  `index_dispatch` or the dashboard's **Revisions** tab. See
+  [Revision history](docs/revision_history.md).
+- **SQLite is stable and the default for new installs.** Existing JSON catalogs
+  stay on JSON.
+- **The setup wizard writes native GitHub Copilot configuration**
+  (`.mcp.json` and `~/.copilot/mcp-config.json`) and can migrate or remove old
+  VS Code Local-harness entries.
+- **A smaller default tool list.** A default install lists a few core tools, and
+  `index_dispatch` covers the everyday catalog actions (get, add, patch, remove,
+  revision history). Set
+  `INDEX_SERVER_FLAG_TOOLS_EXTENDED=1` for the full set of dedicated tools.
+- **Better keyword search** for natural-language queries, size-based rotation
+  of the server and audit logs, and several security fixes (see the Security
+  section of the changelog).
+
+The full list is in [CHANGELOG.md](CHANGELOG.md).
+
+## Upgrading from 1.42.x or earlier
+
+> [!WARNING]
+> 1.50.0 upgrades the catalog format in place the first time it starts with
+> writes enabled. **Older versions cannot read the upgraded catalog, so you cannot
+> downgrade except by restoring a backup.**
+
+1. **Stop every index-server process** that uses the catalog. All processes that
+   share a catalog must run 1.50.0 or later.
+2. **Back up the catalog**: the whole catalog folder (`INDEX_SERVER_DIR`, or the
+   `instructions/` folder where your client started the server if you never set
+   it), including `.archive/`, and on SQLite the `data/index.db` file.
+   1.50.0 also takes a snapshot of the catalog before it upgrades it, and does not
+   upgrade if the snapshot cannot be written. Keep your own backup as well: the
+   snapshot is on the same disk as the catalog.
+3. **Pin the version in your client configuration** (`@jagilber-org/index-server@1.50.0`
+   instead of `@latest`), so a future release cannot upgrade the catalog
+   before you are ready.
+4. If the instructions folder is synced or under version control, exclude the
+   new `.revisions/` folder before you start 1.50.0. A catalog folder synced
+   between machines should stay on JSON (set `INDEX_SERVER_STORAGE_BACKEND=json`
+   on every machine), because a SQLite catalog keeps its entries in a database on
+   each machine, not in the folder; see
+   [Which backend a catalog uses](docs/configuration.md#which-backend-a-catalog-uses).
+
+Read [Upgrading: revision history is on by default](docs/revision_history.md#upgrading-revision-history-is-on-by-default)
+before upgrading a catalog you care about. To remove an old install or stale
+copies, see [Upgrading and Uninstalling](docs/quickstart.md#upgrading-and-uninstalling).
+
+## Other ways to run it
+
+**Global install.** For a stable `index-server` command on `PATH`:
 
 ```bash
-npx -y @jagilber-org/index-server@latest --dashboard
+npm install -g @jagilber-org/index-server
+index-server --setup
 ```
 
-> **Prefer a stable `index-server` command on `PATH`?** Install globally instead: `npm install -g @jagilber-org/index-server`, then run `index-server --setup` / `index-server --dashboard`. The GitHub Packages mirror requires authentication, so `npx` against `npm.pkg.github.com` needs a per-scope `.npmrc` plus a `GITHUB_TOKEN` with `read:packages`.
+The package is also published to GitHub Packages, which requires a per-scope
+`.npmrc` and a `GITHUB_TOKEN` with `read:packages`.
 
-> **Upgrading or hitting "unsupported INDEX_SERVER key" / "Cannot find module" errors after install?** Run the wizard-driven cleanup: `index-server --uninstall` (aliases: `--remove`, `--clean`). It can selectively remove data paths, MCP client entries, and the global package, or wipe everything with `--non-interactive --all`. See [Upgrading and Uninstalling](docs/quickstart.md#upgrading-and-uninstalling) for the full reference.
-
-#### Bootstrap HTTPS for the dashboard
-
-Generate a self-signed TLS cert+key in one command:
+**Docker.** For an isolated runtime:
 
 ```bash
-# Generate at ~/.index-server/certs/, then start with HTTPS automatically
-npx -y @jagilber-org/index-server@latest --init-cert --start --dashboard
+docker compose up                                   # HTTP dashboard on 127.0.0.1:8787, read-only
+docker compose --profile tls up index-server-tls    # HTTPS; put server.crt and server.key in ./certs first
 ```
 
-`--init-cert` alone exits after generation. `--init-cert --start` continues
-into normal startup with the generated cert wired into `--dashboard-tls`
-automatically.
+The compose file starts the server read-only (`INDEX_SERVER_MUTATION=0`). See the
+[Docker Deployment Guide](docs/docker_deployment.md).
 
-**Prerequisite:** `openssl` must be on `PATH`. On Windows, Git for Windows
-(`git.exe`) is the recommended TLS prerequisite because it ships an `openssl`
-build, typically at `C:\Program Files\Git\usr\bin\openssl.exe`. If it is
-missing, install Git for Windows from an admin prompt:
-
-```powershell
-winget install --id Git.Git -e --source winget
-```
-
-See [`docs/cert_init.md`](docs/cert_init.md) for setup guidance, the full flag
-reference, security notes, and troubleshooting.
-
-### Option B: VS Code MCP configuration
-
-Use VS Code's built-in MCP support with `.vscode/mcp.json` or your global `mcp.json`. You can add the server entry manually or run `npx -y @jagilber-org/index-server@latest --setup` to generate the config for you.
-
-### Option C: Docker
-
-Run the server in a container. Choose this when you want isolated runtime dependencies or you are preparing a container-based deployment.
-
-```bash
-docker compose up        # HTTP on :8787
-docker compose up tls    # HTTPS on :8787 with self-signed certs
-```
-
-See [Docker Deployment Guide](docs/docker_deployment.md) for volumes, environment variables, and production configuration.
-
-### Option D: From source
-
-Clone and build the repository yourself. Choose this when you want to modify the server, run tests locally, or work from the latest source.
+**From source.** To change the server or run its tests:
 
 ```bash
 git clone https://github.com/jagilber-org/index-server.git
 cd index-server
 npm install
 npm run build
-```
-
-After the build completes, run the interactive setup wizard to generate `.env` and your MCP client config:
-
-```bash
-node dist/server/index-server.js --setup
-# or
 npm run setup
 ```
 
-## Configure Your MCP Client
+## Teach your agents
 
-> **Best practice:** set `INDEX_SERVER_DIR` to a well-known data folder such as `C:/mcp/index-data/instructions` or `~/.index-server/instructions`. Keep it outside VS Code and MCP client config paths so backups and reinstalls do not move or overwrite your catalog.
+Add instructions like these so agents use the knowledge base without being asked.
+Where they go depends on the agent:
 
-<details>
-<summary>VS Code (`.vscode/mcp.json`)</summary>
+| Scope | Claude Code | GitHub Copilot | Other agents |
+|---|---|---|---|
+| One repository | `CLAUDE.md` at the repository root | `.github/copilot-instructions.md` or `AGENTS.md` | `AGENTS.md` (a cross-agent format; Codex and Copilot read it) |
+| Every repository (you only) | `~/.claude/CLAUDE.md` | Copilot CLI: `~/.copilot/copilot-instructions.md` | see the agent's documentation |
 
-```jsonc
-{
-  "servers": {
-    "index-server": {
-      "type": "stdio",
-      "command": "npx",
-      "args": [
-        "-y",
-        "@jagilber-org/index-server@latest",
-        "--dashboard"
-      ],
-      "env": {
-        "INDEX_SERVER_DIR": "C:/mcp/index-data/instructions",
-        "INDEX_SERVER_LOG_LEVEL": "info"
-      }
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary>Copilot CLI (`~/.copilot/mcp-config.json`)</summary>
-
-```json
-{
-  "mcpServers": {
-    "index-server": {
-      "type": "stdio",
-      "command": "npx",
-      "args": ["-y", "@jagilber-org/index-server@latest", "--dashboard"],
-      "env": {
-        "INDEX_SERVER_DIR": "C:/mcp/index-data/instructions",
-        "INDEX_SERVER_LOG_LEVEL": "info"
-      },
-      "tools": ["*"]
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary>Claude Desktop (`claude_desktop_config.json`)</summary>
-
-```json
-{
-  "mcpServers": {
-    "index-server": {
-      "type": "stdio",
-      "command": "npx",
-      "args": ["-y", "@jagilber-org/index-server@latest", "--dashboard"],
-      "env": {
-        "INDEX_SERVER_DIR": "C:/mcp/index-data/instructions",
-        "INDEX_SERVER_LOG_LEVEL": "info"
-      },
-      "tools": ["*"]
-    }
-  }
-}
-```
-
-</details>
-
-See [MCP Configuration Guide](docs/mcp_configuration.md) for advanced patterns, environment variables, and TLS setup.
-
-### Verify
-
-- Server appears in your MCP client's server list
-- Run `tools/list` to see 50+ available tools
-- Run `prompts/list` to discover setup/config/verification prompts
-- Run `resources/list` to discover quickstart and configuration guides
-- Dashboard (if enabled) at `http://localhost:8787`
-
-### Built-in MCP prompts and resources
-
-Clients that support MCP prompts/resources can use the built-in read-only setup guidance surface:
-
-- Prompts: `setup_index_server`, `configure_index_server`, `verify_index_server`
-- Resources: `index://guides/quickstart`, `index://guides/client-config`, `index://guides/verification`
-
-These surfaces are intentionally static and read-only. Use them for setup help, config review, and verification/troubleshooting without changing server state.
-
-### Enable Semantic Search (optional)
-
-Add one env variable to any MCP config above to get embedding-based similarity search:
-
-```jsonc
-"env": {
-  "INDEX_SERVER_SEMANTIC_ENABLED": "1"
-}
-```
-
-First search downloads a ~90MB model (one-time). After that, all searches automatically use semantic mode — no code changes needed. See [Quick Start Guide](docs/quickstart.md#4-enable-semantic-search-optional) for GPU acceleration and offline options.
-
----
-
-## Teach Your Agents
-
-Copy-paste these instructions so your AI agents discover and use the shared knowledge base automatically.
-
-### Global instructions (`~/.github/copilot-instructions.md`)
+A repository can carry `AGENTS.md` for most agents and a `CLAUDE.md` that points
+to it, so one copy serves both.
 
 ```markdown
 ## Index Server
-- If index-server MCP tools are available, use them as a shared knowledge base for validated cross-repo patterns and standards.
-- Search before creating: use `index_search` with 2-5 keywords, then `index_dispatch` with action="get" for details.
-- After learning something reusable, add it with `index_add` or promote from a repo with `promote_from_repo`.
-- Index entries are promoted snapshots — always prefer current repo files over index content.
+- Before a non-trivial task, search index-server: `index_search` with a sentence
+  or 2-5 keywords describing what you are about to do, then
+  `index_dispatch` action="get" for the entries that look relevant.
+- Current repository files win over index entries. Entries are validated
+  snapshots, not a mirror of any repository.
+- When an entry changed what you did, record it with `usage_track`
+  (signal "applied" or "helpful"); flag a wrong one as "outdated".
+- After learning something reusable and verified, search first, then update the
+  existing entry (`index_dispatch` action="patch") or add a new one
+  (`index_dispatch` action="add").
 ```
 
-### Per-repo instructions (`.github/copilot-instructions.md`)
+The [agent learning loop example](docs/examples/agent_learning_loop/README.md)
+has a fuller version, and [Content Guidance](docs/content_guidance.md) explains
+what belongs in the shared index and what belongs in a repository.
 
-```markdown
-## Index Server Integration
-- Search order: repo files → .instructions/ → index-server → external docs
-- **Search before add/promote**: Always search for existing guidance before creating new instructions. Use `index_search` with relevant keywords and inspect top results.
-- To retrieve: `index_search` → `index_dispatch` with action="get" and the instruction ID
-- To contribute: validate locally in `.instructions/` first, then promote with `promote_from_repo`
-- To maintain: use `index_dispatch` with action="groom" to clean duplicates, `index_governanceUpdate` to deprecate stale content
-- Current repo state always wins over promoted index snapshots
+## Optional features
+
+**Semantic search.** Embedding-based search finds entries by meaning rather than
+by shared words. Add both variables to the `env` block; the second one lets the
+server download the ~90 MB model from Hugging Face once:
+
+```json
+"env": {
+  "INDEX_SERVER_SEMANTIC_ENABLED": "1",
+  "INDEX_SERVER_SEMANTIC_LOCAL_ONLY": "0"
+}
 ```
 
----
+Without `INDEX_SERVER_SEMANTIC_LOCAL_ONLY=0` the server downloads nothing and
+search stays in keyword mode; each search response then says so in its
+`semanticFallback` field. After the first download you can set it back to
+`1`. See the [Quick Start Guide](docs/quickstart.md#4-enable-semantic-search-optional)
+for GPU and offline options.
+
+**HTTPS for the dashboard.** `npx -y @jagilber-org/index-server@latest --init-cert --start`
+generates a self-signed certificate under `~/.index-server/certs/` and starts
+the dashboard with it. It needs `openssl` on `PATH`; on Windows, Git for Windows
+ships one (`winget install --id Git.Git -e --source winget`). See
+[`docs/cert_init.md`](docs/cert_init.md).
+
+**More tools.** A default install lists six tools: `index_search`,
+`index_dispatch`, `health_check`, `help_overview`, `usage_track` and
+`feedback_submit`. `index_dispatch` covers the everyday catalog actions. Set
+`INDEX_SERVER_FLAG_TOOLS_EXTENDED=1` to list dedicated tools such as `index_add`,
+`promote_from_repo` and the `messaging_*` tools, or
+`INDEX_SERVER_FLAG_TOOLS_ADMIN=1` for maintenance and diagnostic tools as well.
+
+**Built-in setup help.** Clients that support MCP prompts and resources can use
+the prompts `setup_index_server`, `configure_index_server` and
+`verify_index_server`, and the resources `index://guides/quickstart`,
+`index://guides/client-config` and `index://guides/verification`.
 
 ## Dashboard
 
-The optional admin dashboard provides a Grafana-dark themed interface for monitoring and catalog management:
+The dashboard starts with the server and listens on `127.0.0.1` only. Turn it off
+with `INDEX_SERVER_DASHBOARD=0` or `--no-dashboard`.
 
 ![Overview](docs/screenshots/panel-overview.png)
 
-| Panel | Description |
-|-------|-------------|
-| **Overview** | Server health, uptime, system status |
-| **Configuration** | Runtime flags, overlay editing, reload status, and redacted lifecycle-hook status |
-| **Instructions** | Catalog browser with usage counts and governance status |
-| **Monitoring** | Performance metrics and error rates |
-| **Maintenance** | Backup, repair, and catalog operations |
-| **Graph** | Mermaid dependency graph of instructions |
+| Tab | What it shows |
+|-----|---------------|
+| **Overview** | Server health, catalog counts, catalog history and activity charts |
+| **Configuration** | Runtime settings, overlay editing, lifecycle-hook status |
+| **Sessions** | Admin sessions and WebSocket connections |
+| **Maintenance** | Backup, restore and repair |
+| **Monitoring** | Request metrics, synthetic activity, server log |
+| **Instructions** | Browse, search, create and edit entries, with each entry's version history |
+| **Revisions** | Revision history across the catalog, retention and restore |
+| **Graph** | Relationship graph of the catalog |
+| **Embeddings** | 2-D projection of the semantic embeddings |
+| **Messaging** | Agent messaging channels (hidden when messaging is off) |
+| **Feedback** | Feedback entries submitted by agents |
+| **SQLite** | Database backups and status (shown on the SQLite backend) |
 
-See [dashboard.md](docs/dashboard.md) for full details. REST client scripts (`scripts/index-server-client.ps1` and `scripts/index-server-client.sh`) provide full CRUD access for CI pipelines and subagents without MCP — see [tools.md](docs/tools.md#rest-client-scripts-agent-access-without-mcp).
+See the [Admin Dashboard Guide](docs/dashboard.md). For scripts and CI jobs that
+cannot use MCP, `scripts/client/index-server-client.ps1` and
+`scripts/client/index-server-client.sh` call the same operations over the
+dashboard's REST API; see [tools.md](docs/tools.md#rest-client-scripts-agent-access-without-mcp).
 
----
+## Security and privacy
 
-## Key Features
+- Index Server makes **no telemetry calls**. In normal operation it sends nothing
+  to external services. The optional semantic model download and
+  operator-configured lifecycle hooks are the exceptions, and both are off by
+  default on the default profile.
+- The dashboard binds to **localhost only** by default.
+- Every change to the catalog is written to an audit log.
+- **To make the server read-only, set `INDEX_SERVER_MUTATION=0`.** That is the
+  switch that stops writes. `INDEX_SERVER_REFERENCE_MODE=1` also refuses every
+  tool that changes the catalog (17 tools, on every route) while still allowing
+  usage tracking and feedback.
+- **First-write approval is a prompt, not a lock.** On a new catalog that holds
+  only its starter entries, the first change is refused until it is approved:
+  the agent calls `index_dispatch` with `bootstrapRequest`, gets a one-time token,
+  is told to ask you, and confirms with `bootstrapConfirm`. Because the server
+  gives the token to the agent, an agent that skips the question can approve the
+  write itself. It happens once per catalog; a catalog that holds your own
+  entries is never asked. See [First-write confirmation](docs/quickstart.md#first-write-confirmation).
+- Optional subsystems can be switched off at startup. For example,
+  `INDEX_SERVER_MESSAGING_ENABLED=0` removes the messaging tools and the
+  Messaging tab.
 
-- **MCP protocol compliance** — Full JSON-RPC 2.0 over stdio with schema validation
-- **50+ tools** for search, CRUD, governance, analytics, messaging, and feedback
-- **Semantic search** — Optional embedding-based similarity search (HuggingFace models)
-- **Bootstrap security** — Mutations gated until human confirmation on fresh installs
-- **Cross-repo knowledge promotion** — Validate locally, then promote proven patterns to the shared catalog
-- **Governance workflows** — Ownership, versioning, approval status, and deterministic governance hashing
-- **Post-commit lifecycle hooks** — Optional create/update/remove/change automation with timeout, concurrency, blocking, redaction, and failure isolation
-- **REST client scripts** — PowerShell and Bash scripts for CI/agents without MCP
-
----
+See [SECURITY.md](SECURITY.md) for reporting vulnerabilities,
+[PRIVACY.md](PRIVACY.md) for what is stored and every outbound connection, and the
+[Network Privacy Guide](docs/network_privacy.md) for offline deployment.
 
 ## Documentation
 
 | Document | Purpose |
 |----------|---------|
-| [Quick Start](docs/quickstart.md) | Get running in 5 minutes |
-| [Use Cases](docs/use-cases.md) | Real-world scenarios and workflows |
-| [API Reference](docs/tools.md) | Complete MCP tool documentation |
-| [MCP Configuration](docs/mcp_configuration.md) | Setup patterns for all environments |
-| [Server Configuration](docs/configuration.md) | Environment variables and CLI options |
-| [Architecture](docs/architecture.md) | System design and component overview |
-| [Lifecycle Hooks](docs/lifecycle-hooks.md) | Post-commit automation design, configuration, security, and troubleshooting |
-| [Admin Dashboard](docs/dashboard.md) | UI features, drift monitoring, maintenance |
-| [Content Guidance](docs/content_guidance.md) | Local vs. central instruction guidance |
-| [Network Privacy](docs/network-privacy.md) | Network transparency and offline deployment |
-| [Documentation Index](docs/docs_index.md) | Full documentation map |
-
----
-
-## Security
-
-Index Server makes **zero telemetry calls** and sends **no data to external services** during normal operation. Operator-configured lifecycle hooks can explicitly invoke local or remote integrations; they are disabled by default. The dashboard binds to **localhost only** by default. Mutations are audit-logged, can be forced read-only with `INDEX_SERVER_MUTATION=0`, and fresh installations gate writes until human confirmation via the bootstrap workflow. Optional subsystems can be disabled at boot (e.g. `INDEX_SERVER_MESSAGING_ENABLED=0` to remove all `messaging_*` MCP tools and the dashboard Messaging tab).
-
-See [SECURITY.md](SECURITY.md) for vulnerability reporting, [PRIVACY.md](PRIVACY.md) for data collection policy and optional outbound connections, and [Network Privacy Guide](docs/network-privacy.md) for offline deployment and verification.
-
----
+| [Quick Start](docs/quickstart.md) | Install, configure a client, verify |
+| [GitHub Copilot Setup](docs/copilot_setup.md) | Copilot CLI and VS Code, step by step |
+| [Upgrading to 1.50.0](docs/migration.md) | Upgrade from 1.42.x, roll back, move between JSON and SQLite |
+| [Use Cases](docs/use_cases.md) | Scenarios for support engineers, development teams and knowledge management |
+| [Agent learning loop example](docs/examples/agent_learning_loop/README.md) | A complete agent configuration for the search, apply and learn loop |
+| [Content Guidance](docs/content_guidance.md) | What belongs in the shared index and what stays in a repository |
+| [MCP Configuration](docs/mcp_configuration.md) | Client configuration for every supported client |
+| [Server Configuration](docs/configuration.md) | Environment variables and command-line options |
+| [Revision History](docs/revision_history.md) | Upgrading, retention, restore, and erasing history |
+| [API Reference](docs/tools.md) | Every MCP tool |
+| [Admin Dashboard](docs/dashboard.md) | Dashboard tabs and operations |
+| [Lifecycle Hooks](docs/lifecycle_hooks.md) | Running your own commands after catalog changes |
+| [Architecture](docs/architecture.md) | How the server is built |
+| [Network Privacy](docs/network_privacy.md) | Outbound connections and offline deployment |
+| [Documentation Index](docs/docs_index.md) | Every document |
 
 ## Development
 
 ```bash
 npm install          # Install dependencies
 npm run build        # Build TypeScript
-npm run setup        # Interactive configuration wizard (generates .env + mcp.json)
+npm run setup        # Interactive configuration wizard
 npm test             # Run the fast default suite
-npm run test:slow    # Run heavy integration/perf tests
+npm run test:slow    # Run heavy integration and performance tests
 npm run test:all     # Run the full Vitest suite
 npm run typecheck    # Type checking
 npm run lint         # Linting
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow, code standards, and testing requirements.
-
----
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow, code standards and
+testing requirements.
 
 ## License
 
-MIT License — see [LICENSE](LICENSE) file for details.
-
----
-
-Built with [Model Context Protocol (MCP)](https://modelcontextprotocol.io), TypeScript, Node.js, Vitest, and AJV.
+MIT License. See [LICENSE](LICENSE).

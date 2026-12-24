@@ -6,6 +6,8 @@
  */
 import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import path from 'path';
+import { defaultInstructionsDir } from '../../config/pathResolution';
+import { CWD, STATE_ROOT } from '../../config/configUtils';
 import {
   getInstructionsDir,
   _resetIndexContextProcessLatches,
@@ -30,8 +32,11 @@ describe('#520 INDEX_SERVER_DIR "undefined" guard', () => {
   it('getInstructionsDir ignores literal "undefined" and uses default', () => {
     process.env.INDEX_SERVER_DIR = 'undefined';
     const dir = getInstructionsDir();
-    const defaultDir = path.join(process.cwd(), 'instructions');
+    // 1.50.0 (D-S10): the default is an existing <cwd>/instructions with entries,
+    // else <STATE_ROOT>/instructions. This row used to expect <cwd>/instructions.
+    const defaultDir = defaultInstructionsDir(CWD, STATE_ROOT).dir;
     expect(dir).toBe(defaultDir);
+    expect(dir).not.toBe(path.resolve('undefined'));
   });
 
   it('getInstructionsDir still uses a valid INDEX_SERVER_DIR when set', () => {

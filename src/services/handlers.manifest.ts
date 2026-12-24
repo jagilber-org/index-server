@@ -7,7 +7,9 @@ registerHandler('manifest_status', ()=>{
   const st = ensureLoaded();
   const manifest = loadManifest();
   const drift = computeManifestDrift();
-  return { hash: st.hash, manifestPresent: !!manifest, count: st.list.length, drift: drift.drift, details: drift.details.slice(0,25) };
+  // #643: `verified` must travel with `drift`. An operator who sees drift:0
+  // alone cannot tell whether the catalog was hashed or merely counted.
+  return { hash: st.hash, manifestPresent: !!manifest, count: st.list.length, drift: drift.drift, verified: drift.verified, details: drift.details.slice(0,25) };
 });
 
 // manifest_refresh: force rewrite from current index (non-mutating to index itself)

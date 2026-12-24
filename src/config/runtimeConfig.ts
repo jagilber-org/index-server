@@ -34,9 +34,10 @@
 import fs from 'fs';
 import path from 'path';
 import { getBooleanEnv, parseBooleanEnv, isFalsy, isFalsyExtended, isTruthy, isDebugOrVerbose, TRUTHY_OR_DEFAULT } from '../utils/envUtils';
-import { CWD, LogLevel, toAbsolute, toStateAbsolute, numberFromEnv, optionalIntFromEnv, clamp, parseJSONMaybe } from './configUtils';
+import { LogLevel, toStateAbsolute, numberFromEnv, optionalIntFromEnv, clamp, parseJSONMaybe, markProfileDefault } from './configUtils';
 import { LOG_LEVELS_LOWER } from '../lib/logLevels';
 import { DIR } from './dirConstants';
+import { parseMutationEnv } from './mutationEnv';
 // Single definition of the catalog directory. Shared storage (messaging)
 // derives from the same resolver, which is what keeps every client on one store.
 import { resolveInstructionsDir } from './pathResolution';
@@ -44,6 +45,8 @@ import { DEFAULT_LIMITS, DEFAULT_GOVERNANCE, DEFAULT_TIMEOUTS_MS } from './defau
 import { parseServerConfig, parseLoggingConfig, parseMetricsConfig, parseAtomicFsConfig, parsePreflightConfig, parseTracingConfig } from './serverConfig';
 import type { ServerConfig, LoggingConfig, MetricsConfig, AtomicFsConfig, PreflightConfig, TracingConfig } from './serverConfig';
 import { parseDashboardConfig } from './dashboardConfig';
+import { parseRevisionConfig } from './revisionConfig';
+import type { RevisionConfig } from './revisionConfig';
 import type { DashboardConfig } from './dashboardConfig';
 import {
   parseFeatureFlagsConfig,
@@ -78,6 +81,7 @@ export type { LogLevel };
 // Re-export publicly used types from domain modules.
 export type { MessagingConfig } from './featureConfig';
 export type { StorageConfig } from './featureConfig';
+export type { RevisionConfig } from './revisionConfig';
 
 interface TimingMap { [key: string]: number; }
 
@@ -178,6 +182,8 @@ interface MutationConfig {
   autoBackupEnabled: boolean;
   autoBackupIntervalMs: number;
   autoBackupMaxCount: number;
+  /** Of the retained auto-backups, how many keep their embeddings.db snapshot (#760). */
+  autoBackupEmbeddingsMaxCount: number;
 }
 
 export interface RuntimeConfig {
@@ -212,6 +218,8 @@ export interface RuntimeConfig {
   graph: GraphConfig;
   storage: StorageConfig;
   lifecycleHooks: LifecycleHooksConfig;
+  /** Revision history (Epic #668). Throws on an invalid value: see revisionConfig.ts. */
+  revision: RevisionConfig;
 }
 
 
@@ -278,12 +286,6 @@ function parseBufferRing(): BufferRingConfig {
   else if(appendRaw === '1') append = true;
   if(preloadRaw === '1') preload = true;
   return { append: append ?? true, preload };
-}
-
-function parseMutation(): boolean {
-  const raw = process.env.INDEX_SERVER_MUTATION;
-  if(raw === undefined) return true;
-  return parseBooleanEnv(raw, false);
 }
 
 function parseCoverage(): CoverageConfig {
@@ -428,6 +430,7 @@ function parseMutationConfig(mutationEnabled: boolean): MutationConfig {
     autoBackupEnabled: process.env.INDEX_SERVER_AUTO_BACKUP === undefined ? autoBackupDefault : getBooleanEnv('INDEX_SERVER_AUTO_BACKUP'),
     autoBackupIntervalMs: numberFromEnv('INDEX_SERVER_AUTO_BACKUP_INTERVAL_MS', DEFAULT_TIMEOUTS_MS.AUTO_BACKUP_INTERVAL),
     autoBackupMaxCount: numberFromEnv('INDEX_SERVER_AUTO_BACKUP_MAX_COUNT', DEFAULT_LIMITS.AUTO_BACKUP_MAX_COUNT),
+    autoBackupEmbeddingsMaxCount: numberFromEnv('INDEX_SERVER_AUTO_BACKUP_EMBEDDINGS_MAX_COUNT', DEFAULT_LIMITS.AUTO_BACKUP_EMBEDDINGS_MAX_COUNT),
   };
 }
 
@@ -446,7 +449,7 @@ import type { McpProfile as ProfileName } from '../services/mcpConfig/flagCatalo
  */
 function applyProfileDefaults(profile: ProfileName): void {
   const setDefault = (key: string, value: string) => {
-    if (process.env[key] === undefined) process.env[key] = value;
+    if (process.env[key] === undefined) { process.env[key] = value; markProfileDefault(key, profile); }
   };
 
   // All profiles enable dashboard and file logging by default.
@@ -487,7 +490,7 @@ export function loadRuntimeConfig(): RuntimeConfig {
   const trace = parseTrace();
   const initFeatures = parseInitFeatures();
   const logLevel = parseLogLevel(trace);
-  const mutationEnabled = parseMutation();
+  const mutationEnabled = parseMutationEnv();
   const index = parseIndexConfig();
   const dashboard = parseDashboardConfig(mutationEnabled, index.baseDir);
   const server = parseServerConfig();
@@ -509,6 +512,7 @@ export function loadRuntimeConfig(): RuntimeConfig {
   const graph = parseGraphConfig();
   const storage = parseStorageConfig();
   const lifecycleHooks = parseLifecycleHooksConfig();
+  const revision = parseRevisionConfig();
   return {
     profile,
     testMode,
@@ -541,6 +545,7 @@ export function loadRuntimeConfig(): RuntimeConfig {
     graph,
     storage,
     lifecycleHooks,
+    revision,
   };
 }
 

@@ -29,15 +29,181 @@ export const instructionEntry = RECORD_SCHEMA;
 
 // (listLike schema removed after dispatcher consolidation of read-only instruction methods)
 
+/** A closed object of numeric counters (Epic #668 S10 metrics_snapshot `revisions`). */
+const counts = (...keys: string[]) => ({ type: 'object', additionalProperties: false, required: keys, properties: Object.fromEntries(keys.map(k => [k, { type: 'number' }])) });
+
+/**
+ * Ids a server-driven transform skipped on a CAS conflict (RevisionConflict in
+ * handlers/revisionPrecondition.ts, design §5.2). Declared on every closed
+ * transform schema that can return it (#746).
+ */
+const revisionConflicts = { type: 'array', items: { oneOf: [
+  { type: 'object', additionalProperties: false, required: ['id','error','expectedRevision','actualRevision'], properties: {
+    id: { type: 'string' },
+    error: { const: 'precondition_failed' },
+    expectedRevision: { type: 'number' },
+    actualRevision: { type: ['number','null'] }
+  } },
+  { type: 'object', additionalProperties: false, required: ['id','error','revision','newestKept','message','hint'], properties: {
+    id: { type: 'string' },
+    error: { const: 'revision_conflict' },
+    revision: { type: 'number' },
+    newestKept: { type: 'number' },
+    message: { type: 'string' },
+    hint: { type: 'string' }
+  } }
+] } };
+const idErrors = { type: 'array', items: { type: 'object', required: ['id','error'], additionalProperties: false, properties: { id: { type: 'string' }, error: { type: 'string' } } } };
+
+/**
+ * The invalid_params refusal for caller ids (#812): refuseInvalidIds and the
+ * single-id checks in handlers/instructions.shared.ts. A branch of every closed
+ * schema whose tool can return it, so a correct refusal keeps the contract.
+ * Positions only, never the ids.
+ */
+const invalidIdsRefusal = { type: 'object', additionalProperties: false, required: ['error','reason','action'], properties: {
+  error: { const: 'invalid_params' },
+  reason: { type: 'string' },
+  action: { type: 'string' },
+  invalidIndexes: { type: 'array', items: { type: 'integer', minimum: 0 } }
+} };
+
+/**
+ * index_remove (handlers/instructions.remove.ts): one closed branch per shape
+ * it returns, since mode and dryRun change the fields, not just their values.
+ * `delete` is the reported mode of a call that omits `mode` (Morpheus R5 on #820).
+ */
+const stringList = { type: 'array', items: { type: 'string' } };
+const historyRetained = { type: 'object', additionalProperties: { type: 'object', required: ['revisions','eraseWith'], additionalProperties: false, properties: {
+  revisions: { type: 'integer', minimum: 0 },
+  eraseWith: { type: 'string' }
+} } };
+const revisionCounts = { type: 'object', additionalProperties: { type: 'integer', minimum: 0 } };
+const removeRunFields = {
+  removed: { type: 'number' },
+  removedIds: stringList,
+  missing: stringList,
+  errorCount: { type: 'number' },
+  // A revision_conflict keeps its code (S11 R2).
+  errors: { type: 'array', items: { type: 'object', required: ['id','error'], additionalProperties: false, properties: { id: { type: 'string' }, error: { type: 'string' }, code: { type: 'string' } } } },
+  strictVerified: { type: 'boolean' },
+  strictFailed: stringList,
+  backupDir: { type: 'string' }
+};
+const removeRunRequired = ['removed','removedIds','missing','errorCount','errors','strictFailed','mode'];
+const removeDryRunFields = { dryRun: { const: true }, wouldRemove: { type: 'number' }, wouldRemoveIds: stringList, wouldMiss: stringList, removed: { const: 0 } };
+const removeDryRunRequired = ['dryRun','mode','wouldRemove','wouldRemoveIds','wouldMiss','removed'];
+const removeOutput = { anyOf: [
+  // Nothing was attempted: no ids, the bulk-delete limit, or a failed pre-delete backup. `errors` holds the reason as text.
+  { type: 'object', additionalProperties: false, required: ['removed','removedIds','missing','errorCount','errors'], properties: {
+    removed: { const: 0 },
+    removedIds: stringList,
+    missing: stringList,
+    errorCount: { type: 'number' },
+    errors: stringList,
+    bulkBlocked: { const: true },
+    maxBulkDelete: { type: 'number' },
+    requestedCount: { type: 'number' },
+    backupFailed: { const: true },
+    mode: { enum: ['delete','purge'] },
+    defaultBehaviorChangeWarning: { type: 'string' }
+  } },
+  // mode omitted: the record is deleted and its history kept.
+  { type: 'object', additionalProperties: false, required: [...removeRunRequired, 'defaultBehaviorChangeWarning'], properties: {
+    ...removeRunFields, mode: { const: 'delete' }, historyRetained, defaultBehaviorChangeWarning: { type: 'string' }
+  } },
+  // mode:'purge' (or purge:true): the record and its history are erased.
+  { type: 'object', additionalProperties: false, required: [...removeRunRequired, 'historyErased', 'verified'], properties: {
+    ...removeRunFields, mode: { const: 'purge' }, historyErased: revisionCounts, verified: { type: 'boolean' }
+  } },
+  { type: 'object', additionalProperties: false, required: ['mode','archived','archivedIds','missing','archiveErrors'], properties: {
+    mode: { const: 'archive' }, archived: { type: 'number' }, archivedIds: stringList, missing: stringList, archiveErrors: idErrors, historyRetained
+  } },
+  { type: 'object', additionalProperties: false, required: [...removeDryRunRequired, 'defaultBehaviorChangeWarning'], properties: {
+    ...removeDryRunFields, mode: { const: 'delete' }, defaultBehaviorChangeWarning: { type: 'string' }
+  } },
+  { type: 'object', additionalProperties: false, required: [...removeDryRunRequired, 'historyWouldErase'], properties: {
+    ...removeDryRunFields, mode: { const: 'purge' }, historyWouldErase: revisionCounts
+  } },
+  { type: 'object', additionalProperties: false, required: ['dryRun','mode','wouldArchive','wouldArchiveIds','wouldMiss','archived'], properties: {
+    dryRun: { const: true }, mode: { const: 'archive' }, wouldArchive: { type: 'number' }, wouldArchiveIds: stringList, wouldMiss: stringList, archived: { const: 0 }
+  } },
+  invalidIdsRefusal
+] };
+
+/**
+ * integrity_verify's `revisions` section (Epic #668 S9, storage/revisionIntegrity.ts):
+ * the history report, or a refusal when the store cannot be read. A finding
+ * carries the fields of its kind only (see IntegrityFinding).
+ */
+const integrityFinding = { type: 'object', additionalProperties: false, required: ['kind'], properties: {
+  kind: { enum: ['undeclared_gap','snapshot_hash_mismatch','chain_break','unreadable_revision','orphan','high_water_behind','duplicate_op_id','current_inconsistent','invalid_gap'] },
+  id: { type: 'string' },
+  // null on the wire when a tampered SQLite revision column is not a number: unreadable_revision reports NaN (S12 tamper rows).
+  revision: { type: ['number','null'] },
+  from: { type: 'number' },
+  to: { type: 'number' },
+  highWater: { type: 'number' },
+  newest: { type: 'number' },
+  opId: { type: 'string' },
+  ids: stringList,
+  holders: { type: 'array', items: { type: 'object', required: ['id','revision'], additionalProperties: false, properties: { id: { type: 'string' }, revision: { type: 'number' } } } }
+} };
+const revisionIntegritySection = { anyOf: [
+  { type: 'object', additionalProperties: false, required: ['digest','findings','declaredGaps'], properties: {
+    digest: { type: 'string' },
+    findings: { type: 'array', items: integrityFinding },
+    declaredGaps: { type: 'array', items: { type: 'object', required: ['id','from','to'], additionalProperties: false, properties: { id: { type: 'string' }, from: { type: 'number' }, to: { type: 'number' } } } }
+  } },
+  { type: 'object', additionalProperties: false, required: ['error','reason'], properties: {
+    error: { enum: ['catalog_store_unavailable','revision_integrity_failed'] },
+    reason: { type: 'string' }
+  } }
+] };
+
+/** #867 R4-1: on every catalog read while the catalog is served from its read-only fallback. */
+const catalogWarningSchema = {
+  type: 'object', additionalProperties: false, required: ['code', 'message', 'resultsMayBeIncomplete'],
+  description: "Present while this catalog's database cannot be used and reads come from the JSON folder: the results may be incomplete. message is the health_check text: what is wrong and what to do.",
+  properties: { code: { enum: ['read_only_fallback', 'catalog_db_unusable'] }, message: { type: 'string' }, resultsMayBeIncomplete: { const: true } },
+};
+
 // Using unknown for schema values to avoid any and preserve flexibility
 export const schemas: Record<string, unknown> = {
   'health_check': {
     type: 'object', additionalProperties: false,
     required: ['status','timestamp','version'],
     properties: {
-      status: { const: 'ok' },
+      status: { enum: ['ok','degraded'], description: "degraded: this catalog's database cannot be used (storage.warning says why); reads fall back to the JSON files and writes are refused." },
       timestamp: { type: 'string' },
-      version: { type: 'string' }
+      version: { type: 'string' },
+      // 1.50.0: which catalog backend this server uses, and why (env, recorded default, or detected).
+      storage: {
+        type: 'object', additionalProperties: false,
+        required: ['backend','source','reason','recordFile','catalogDir','sqlitePath'],
+        properties: {
+          backend: { enum: ['json','sqlite'] },
+          source: { enum: ['env','recorded','detected'], description: 'env: INDEX_SERVER_STORAGE_BACKEND decided. recorded: an earlier start decided the default for this catalog. detected: decided from disk at this start.' },
+          reason: { type: 'string' },
+          recordFile: { type: 'string', description: 'Where the default decision for this catalog is (or would be) recorded.' },
+          catalogDir: { type: 'string', description: 'The instruction catalog directory (INDEX_SERVER_DIR, or the default location).' },
+          sqlitePath: { type: 'string', description: "The SQLite database this catalog uses on the sqlite backend (or would use if switched)." },
+          warning: { type: 'string', description: 'Present when the operator should act: entries exist that this server does not show (another database or folder, an unreadable database), or an invalid setting.' },
+          note: { type: 'string', description: 'Present when INDEX_SERVER_DIR is unset and the catalog in the working directory is used while the default catalog under the state root also holds entries (a different catalog).' }
+        }
+      },
+      // #676 S6a: the in-process embedding cache (design_676_body_vectors.md section 5.1).
+      semantic: {
+        type: 'object', additionalProperties: false,
+        required: ['loaded','cacheVectors','cacheBytes','lastSeenGeneration'],
+        properties: {
+          loaded: { type: 'boolean', description: 'False until a semantic search has loaded the cache; the counts below are then 0.' },
+          cacheVectors: { type: 'number', description: 'Vectors this process caches for the active embedding store.' },
+          cacheBytes: { type: 'number', description: 'Float32 payload of those vectors (vectors x dims x 4), without Map overhead.' },
+          lastSeenGeneration: { type: ['string','null'], description: 'Store generation the cache last absorbed; null before the first load.' },
+          recommendation: { type: 'string', description: 'Present above 20,000 cached vectors in standalone mode; advises INDEX_SERVER_MODE=auto if several processes run on the host.' }
+        }
+      }
     }
   },
   'index_dispatch': {
@@ -46,11 +212,12 @@ export const schemas: Record<string, unknown> = {
       { type: 'object', required: ['supportedActions','mutationEnabled','version'], additionalProperties: true, properties: {
         version: { type: 'string' },
         supportedActions: { type: 'array', items: { type: 'string' } },
-        mutationEnabled: { type: 'boolean' }
+        mutationEnabled: { type: 'boolean' },
+        catalogWarning: catalogWarningSchema
       } },
-      { type: 'object', required: ['results'], additionalProperties: true, properties: { results: { type: 'array' } } },
-      { type: 'object', required: ['hash'], additionalProperties: true, properties: { hash: { type: 'string' } } },
-      { type: 'object', required: ['error'], additionalProperties: true, properties: { error: { type: 'string' } } }
+      { type: 'object', required: ['results'], additionalProperties: true, properties: { results: { type: 'array' }, catalogWarning: catalogWarningSchema } },
+      { type: 'object', required: ['hash'], additionalProperties: true, properties: { hash: { type: 'string' }, catalogWarning: catalogWarningSchema } },
+      { type: 'object', required: ['error'], additionalProperties: true, properties: { error: { type: 'string' }, catalogWarning: catalogWarningSchema } }
     ]
   },
   'index_import': {
@@ -92,13 +259,25 @@ export const schemas: Record<string, unknown> = {
       }
     ]
   },
-  'index_repair': { type: 'object', required: ['repaired','updated','migrationCount','migrationDetails'], additionalProperties: false, properties: {
+  // #642: `dryRun` is now echoed on every response so a caller can prove which
+  // mode actually ran, and preview mode reports the proposed old/new hashes
+  // (#643 ask 2). This schema is additionalProperties:false, so the preview
+  // fields must be declared here or a dry run fails output validation.
+  'index_repair': { type: 'object', required: ['dryRun','repaired','updated','migrationCount','migrationDetails'], additionalProperties: false, properties: {
+    dryRun: { type: 'boolean' },
     repaired: { type: 'number' },
     updated: { type: 'array', items: { type: 'string' } },
     skippedRepaired: { type: 'array', items: { type: 'string' } },
+    // #746: set under sqlite, where the skipped-file pass does not read the dir.
+    skippedFileScan: { type: 'string' },
     errors: { type: 'array', items: { type: 'object', additionalProperties: true } },
+    conflicts: revisionConflicts,
     migrationCount: { type: 'number' },
-    migrationDetails: { type: 'array', items: { type: 'object', additionalProperties: true } }
+    migrationDetails: { type: 'array', items: { type: 'object', additionalProperties: true } },
+    wouldRepair: { type: 'number' },
+    wouldRepairIds: { type: 'array', items: { type: 'string' } },
+    wouldRepairSkippedIds: { type: 'array', items: { type: 'string' } },
+    proposed: { type: 'array', items: { type: 'object', additionalProperties: true } }
   } },
   'prompt_review': {
     anyOf: [
@@ -108,6 +287,10 @@ export const schemas: Record<string, unknown> = {
         max: { type: 'number' }
       } },
       { type: 'object', required: ['issues','summary','length'], additionalProperties: false, properties: {
+        // reviewed:false (with error 'no_review_criteria') means no rules ran; the empty issues list is meaningless then (#867).
+        reviewed: { type: 'boolean' },
+        error: { const: 'no_review_criteria' },
+        message: { type: 'string' },
         issues: { type: 'array', items: { type: 'object' } },
         summary: { type: 'object' },
         length: { type: 'number' }
@@ -116,12 +299,13 @@ export const schemas: Record<string, unknown> = {
   },
   'integrity_verify': {
     type: 'object', additionalProperties: false,
-    required: ['hash','count','issues','issueCount'],
+    required: ['hash','count','issues','issueCount','revisions'],
     properties: {
       hash: { type: 'string' },
       count: { type: 'number' },
       issues: { type: 'array', items: { type: 'object', required: ['id','expected','actual'], properties: { id: { type: 'string' }, expected: { type: 'string' }, actual: { type: 'string' } }, additionalProperties: false } },
-      issueCount: { type: 'number' }
+      issueCount: { type: 'number' },
+      revisions: revisionIntegritySection
     }
   },
   'usage_track': {
@@ -142,6 +326,7 @@ export const schemas: Record<string, unknown> = {
     properties: {
       hash: { type: 'string' },
       count: { type: 'number' },
+      catalogWarning: catalogWarningSchema,
     'feature_status': {
       type: 'object',
       properties: {},
@@ -149,7 +334,7 @@ export const schemas: Record<string, unknown> = {
     },
       limit: { type: 'number' },
       items: { type: 'array', items: { type: 'object', required: ['id','usageCount'], additionalProperties: false, properties: {
-        id: { type: 'string' }, usageCount: { type: 'number' }, retrievedCount: { type: 'number' }, appliedCount: { type: 'number' },
+        id: { type: 'string' }, usageCount: { type: 'number' }, retrievedCount: { type: 'number' }, appliedCount: { type: 'number' }, impressionCount: { type: 'number' },
         lastUsedAt: { type: 'string' }, lastRetrievedAt: { type: 'string' }, lastAppliedAt: { type: 'string' }, lastSignal: { type: 'string' }, lastComment: { type: 'string' }
       } } }
     }
@@ -162,7 +347,15 @@ export const schemas: Record<string, unknown> = {
       methods: { type: 'array', items: { type: 'object', required: ['method','count','avgMs','maxMs'], additionalProperties: false, properties: {
         method: { type: 'string' }, count: { type: 'number' }, avgMs: { type: 'number' }, maxMs: { type: 'number' }
       } } },
-      features: { type: 'object', additionalProperties: true }
+      features: { type: 'object', additionalProperties: true },
+      // Epic #668 S10: revision-history counts, bytes and durations; never an id, actor or body.
+      revisions: { type: 'object', additionalProperties: false, required: ['captured','noop','failed','pruned','purged','restored','journalRecoveries','integrity','hardCapped','cleanup'], properties: {
+        captured: counts('count','bytes'), noop: counts('count'), failed: counts('count'), pruned: counts('count','bytes'), purged: counts('count','bytes'),
+        restored: counts('count','bytes'), journalRecoveries: counts('count','findings'), integrity: counts('runs','findings'), hardCapped: counts('count'),
+        cleanup: { type: 'object', additionalProperties: false, required: ['runs','failed','totalMs','maxMs','lastMs'], properties: {
+          runs: { type: 'number' }, failed: { type: 'number' }, totalMs: { type: 'number' }, maxMs: { type: 'number' }, lastMs: { type: ['number','null'] }
+        } }
+      } }
     }
   },
   'index_governanceHash': {
@@ -178,7 +371,7 @@ export const schemas: Record<string, unknown> = {
   },
   'index_health': {
     anyOf: [
-      { type: 'object', required: ['snapshot','hash','count'], additionalProperties: true, properties: { snapshot: { const: 'missing' }, hash: { type: 'string' }, count: { type: 'number' } } },
+      { type: 'object', required: ['snapshot','hash','count'], additionalProperties: true, properties: { snapshot: { const: 'missing' }, hash: { type: 'string' }, count: { type: 'number' }, catalogWarning: catalogWarningSchema } },
       { type: 'object', required: ['snapshot','hash','count','missing','changed','extra','drift'], additionalProperties: true, properties: {
         snapshot: { const: 'present' }, hash: { type: 'string' }, count: { type: 'number' },
         missing: { type: 'array', items: { type: 'string' } },
@@ -318,17 +511,13 @@ export const schemas: Record<string, unknown> = {
   },
   'usage_flush': { type: 'object', required: ['flushed'], additionalProperties: false, properties: { flushed: { const: true } } },
   'index_reload': { type: 'object', required: ['reloaded','hash','count'], additionalProperties: false, properties: { reloaded: { const: true }, hash: { type: 'string' }, count: { type: 'number' } } },
-  'index_remove': { type: 'object', required: ['removed','removedIds','missing','errorCount','errors'], additionalProperties: false, properties: {
-    removed: { type: 'number' },
-    removedIds: { type: 'array', items: { type: 'string' } },
-    missing: { type: 'array', items: { type: 'string' } },
-    errorCount: { type: 'number' },
-    errors: { type: 'array', items: { type: 'object', required: ['id','error'], additionalProperties: false, properties: { id: { type: 'string' }, error: { type: 'string' } } } }
-  } },
+  'index_remove': removeOutput,
   'index_enrich': { type: 'object', required: ['rewritten','updated','skipped'], additionalProperties: false, properties: {
     rewritten: { type: 'number' },
     updated: { type: 'array', items: { type: 'string' } },
-    skipped: { type: 'array', items: { type: 'string' } }
+    skipped: { type: 'array', items: { type: 'string' } },
+    errors: idErrors,
+    conflicts: revisionConflicts
   } },
   'index_add': {
     anyOf: [
@@ -347,7 +536,8 @@ export const schemas: Record<string, unknown> = {
       } }
     ]
   },
-  'index_groom': {
+  // A groom pass, or mode.purgeArchive, which returns early with its own fields (#746), or its id refusal.
+  'index_groom': { anyOf: [{
     type: 'object', additionalProperties: false,
     required: ['previousHash','hash','scanned','repairedHashes','normalizedCategories','deprecatedRemoved','duplicatesMerged','signalApplied','filesRewritten','purgedScopes','dryRun','notes'],
     properties: {
@@ -358,15 +548,56 @@ export const schemas: Record<string, unknown> = {
       normalizedCategories: { type: 'number' },
       deprecatedRemoved: { type: 'number' },
       duplicatesMerged: { type: 'number' },
-      signalApplied: { type: 'number' },
+      signalApplied: { type: 'number', description: 'Always 0 since #680: usage signals no longer mutate entries. Retained for compatibility.' },
       filesRewritten: { type: 'number' },
       purgedScopes: { type: 'number' },
       migrated: { type: 'number' },
       remappedCategories: { type: 'number' },
+      danglingLinksRemoved: { type: 'number' },
+      danglingLinkDetails: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id','target','rel'], properties: { id: { type: 'string' }, target: { type: 'string' }, rel: { type: 'string' } } } },
+      errors: idErrors,
+      conflicts: revisionConflicts,
+      wouldArchive: { type: 'number' },
+      wouldArchiveIds: { type: 'array', items: { type: 'string' } },
+      archived: { type: 'number' },
+      archivedIds: { type: 'array', items: { type: 'string' } },
+      archiveErrors: idErrors,
+      archiveLocation: { type: 'string' },
       dryRun: { type: 'boolean' },
-      notes: { type: 'array', items: { type: 'string' } }
+      notes: { type: 'array', items: { type: 'string' } },
+      recommendations: {
+        type: 'array',
+        description: 'Entries usage signals suggest reviewing; reported only, never applied (#680). count = distinct recorded outdated events, not distinct callers.',
+        items: {
+          type: 'object', additionalProperties: false,
+          required: ['id', 'reason', 'count'],
+          properties: {
+            id: { type: 'string' },
+            reason: { type: 'string', enum: ['outdated-signal'] },
+            count: { type: 'number' },
+            lastSignal: { type: 'string' }
+          }
+        }
+      }
     }
-  },
+  }, {
+    type: 'object', additionalProperties: false,
+    required: ['dryRun','mode','purgeArchive'],
+    properties: {
+      dryRun: { type: 'boolean' },
+      mode: { const: 'purgeArchive' },
+      purgeArchive: { const: true },
+      wouldPurge: { type: 'number' },
+      wouldPurgeIds: { type: 'array', items: { type: 'string' } },
+      historyWouldErase: { type: 'object', additionalProperties: { type: 'number' } },
+      purged: { type: 'number' },
+      purgedIds: { type: 'array', items: { type: 'string' } },
+      historyErased: { type: 'object', additionalProperties: { type: 'number' } },
+      verified: { type: 'boolean' },
+      purgeErrors: idErrors,
+      backupZip: { type: 'string' }
+    }
+  }, invalidIdsRefusal] },
   'index_search': {
     type: 'object',
     additionalProperties: false,
@@ -404,7 +635,27 @@ export const schemas: Record<string, unknown> = {
           fields: { type: 'object', additionalProperties: true }
         }
       },
-      executionTimeMs: { type: 'number' }
+      executionTimeMs: { type: 'number' },
+      autoTokenized: { type: 'boolean' },
+      hints: { type: 'array', items: { type: 'string' } },
+      _meta: {
+        type: 'object',
+        additionalProperties: true,
+        properties: { afterRetrieval: { type: 'array', items: { type: 'string' } } }
+      },
+      catalogWarning: catalogWarningSchema,
+      // #867: present only when semantic search was requested and keyword mode answered.
+      semanticFallback: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['usedMode', 'reason', 'message'],
+        properties: {
+          usedMode: { type: 'string', enum: ['keyword'] },
+          reason: { type: 'string', enum: ['model_not_cached_local_only', 'semantic_search_failed'] },
+          message: { type: 'string' },
+          setting: { type: 'string' }
+        }
+      }
     }
   }
 };

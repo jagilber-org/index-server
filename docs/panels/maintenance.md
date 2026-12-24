@@ -28,8 +28,8 @@ Select a backup snapshot from the dropdown and click Restore to replace the curr
 | Type | Created By | Location |
 | ---- | ---------- | -------- |
 | Auto-backup | Periodic timer | backups/auto-backup-YYYYMMDD-HHMMSS/ |
-| Deploy backup | deploy-local.ps1 | backups/instructions-YYYYMMDD-HHMMSS/ |
-| Rename backup | rename-server-in-instructions.ps1 | backup-{dir}-YYYYMMDD-HHMMSS.zip |
+| Deploy backup | `scripts/deploy/deploy-local.ps1` (maintainer script) | backups/instructions-YYYYMMDD-HHMMSS/ |
+| Rename backup | `scripts/migration/rename-server-in-instructions.ps1` | backup-{dir}-YYYYMMDD-HHMMSS.zip |
 | Bulk delete | index_remove (force) | backups/pre-delete-YYYYMMDD-HHMMSS/ |
 
 ### Backup Environment Variables
@@ -40,18 +40,16 @@ Select a backup snapshot from the dropdown and click Restore to replace the curr
 | INDEX_SERVER_AUTO_BACKUP | 1 | Enable periodic auto-backup |
 | INDEX_SERVER_AUTO_BACKUP_INTERVAL_MS | 3600000 | Backup interval (default 1 hour) |
 | INDEX_SERVER_AUTO_BACKUP_MAX_COUNT | 10 | Maximum retained auto-backups |
+| INDEX_SERVER_AUTO_BACKUP_EMBEDDINGS_MAX_COUNT | 2 | Retained sqlite auto-backups that keep their embeddings.db snapshot |
 | INDEX_SERVER_BACKUP_BEFORE_BULK_DELETE | 1 | Auto-backup before forced bulk deletes |
 
-### CLI Restore
+### Restoring without the dashboard
 
-```powershell
-# Restore latest backup
-pwsh scripts/restore-instructions.ps1 -Destination <production-install-root>
-
-# Restore from specific zip
-pwsh scripts/restore-instructions.ps1 -BackupPath path/to/backup.zip -Force
-```
+Stop every server that uses the catalog, then copy the backup's files back into
+`INDEX_SERVER_DIR` (JSON backend) or put the backed-up `index.db` back in place
+(SQLite backend), and start the server again. On the SQLite backend the
+**SQLite** tab restores a database backup from the dashboard and re-embeds.
 
 ---
 
-**Related docs:** See `docs/configuration.md` for full backup configuration reference.
+**Related docs:** See [configuration.md](../configuration.md#backup) for the full backup configuration reference.

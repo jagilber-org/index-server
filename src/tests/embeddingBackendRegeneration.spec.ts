@@ -30,12 +30,13 @@
  * `undefined` and it fails immediately.
  *
  * NOTE on why the sqlite store is constructed directly rather than via
- * createEmbeddingStore('sqlite'): the factory lazily resolves it with
- * `require('./sqliteEmbeddingStore.js')`, which succeeds against compiled dist
- * but throws "Cannot find module" under vitest, where the caller is TypeScript
- * source. The factory then silently falls back to JSON. That is a second reason
+ * createEmbeddingStore('sqlite'): until #853 the factory lazily resolved it with
+ * `require('./sqliteEmbeddingStore.js')`, which succeeded against compiled dist
+ * but threw "Cannot find module" under vitest, where the caller is TypeScript
+ * source, and the factory silently fell back to JSON. That was a second reason
  * this class of bug could not be caught through the factory -- a sqlite test
- * routed through it is quietly a JSON test.
+ * routed through it was quietly a JSON test. The factory now imports the store
+ * statically, and embeddingIntegration.spec.ts asserts the class it returns.
  */
 import fs from 'fs';
 import os from 'os';

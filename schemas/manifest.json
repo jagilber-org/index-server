@@ -1,5 +1,5 @@
 {
-  "version": "1.42.4",
+  "version": "1.50.0-rc.1",
   "trackedDir": "schemas",
   "distDir": "dist/schemas",
   "jsonSchemas": [
@@ -106,7 +106,7 @@
       "src",
       "scripts"
     ],
-    "fileCount": 308,
+    "fileCount": 412,
     "features": {
       "jsdoc": true,
       "lineNumbers": false,

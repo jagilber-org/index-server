@@ -2,7 +2,7 @@
 // Bump this when making a backward-incompatible on-disk schema change that
 // requires a migration rewrite. Migration logic should detect older versions
 // and transform + persist them once.
-export const SCHEMA_VERSION = '9';
+export const SCHEMA_VERSION = '10';
 
 import { RequirementLevel, AUDIENCES, REQUIREMENTS, STATUSES, PRIORITY_TIERS, CLASSIFICATIONS, PriorityTier } from '../models/instruction';
 
@@ -83,6 +83,19 @@ export function migrateInstructionRecord(rec: Record<string, unknown>): Migratio
   // No data transform needed — first write stamps schemaVersion='9'.
   if (prevVersion === '8') {
     notes.push('v8→v9: signalHistory and lastSignaledAt fields are optional, no transform needed');
+  }
+
+  // v9 → v10 migration (#682 compare-and-swap). contentRevision is an integer
+  // >= 1 that the store assigns on every write. A record upgraded from an older
+  // schema starts at 1: no history is fabricated. A present but invalid value
+  // is repaired to 1 at any version. A current-version record without one is
+  // left alone: absent reads as 1 (revisionOf), and the next write stamps it.
+  // Same validity rule as isValidRevision() in services/storage/contentRevision.ts.
+  const revisionValid = typeof rec.contentRevision === 'number' && Number.isSafeInteger(rec.contentRevision) && rec.contentRevision >= 1;
+  if (!revisionValid && (rec.contentRevision !== undefined || prevVersion !== SCHEMA_VERSION)) {
+    rec.contentRevision = 1;
+    changed = true;
+    notes.push('v9→v10: contentRevision initialised to 1');
   }
 
   // Clean optional nullable fields that upstream tools may emit as null

@@ -10,35 +10,23 @@
 (function () {
   'use strict';
 
-  // ── Storage Badge (header indicator) ────────────────────────────────────
-  async function initStorageBadge(attempt) {
+  // ── SQLite nav tab ───────────────────────────────────────────────────────
+  // The header storage badge is drawn by admin.storage.js from /api/status
+  // (#867 round 4); this only shows the SQLite tab when that backend is active.
+  async function initSqliteTab(attempt) {
     attempt = attempt || 0;
     try {
       const res = await adminAuth.adminFetch('/api/sqlite/info');
       if (res.status === 429 && attempt < 3) {
         const delay = (parseInt(res.headers.get('retry-after'), 10) || 2) * 1000;
-        setTimeout(function() { initStorageBadge(attempt + 1); }, delay);
+        setTimeout(function() { initSqliteTab(attempt + 1); }, delay);
         return;
       }
       if (!res.ok) return;
       const data = await res.json();
-      const badge = document.getElementById('storage-badge');
-      if (!badge) return;
-
-      if (data.active) {
-        badge.textContent = '🗄️ SQLite (Experimental)';
-        badge.style.display = 'inline-block';
-        badge.style.background = '#d97706';
-        badge.style.color = '#fff';
-        // Show the SQLite nav tab
-        const navBtn = document.getElementById('nav-sqlite');
-        if (navBtn) navBtn.style.display = '';
-      } else {
-        // JSON backend is the default; no dedicated header badge (keeps the
-        // status bar compact). The SQLite badge only appears when active.
-        badge.style.display = 'none';
-      }
-    } catch { /* ignore — badge stays hidden */ }
+      const navBtn = document.getElementById('nav-sqlite');
+      if (data.active && navBtn) navBtn.style.display = '';
+    } catch { /* ignore — the tab stays hidden */ }
   }
 
   // ── Format helpers ──────────────────────────────────────────────────────
@@ -52,6 +40,15 @@
 
   function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
 
+  /** The backup directory name from a snapshot path (…/backups/<name>/index.db) or a backup dir. */
+  function backupNameOf(p) {
+    const parts = String(p || '').split(/[\\/]+/).filter(Boolean);
+    if (parts.length && /\.db$/i.test(parts[parts.length - 1])) parts.pop();
+    return parts.length ? parts[parts.length - 1] : '';
+  }
+
+  function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
+
   // ── Load DB Info ────────────────────────────────────────────────────────
   async function loadSqliteInfo() {
     const infoEl = document.getElementById('sqlite-info');
@@ -64,11 +61,13 @@
       const data = await res.json();
 
       if (!data.active) {
+        infoEl.classList.remove('loading');
         infoEl.innerHTML = '<div class="stat-row"><span class="stat-label">Status</span><span class="stat-value" style="color:#f59e0b">Inactive — JSON backend in use</span></div>';
         if (tablesEl) tablesEl.innerHTML = '<div style="color:var(--admin-text-dim)">N/A — SQLite not active</div>';
         return;
       }
 
+      infoEl.classList.remove('loading'); // the placeholder dims the card (opacity .5)
       infoEl.innerHTML = `
         <div class="stat-row"><span class="stat-label">Backend</span><span class="stat-value">SQLite (node:sqlite)</span></div>
         <div class="stat-row"><span class="stat-label">Database Path</span><span class="stat-value" style="font-family:monospace;font-size:12px">${esc(data.dbPath)}</span></div>
@@ -109,8 +108,11 @@
         if (data.sizeAfter !== undefined) msg += ' — DB size: ' + fmtBytes(data.sizeAfter);
         if (data.results && Array.isArray(data.results) && typeof data.results[0] === 'string') {
           msg += '<ul style="margin:6px 0 0 16px;font-size:12px">' + data.results.map(function(r) { return '<li>' + esc(r) + '</li>'; }).join('') + '</ul>';
-        } else if (data.results) {
+        } else if (Array.isArray(data.results) && data.ok === undefined) {
           msg += '<pre style="margin-top:4px;font-size:12px;max-height:200px;overflow:auto">' + esc(JSON.stringify(data.results, null, 2)) + '</pre>';
+        } else if (Array.isArray(data.results) && data.ok === false) {
+          // integrity_check rows: one finding per line, as SQLite words them.
+          msg += '<ul style="margin:6px 0 0 16px;font-size:12px">' + data.results.map(function(r) { return '<li>' + esc(r && typeof r === 'object' ? Object.values(r).join(' ') : String(r)) + '</li>'; }).join('') + '</ul>';
         }
         resultEl.innerHTML = '<span style="color:#22c55e">' + msg + '</span>';
       } else {
@@ -130,7 +132,8 @@
       const res = await adminAuth.adminFetch('/api/sqlite/backup', { method: 'POST' });
       const data = await res.json();
       if (data.success) {
-        resultEl.innerHTML = '<span style="color:#22c55e">✅ ' + esc(data.message) + ' (' + fmtBytes(data.backupSize) + ')</span>';
+        const name = backupNameOf(data.backupDir);
+        resultEl.innerHTML = '<span style="color:#22c55e">✅ ' + esc(data.message) + (name ? ': ' + esc(name) : '') + ' (' + fmtBytes(data.backupSize) + ')</span>';
       } else {
         resultEl.innerHTML = '<span style="color:#ef4444">Error: ' + esc(data.error) + '</span>';
       }
@@ -261,9 +264,15 @@
     const verb = isImport ? 'Import JSON → SQLite' : 'Export SQLite → JSON';
     const fromPath = isImport ? paths.instructionsDir : paths.sqlitePath;
     const toPath = isImport ? paths.sqlitePath : paths.instructionsDir;
+    const what = isImport
+      ? 'Imports only into an EMPTY SQLite catalog (after Reset Database, or when INDEX_SERVER_SQLITE_MIGRATE_ON_START=0).\n'
+        + 'If the catalog already holds entries, nothing is changed; use index_import to bring in chosen files.'
+      : 'Writes <id>.json for every entry, overwriting files with the same id, and archived entries under .archive.\n'
+        + 'If the folder holds an id the catalog does not have, nothing is written.';
     const msg = verb + '?\n\n'
       + 'Reads from: ' + fromPath + '\n'
       + 'Writes to:  ' + toPath + '\n\n'
+      + what + '\n\n'
       + (paths.error ? '⚠️ Could not resolve paths from /api/admin/config: ' + paths.error + '\n\n' : '')
       + 'Continue?';
     return confirm(msg);
@@ -275,8 +284,21 @@
     try {
       const res = await adminAuth.adminFetch('/api/sqlite/' + action, { method: 'POST' });
       const data = await res.json();
+      if (res.status === 409) {
+        // Refused before anything changed: say so, with the server's reason.
+        const verb = action === 'migrate' ? 'Not imported' : action === 'export' ? 'Not exported' : 'Not done';
+        resultEl.innerHTML = '<span class="text-warn">' + verb + ': ' + esc(data.error) + '</span>';
+        loadSqliteInfo();
+        return;
+      }
       if (data.success) {
         let msg = '✅ ' + esc(data.message);
+        if (action === 'migrate' && typeof data.migrated === 'number') {
+          msg = '✅ Imported ' + plural(data.migrated, 'entry', 'entries')
+            + ' (' + plural(data.archivedMigrated || 0, 'archived entry', 'archived entries') + ')';
+          const skipped = Array.isArray(data.skipped) ? data.skipped.length : 0;
+          if (skipped) msg += '; ' + plural(skipped, 'file', 'files') + ' skipped (not entries, or ignored by design)';
+        }
         if (data.errors && data.errors.length > 0) {
           msg += '<br><span style="color:#f59e0b">⚠️ ' + data.errors.length + ' error(s):</span>';
           msg += '<pre style="font-size:11px;max-height:150px;overflow:auto">' + esc(JSON.stringify(data.errors, null, 2)) + '</pre>';
@@ -303,10 +325,61 @@
     runMigration(action, paths);
   }
 
+  const RESET_WORD = 'RESET';
+
+  /** What a reset deletes, from /api/sqlite/info tableStats; kinds only when counts are unknown. */
+  function resetLossLines(t) {
+    if (!t || typeof t.instructions !== 'number') {
+      return ['• all active entries and archived entries', '• all kept revisions (history)', '• all usage counters', '(the counts could not be read)'];
+    }
+    const n = function (k) { return typeof t[k] === 'number' ? t[k] : 0; };
+    return [
+      '• ' + plural(n('instructions'), 'active entry', 'active entries'),
+      '• ' + plural(n('instructions_archive'), 'archived entry', 'archived entries'),
+      '• ' + plural(n('instruction_revisions'), 'kept revision', 'kept revisions') + ' (history)',
+      '• ' + plural(n('usage'), 'usage counter', 'usage counters'),
+    ];
+  }
+
+  // Reset empties the catalog. The server snapshots it first (pre-reset-<time>),
+  // so the confirmation names what goes, where, and how to bring it back, and
+  // needs the word typed rather than an OK click.
   async function resetDatabase() {
-    if (!confirm('⚠️ RESET DATABASE?\n\nThis will DELETE all data and reinitialize an empty schema.\nA backup will be created automatically.\n\nThis action cannot be undone.')) return;
-    if (!confirm('Are you absolutely sure? Type OK to proceed.')) return;
-    runMigration('reset');
+    const resultEl = document.getElementById('sqlite-migration-result');
+    let info = null;
+    try {
+      const r = await adminAuth.adminFetch('/api/sqlite/info');
+      if (r.ok) info = await r.json();
+    } catch { /* counts unknown: the message says so */ }
+    const where = info && info.dbPath ? ' at ' + info.dbPath : '';
+    const msg = '⚠️ RESET DATABASE?\n\n'
+      + 'This empties the SQLite catalog' + where + '. It deletes:\n'
+      + resetLossLines(info && info.tableStats).join('\n') + '\n\n'
+      + 'A backup (pre-reset-<time>) is taken first. To undo, use ↩ Restore on it under Backup & Restore.\n'
+      + 'Revision numbers are kept, so a re-added id never reuses one.\n\n'
+      + 'Type ' + RESET_WORD + ' to confirm.';
+    const typed = window.prompt(msg, '');
+    if (typed === null) return;
+    if (typed.trim() !== RESET_WORD) {
+      if (resultEl) resultEl.innerHTML = '<span class="text-warn">Reset cancelled: you did not type ' + RESET_WORD + '. Nothing was changed.</span>';
+      return;
+    }
+    if (resultEl) resultEl.innerHTML = '<span style="color:var(--admin-text-dim)">Resetting…</span>';
+    try {
+      const res = await adminAuth.adminFetch('/api/sqlite/reset', { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        const name = backupNameOf(data.preResetSnapshot);
+        resultEl.innerHTML = '<span class="status-ok">✅ Database reset. Backup taken first: <code>' + esc(name || '(unknown)')
+          + '</code>. To undo, use ↩ Restore on it under Backup &amp; Restore.</span>';
+      } else {
+        resultEl.innerHTML = '<span class="text-danger">Not reset: ' + esc(data.error) + '</span>';
+      }
+    } catch (err) {
+      if (resultEl) resultEl.innerHTML = '<span class="text-danger">Request failed: ' + esc(err.message) + '</span>';
+    }
+    loadSqliteInfo();
+    loadBackupsList();
   }
 
   // ── Query Console ───────────────────────────────────────────────────────
@@ -420,8 +493,12 @@
   }
 
   // ── Init ────────────────────────────────────────────────────────────────
+  window.loadSqliteInfo = loadSqliteInfo;
+
   function init() {
-    initStorageBadge();
+    initSqliteTab();
+    // #867: during start-up preparation /api/sqlite/info answers 503; show the tab once the catalog is ready.
+    window.addEventListener('index-server:catalog-ready', function() { initSqliteTab(); });
     startObserver();
   }
 
@@ -438,7 +515,6 @@
     .sqlite-result-table th { text-align:left; padding:6px 10px; background:var(--admin-card-bg,#1e293b); color:var(--admin-accent,#60a5fa); font-weight:600; border-bottom:2px solid var(--admin-border,#334155); position:sticky; top:0; }
     .sqlite-result-table td { padding:4px 10px; border-bottom:1px solid var(--admin-border,#334155); color:var(--admin-text,#e2e8f0); max-width:400px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .sqlite-result-table tr:hover td { background:rgba(96,165,250,0.05); }
-    .storage-badge { vertical-align:middle; }
   `;
   document.head.appendChild(style);
 })();

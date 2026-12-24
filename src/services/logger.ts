@@ -5,6 +5,8 @@ import { getRuntimeConfig } from '../config/runtimeConfig';
 import { isMcpLogBridgeActive, sendMcpLog } from './mcpLogBridge';
 import { recordEvent } from './eventBuffer';
 import { LOG_LEVEL_PRIORITY, type LogLevelUpper } from '../lib/logLevels';
+import { inodeOfPath, rotateLogIfOversized, RotationThrottle } from './logRotation';
+import { DEFAULT_LOG_ROTATION } from '../config/serverConfig';
 
 // ── NDJSON Log Schema ───────────────────────────────────────────
 // Compliant with typescript-schema-viewer log analysis format.
@@ -52,6 +54,8 @@ export function newCorrelationId(){ return crypto.randomBytes(8).toString('hex')
 
 let logFileHandle: fs.WriteStream | null = null;
 let logFilePath: string | undefined;
+/** Log file path whose initialization failed; not retried until the configured path changes. */
+let failedLogPath: string | undefined;
 
 function loggingCfg(){
   return getRuntimeConfig().logging;
@@ -90,6 +94,73 @@ function shouldEmit(level: LogLevel): boolean {
 // Single exit handler — registered once to avoid listener accumulation on re-init
 let exitHandlerRegistered = false;
 
+/**
+ * Open the append stream for `file`. On EPERM/EACCES (or any stream error)
+ * file logging is disabled and records keep going to stderr.
+ */
+function openLogStream(file: string): fs.WriteStream {
+  // Open synchronously so the descriptor (and its inode and size) is known
+  // before the first write: rotation accounting needs it even for a burst of
+  // writes that is still buffered in the stream (#689).
+  const fd = fs.openSync(file, 'a');
+  try {
+    const st = fs.fstatSync(fd, { bigint: true });
+    openFileIno = st.ino;
+    bytesInOpenFile = Number(st.size);
+  } catch {
+    openFileIno = undefined;
+    bytesInOpenFile = 0;
+  }
+  const stream = fs.createWriteStream(file, { fd, encoding: 'utf8' });
+  stream.on('error', (err: NodeJS.ErrnoException) => {
+    process.stderr.write(`[logger] File logging error (${err.code ?? err.message}), falling back to stderr-only\n`);
+    try { stream.end(); } catch { /* already failing; nothing more to do */ }
+    if (logFileHandle === stream) {
+      logFileHandle = null;
+      logFilePath = undefined;
+    }
+  });
+  return stream;
+}
+
+// ── Rotation (#689) ─────────────────────────────────────────────
+const rotationThrottle = new RotationThrottle();
+/** Inode of the file the current stream writes to. */
+let openFileIno: bigint | undefined;
+/** Size of that file at open plus every byte this process has written since (flushed or not). */
+let bytesInOpenFile = 0;
+/**
+ * A quiet server can take a long time to write one check interval of bytes;
+ * until it checks, its lines land in a file another server already rotated.
+ * So it also checks at least this often (ms), on its next write.
+ */
+const ROTATION_RECHECK_MS = 10_000;
+let lastRotationCheckMs = 0;
+
+/**
+ * Called after a write: rotate the active log when it is over the limit, and
+ * reopen the stream when the file it points at is no longer the active path
+ * (this process rotated it, or another server sharing the state dir did).
+ */
+function maybeRotate(bytesWritten: number): void {
+  const cfg = loggingCfg();
+  const policy = cfg.rotation ?? DEFAULT_LOG_ROTATION;
+  const handle = logFileHandle;
+  const file = logFilePath;
+  if (!handle || !file || handle.destroyed) return;
+  bytesInOpenFile += bytesWritten;
+  const sizeDue = rotationThrottle.due(bytesWritten, policy.maxBytes);
+  const now = Date.now();
+  if (!sizeDue && !(policy.maxBytes > 0 && now - lastRotationCheckMs >= ROTATION_RECHECK_MS)) return;
+  lastRotationCheckMs = now;
+  const rotated = rotateLogIfOversized(file, policy, { size: bytesInOpenFile, ino: openFileIno });
+  if (!rotated && openFileIno !== undefined && openFileIno === inodeOfPath(file)) return;
+  // This process rotated the file, or another server sharing the state dir
+  // did. Pending writes on the old stream still land in the rotated file.
+  logFileHandle = openLogStream(file);
+  try { handle.end(); } catch { /* old stream already closed */ }
+}
+
 // Initialize file logging if INDEX_SERVER_LOG_FILE is specified
 function initializeFileLogging(): void {
   const cfg = loggingCfg();
@@ -104,6 +175,10 @@ function initializeFileLogging(): void {
   }
 
   if (logFileHandle) return; // Already initialized for this path
+  // A path that already failed is not retried on every log line (OB-6, #867):
+  // emit() calls this whenever no handle exists, so one bad path produced one
+  // ERROR per log call. A config change to a different path tries again.
+  if (failedLogPath === logFile) return;
 
   try {
     // Ensure log directory exists
@@ -112,20 +187,8 @@ function initializeFileLogging(): void {
       fs.mkdirSync(logDir, { recursive: true });
     }
 
-    // Create write stream with append mode
-    logFileHandle = fs.createWriteStream(logFile, {
-      flags: 'a',
-      encoding: 'utf8'
-    });
+    logFileHandle = openLogStream(logFile);
     logFilePath = logFile;
-
-    // Graceful fallback: if the stream hits EPERM/EACCES, disable file logging
-    logFileHandle.on('error', (err: NodeJS.ErrnoException) => {
-      process.stderr.write(`[logger] File logging error (${err.code ?? err.message}), falling back to stderr-only\n`);
-      try { logFileHandle?.end(); } catch { /* ignore */ }
-      logFileHandle = null;
-      logFilePath = undefined;
-    });
 
     // NDJSON session start record
     const sessionStart: LogRecord = {
@@ -177,12 +240,14 @@ function initializeFileLogging(): void {
     } catch { /* ignore diagnostics error */ }
 
   } catch (error) {
-    // Fallback to NDJSON on stderr if file logging fails
+    failedLogPath = logFile;
+    // Fallback to NDJSON on stderr if file logging fails. serializeDetail keeps
+    // the stack (OB-3, #867 F016); String(error) kept only the message.
     console.error(JSON.stringify({
       ts: new Date().toISOString(),
       level: 'ERROR',
       msg: '[logger] Failed to initialize file logging',
-      detail: String(error),
+      detail: serializeDetail(error) ?? String(error),
       pid: process.pid,
     }));
   }
@@ -247,6 +312,7 @@ function emit(rec: LogRecord){
       if(cfg.sync) {
         try { fs.fsyncSync((logFileHandle as unknown as { fd: number }).fd); } catch { /* ignore fsync errors */ }
       }
+      maybeRotate(Buffer.byteLength(logLine) + 1);
     } catch { /* ignore file write failures */ }
   }
 

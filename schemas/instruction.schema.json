@@ -150,7 +150,8 @@
         "6",
         "7",
         "8",
-        "9"
+        "9",
+        "10"
       ],
       "x-fieldClass": "server-managed",
       "description": "Internal schema version for migration"
@@ -160,6 +161,12 @@
       "pattern": "^[a-f0-9]{64}$",
       "x-fieldClass": "server-managed",
       "description": "SHA256 hash of body for drift detection"
+    },
+    "contentRevision": {
+      "type": "integer",
+      "minimum": 1,
+      "x-fieldClass": "server-managed",
+      "description": "Compare-and-swap token assigned by the store. Starts at 1 and increments when the content (not usage telemetry or timestamps) changes. Pass it back as expectedRevision to refuse a write when another writer changed the entry (schema v10, #682)."
     },
     "deprecatedBy": {
       "type": "string",

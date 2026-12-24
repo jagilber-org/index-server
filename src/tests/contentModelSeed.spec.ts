@@ -9,6 +9,7 @@ import schema from '../../schemas/instruction.schema.json';
 import { autoSeedBootstrap, _getCanonicalSeeds } from '../services/seedBootstrap';
 import { buildContentModelSeed } from '../services/seedBootstrap.contentModel';
 import { reloadRuntimeConfig } from '../config/runtimeConfig';
+import { computeBodyIntegrityHash } from '../services/bodyHash';
 
 /**
  * Tests for the build-derived "content model" canonical seed.
@@ -160,11 +161,15 @@ describe('contentModelSeed (002-content-model)', () => {
     const original = JSON.parse(fs.readFileSync(target, 'utf8'));
     // Simulate prior-version drift: rewrite the file with a stale body
     // and a sourceHash that no longer matches the current canonical body.
+    // #867: an unmodified older canonical copy hashes to its own sourceHash
+    // (a mismatch marks a hand edit, which is kept), but not to the current one.
+    const staleBody = '# stale content from a prior schema version\n';
     const drifted = {
       ...original,
-      body: '# stale content from a prior schema version\n',
-      sourceHash: 'deadbeef'.repeat(8) // 64 hex chars, well-formed but wrong
+      body: staleBody,
+      sourceHash: computeBodyIntegrityHash(staleBody)
     };
+    expect(drifted.sourceHash).not.toBe(original.sourceHash);
     fs.writeFileSync(target, JSON.stringify(drifted, null, 2), 'utf8');
     // Second bootstrap: must detect the sourceHash mismatch and refresh.
     const second = autoSeedBootstrap();

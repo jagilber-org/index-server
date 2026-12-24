@@ -24,6 +24,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isolatedServerEnv } from '../testing/isolated-state-env.mjs';
 
 // Canonical enum values — read from the JSON schema so this script never drifts
 // from the source of truth. Every contentType is cycled through the workload so
@@ -64,6 +65,11 @@ const VERBOSE = args.verbose;
 const PREFIX = process.env.CONCURRENT_PREFIX || 'ci-test-';
 const RUN_ID = randomUUID().slice(0, 8);
 
+// #846: every client's server shares one temp state root, never the per-user
+// one (this probe runs outside vitest, from the pre-push integrity hook).
+const SERVER_STATE = isolatedServerEnv(process.env, { prefix: 'concurrent-integrity-state-' });
+process.on('exit', SERVER_STATE.cleanup);
+
 function log(msg) { process.stdout.write(`[concurrency] ${msg}\n`); }
 function vlog(msg) { if (VERBOSE) process.stderr.write(`  [v] ${msg}\n`); }
 
@@ -74,7 +80,7 @@ async function connectClient(clientId) {
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
   const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
 
-  const env = { ...process.env, INDEX_SERVER_MUTATION: '1' };
+  const env = { ...SERVER_STATE.env, INDEX_SERVER_MUTATION: '1' };
   const transport = new StdioClientTransport({
     command: 'node',
     args: ['dist/server/index-server.js'],

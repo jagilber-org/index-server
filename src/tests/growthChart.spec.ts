@@ -10,9 +10,10 @@
  * empty catalog says so instead of drawing a blank box, and that repeated
  * refreshes do not stack canvas listeners.
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import { trackIntervals } from './helpers/clientIntervals';
 
 const UTILS_JS = path.resolve(__dirname, '..', 'dashboard', 'client', 'js', 'admin.utils.js');
 const GROWTH_JS = path.resolve(__dirname, '..', 'dashboard', 'client', 'js', 'admin.growth.js');
@@ -92,6 +93,12 @@ afterEach(() => {
   document.body.innerHTML = '';
   delete (window as unknown as W).__adminGrowth;
 });
+
+
+// Client modules start intervals on load; stop them after each test (#867 round 4).
+let stopIntervals: (() => number) | null = null;
+beforeEach(() => { stopIntervals = trackIntervals(); });
+afterEach(() => { stopIntervals?.(); stopIntervals = null; });
 
 describe('Index Growth chart', () => {
   it('fetches /api/usage/growth and omits `since` for the all-time range', async () => {

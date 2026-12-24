@@ -16,9 +16,9 @@ describe('handshake/fallbackFrames buildForcedInitResultFrame', () => {
   it('embeds the label in the instructions string for operator triage', () => {
     const f = buildForcedInitResultFrame('2025-06-18', 'forced-init-fallback');
     expect(f.result.instructions).toContain('(forced-init-fallback)');
-    expect(f.result.instructions).toContain(
-      'Use initialize -> tools/list -> tools/call { name, arguments }.',
-    );
+    expect(f.result.instructions).toContain('Use help_overview, then index_search');
+    expect(f.result.instructions).toContain('Never use bootstrap for reads, search, help, or initialization');
+    expect(f.result.instructions).not.toContain('Use initialize -> tools/list -> tools/call');
   });
 
   it('honors the unconditional-init-fallback label', () => {

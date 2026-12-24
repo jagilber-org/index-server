@@ -3,8 +3,10 @@
     Prepare a clean-room copy of a repository for public mirror review.
 
 .DESCRIPTION
-    Copies the repository to a temporary directory, strips private paths listed in
-    .publish-exclude, removes known-sensitive dotfiles (preserving essential ones like
+    Exports the COMMITTED tree of -Ref (default HEAD) with `git archive` into a
+    temporary directory (#867): untracked, gitignored and uncommitted files on
+    disk never enter the clean room. It then strips private paths listed in
+    .publish-exclude (read from the same commit), removes known-sensitive dotfiles (preserving essential ones like
     .gitignore and .gitattributes), verifies no forbidden artifacts remain, runs the
     PII hook on cleaned content, and copies the result to a local directory for review.
 
@@ -25,6 +27,17 @@
 
 .PARAMETER Tag
     Git tag to record in the publish manifest (e.g., 'v1.0.0').
+
+.PARAMETER Ref
+    Commit-ish to publish (default HEAD). The clean room is exactly the files
+    committed at this ref, minus .publish-exclude.
+
+.PARAMETER MatchRemoteRef
+    '<remote>/<branch>' (for example 'origin/main'). The script asks that remote for
+    the branch tip and refuses unless -Ref is exactly that commit. Use it for a
+    release: a local clone that is behind, or carries commits that were never
+    pushed, would otherwise be published under the release tag. The release
+    wrapper always passes it.
 
 .PARAMETER DryRun
     Performs all steps except the final copy to LocalPath. Temp directory is preserved.
@@ -54,6 +67,10 @@ param(
     [string]$RemoteUrl,
 
     [string]$Tag,
+
+    [string]$Ref = 'HEAD',
+
+    [string]$MatchRemoteRef,
 
     [switch]$DryRun,
 
@@ -190,9 +207,40 @@ function Get-LeakedPublishArtifacts {
     return $found | Sort-Object -Unique
 }
 
-# Resolve current commit SHA for manifest
-$commitSha = (& git rev-parse HEAD 2>$null)
-if ($commitSha) { $commitSha = $commitSha.Trim() }
+# Resolve the commit being published (the clean room is built from it, not the disk).
+$commitSha = (& git -C $repoRoot rev-parse --verify "$Ref^{commit}" 2>$null)
+if (-not $commitSha -or $LASTEXITCODE -ne 0) {
+    Write-Error "Cannot resolve -Ref '$Ref' to a commit."
+    return
+}
+$commitSha = $commitSha.Trim()
+
+if ($MatchRemoteRef) {
+    $slash = $MatchRemoteRef.IndexOf('/')
+    if ($slash -lt 1 -or $slash -eq $MatchRemoteRef.Length - 1) {
+        [Console]::Error.WriteLine("-MatchRemoteRef must be '<remote>/<branch>', for example 'origin/main'. Got '$MatchRemoteRef'.")
+        exit 2
+    }
+    $matchRemote = $MatchRemoteRef.Substring(0, $slash)
+    $matchBranch = $MatchRemoteRef.Substring($slash + 1)
+    $remoteLine = & git -C $repoRoot ls-remote $matchRemote "refs/heads/$matchBranch" 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $remoteLine) {
+        [Console]::Error.WriteLine("Cannot read refs/heads/$matchBranch from remote '$matchRemote', so the release commit cannot be checked against it. Nothing was prepared.")
+        exit 2
+    }
+    $remoteSha = (@($remoteLine)[0] -split '\s+')[0].Trim()
+    if ($remoteSha -ne $commitSha) {
+        [Console]::Error.WriteLine("The commit to publish ($commitSha, from -Ref '$Ref') is not the tip of $MatchRemoteRef ($remoteSha). " +
+            "Nothing was prepared. Update this clone (git fetch $matchRemote; git merge --ff-only $matchRemote/$matchBranch) or push the missing commits, then run again.")
+        exit 2
+    }
+    Write-Host "Release commit $commitSha is the tip of $MatchRemoteRef."
+}
+
+$dirty = & git -C $repoRoot status --porcelain=v1 --untracked-files=normal
+if ($dirty) {
+    Write-Warning "Working tree has uncommitted or untracked changes. They are NOT published: the clean room is built from commit $commitSha."
+}
 
 # Default local path: derive from RemoteUrl org/repo when available
 if (-not $LocalPath) {
@@ -207,14 +255,26 @@ if (-not $LocalPath) {
     }
 }
 
-# --- Read .publish-exclude ---
-$excludeFile = Join-Path $repoRoot '.publish-exclude'
-if (-not (Test-Path $excludeFile)) {
-    Write-Error ".publish-exclude not found at $excludeFile. Copy .publish-exclude.example and customize."
+# --- Read .publish-exclude from the commit being published ---
+$excludeContent = & git -C $repoRoot show "${commitSha}:.publish-exclude" 2>$null
+if ($LASTEXITCODE -ne 0 -or $null -eq $excludeContent) {
+    Write-Error ".publish-exclude is not committed at $commitSha. Copy .publish-exclude.example, customize and commit it."
     return
 }
 
-$excludePatterns = Get-Content $excludeFile |
+# Every entry must match a committed path or name a gitignored one (#867):
+# a stale entry means a file moved and is now published by accident.
+$excludeCheck = Join-Path $repoRoot 'scripts/governance/check-publish-exclude.mjs'
+if (Test-Path $excludeCheck) {
+    $checkOut = & node $excludeCheck --ref $commitSha 2>&1
+    $checkOut | ForEach-Object { Write-Host $_ }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error ".publish-exclude has stale entries at $commitSha (see above). Fix them before publishing."
+        return
+    }
+}
+
+$excludePatterns = @($excludeContent) |
     Where-Object { $_ -and -not $_.StartsWith('#') } |
     ForEach-Object { $_.Trim() } |
     Where-Object { $_ }
@@ -233,18 +293,35 @@ trap {
     throw
 }
 
-# Copy repo to temp using the same include/exclude semantics as publish-direct-to-remote.cjs:
-# strip only known private root dot-items and defer all other selection to .publish-exclude.
+# Export the committed tree (#867, SR-14), then copy it into the clean room with
+# the same include/exclude semantics as publish-direct-to-remote.cjs: strip
+# only known private root dot-items and defer all other selection to
+# .publish-exclude. Nothing on disk outside the commit can enter.
 $privateRootDotItems = @(
     '.certs', '.codeql', '.copilot', '.devsandbox', '.env', '.private', '.specify', '.squad',
     '.squad-templates', '.vscode', '.publish-exclude'
 )
-New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
-Copy-PublishContent -SourceRoot $repoRoot `
-    -CurrentSource $repoRoot `
-    -DestinationRoot $tempDir `
-    -ExcludePatterns $excludePatterns `
-    -PrivateRootDotItems $privateRootDotItems
+$exportDir = "$tempDir-export"
+# zip, not tar: a GNU tar earlier on PATH (Git Bash) reads 'C:\...' as host:path.
+# The repo has no symlinks or executable-bit files (git ls-files -s), so zip loses nothing.
+$exportTar = "$tempDir-export.zip"
+New-Item -ItemType Directory -Path $exportDir -Force | Out-Null
+try {
+    & git -C $repoRoot archive --format=zip -o $exportTar $commitSha
+    if ($LASTEXITCODE -ne 0) { throw "git archive $commitSha failed (exit $LASTEXITCODE)." }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($exportTar, $exportDir)
+
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    Copy-PublishContent -SourceRoot $exportDir `
+        -CurrentSource $exportDir `
+        -DestinationRoot $tempDir `
+        -ExcludePatterns $excludePatterns `
+        -PrivateRootDotItems $privateRootDotItems
+} finally {
+    Remove-Item -LiteralPath $exportTar -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $exportDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 # --- Verify no forbidden artifacts remain ---
 $builtinForbidden = @(
@@ -283,7 +360,7 @@ $piiCandidates = @(
 $piiScript = $piiCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($piiScript) {
     Write-Host "Running PII scan on cleaned content ($piiScript)..."
-    $stagedFiles = Get-ChildItem -Path $tempDir -Recurse -File | Where-Object {
+    $stagedFiles = Get-ChildItem -Path $tempDir -Recurse -File -Force | Where-Object {
         $_.Extension -in '.ps1', '.md', '.json', '.yml', '.yaml', '.txt', '.xml', '.csv',
                          '.js', '.ts', '.cs', '.csproj', '.sln', '.bicep', '.tf'
     } | Where-Object {
@@ -329,7 +406,7 @@ else {
 
 # --- Compute content hash for integrity verification ---
 Write-Host 'Computing content hash...'
-$allFiles = @(Get-ChildItem -Path $tempDir -Recurse -File | Sort-Object { $_.FullName.Substring($tempDir.Length) })
+$allFiles = @(Get-ChildItem -Path $tempDir -Recurse -File -Force | Sort-Object { $_.FullName.Substring($tempDir.Length) })
 $sha256 = [System.Security.Cryptography.SHA256]::Create()
 $hashStream = [System.IO.MemoryStream]::new()
 
@@ -352,7 +429,8 @@ Write-Host "Content hash: $contentHash"
 
 # --- Write publish manifest ---
 $manifest = @{
-    manifestVersion        = 2
+    manifestVersion        = 3
+    source                 = 'git-archive'
     sourceRepo             = $repoName
     preparedAt             = (Get-Date).ToUniversalTime().ToString('o')
     commitSha              = $commitSha

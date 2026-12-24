@@ -47,13 +47,14 @@ bash scripts/client/index-server-client.sh health
 |----------|---------|-------------|
 | `INDEX_SERVER_URL` | `http://localhost:8787` | Base URL of the Index Server dashboard |
 | `INDEX_SERVER_SKIP_CERT` | _(unset)_ | Set to `1` to skip TLS cert validation (Bash only) |
+| `INDEX_SERVER_ADMIN_API_KEY` | _(unset)_ | Sent as `Authorization: Bearer` by both scripts. Every script call goes to `POST /api/tools/:name`, which requires this key whenever the server sets `INDEX_SERVER_ADMIN_API_KEY`; without a server key, only loopback callers are accepted |
 
 ### PowerShell Parameters
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `-BaseUrl` | string | Server URL (overrides `INDEX_SERVER_URL`) |
-| `-Action` | string | **Required.** One of: `search`, `get`, `list`, `add`, `remove`, `groom`, `health`, `track`, `hotset` |
+| `-Action` | string | **Required.** One of: `search`, `get`, `list`, `add`, `remove`, `groom`, `health`, `track`, `hotset`, `governanceHash` (the last is PowerShell only) |
 | `-Id` | string | Instruction ID (for `get`, `remove`, `track`) |
 | `-Keywords` | string[] | Search keywords (for `search`) |
 | `-Mode` | string | Search mode: `keyword`, `regex`, `semantic`. Default is **`semantic` when the server has `INDEX_SERVER_SEMANTIC_ENABLED=1`**, otherwise `keyword` — the default is the server's, not the script's |
@@ -65,6 +66,22 @@ bash scripts/client/index-server-client.sh health
 | `-DryRun` | switch | Preview groom changes without writing (for `groom`) |
 | `-Limit` | int | Max results (default: 50) |
 | `-SkipCertCheck` | switch | Skip TLS certificate validation |
+| `-AdminKey` | string | Admin API key (default: `INDEX_SERVER_ADMIN_API_KEY`) |
+| `-ExpectId` | string | For `list`: ask the server to include this id |
+
+The PowerShell script also takes the extended search filters (`-SearchString`, `-Fields`, `-IncludeCategories`, `-CaseSensitive`, `-Offset`, `-CategoriesAny`/`-All`/`-None`, `-IdPrefix`, `-IdRegex`, `-ContentType`, `-Status`, `-Requirement`, `-Classification`, `-PriorityTier`, and more); run `Get-Help ./index-server-client.ps1 -Full` for the list.
+
+### Calling the REST bridge without the scripts
+
+Both scripts send the headers the dashboard requires, so this matters only when you call
+`POST /api/tools/:name` yourself. A `POST` without an `Origin` header must carry
+`x-index-server: 1` or an `Authorization` header; otherwise the dashboard refuses it with
+`missing-csrf-header`:
+
+```bash
+curl -s -X POST http://127.0.0.1:8787/api/tools/health_check \
+  -H 'content-type: application/json' -H 'x-index-server: 1' -d '{}'
+```
 
 ## Actions Reference
 
@@ -225,9 +242,15 @@ echo "$result" | jq '.result'
 
 ### Downloading in Automation
 
+The dashboard listens on `127.0.0.1` by default, so download on the same machine,
+or from a host where the dashboard was deliberately exposed
+(`INDEX_SERVER_DASHBOARD_HOST`). Script calls are `POST /api/tools/:name`, which a
+non-loopback caller can make only when the server sets `INDEX_SERVER_ADMIN_API_KEY`
+and the script sends it.
+
 ```bash
 # Download script from Index Server, then use it
-curl -sO http://your-index-server:8787/api/scripts/index-server-client.sh
+curl -sO http://127.0.0.1:8787/api/scripts/index-server-client.sh
 chmod +x index-server-client.sh
 ./index-server-client.sh health
 ```
@@ -291,17 +314,14 @@ npx vitest run src/tests/clientScriptsE2e.spec.ts --reporter=verbose
 - **Download endpoint tests**: List scripts, download PS1/Bash, 404 handling, path traversal rejection, content integrity
 - **PowerShell E2E**: health, search, list, get-without-id (error), search-without-keywords (error), hotset
 - **Bash E2E**: health, search, list, unknown-action (error), hotset
-- **Nmap security scans**: Port scan, service detection, adjacent port scan, TLS verification, HTTP method scan
 - **Security header tests**: Cache-Control, X-Content-Type-Options, X-Powered-By suppression
 
 Tests auto-skip when prerequisites aren't available (e.g., `pwsh` not installed, `nmap` not available).
 
 ### CI Pipeline
 
-The `client-scripts-e2e.yml` workflow runs on:
-- Push/PR to `main` when script files change
-- Manual dispatch
-- Both Ubuntu (Bash + nmap focused) and Windows (PowerShell focused) runners
+The `client-scripts-e2e.yml` workflow runs on manual dispatch only (it is
+costly), with an Ubuntu job (Bash) and a Windows job (PowerShell).
 
 ## Troubleshooting
 

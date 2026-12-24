@@ -145,7 +145,7 @@ export function docSummary(absFile) {
   summary = summary
     .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/[*_`]/g, '')
-    .replace(/\|/g, '\\|')
+    .replace(/[\\|]/g, '\\$&')
     .trim();
   const firstSentence = summary.match(/^(.*?[.!?])(\s|$)/);
   if (firstSentence) summary = firstSentence[1];

@@ -142,7 +142,7 @@ function main() {
     console.error('`default_stages:` caused 3 remediation PRs (#241, #243, #244) in');
     console.error('v1.26.4 by drifting hygiene hooks to unintended stages and breaking');
     console.error('parity between local `pre-commit run` and the CI replay.');
-    console.error('See: https://github.com/jagilber-dev/index-server/issues/246');
+    console.error('A hook that never runs at its stage is a check that cannot fail.');
     process.exit(1);
   }
 

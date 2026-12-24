@@ -3,21 +3,74 @@ name: CI (Self-Hosted)
 on:
   push:
     branches: [ main ]
+  # Restored in #650. f7229d4 removed this trigger because a fork PR on the
+  # PUBLIC mirror would execute arbitrary code on the maintainer's workstation.
+  # That threat model is correct and is preserved by the job-level fork guard
+  # below; what was wrong was the compensating control. The commit claimed
+  # "ci.yml (ubuntu-latest, free) still validates PRs" -- true on jagilber-org,
+  # false on jagilber-dev, where ci.yml's jobs are owner-gated to jagilber-org
+  # AND hosted runners instant-fail on an account billing block. Measured
+  # 2026-09-19 on PR #649: ten checks, ten SKIPPED, mergeStateStatus CLEAN.
+  # Constitution CD-1 requires CI to run on pull requests.
+  pull_request:
+    branches: [ main ]
   workflow_dispatch: {}
 
 permissions:
   contents: read
 
+env:
+  # Microsoft-managed devices must consume public npm packages through CFS.
+  # Keep the registry workflow-local, never in the repository .npmrc: that file
+  # is mirrored publicly and holds only the onnxruntime-node CUDA skip (#807).
+  # This env var outranks any project .npmrc key.
+  NPM_CONFIG_REGISTRY: https://packagefeedproxy.microsoft.io/npm/
+
+# OPERATOR NOTE -- this lane is not self-serving.
+#
+# Both jobs below run on the maintainer's workstation and only execute while a
+# supervisor is running:
+#
+#   cd <your clone of the git-self-hosted-runner repo>
+#   pwsh scripts/Start-Runner.ps1 -Repo jagilber-dev/index-server -MaxJobs 1
+#
+# With no supervisor the jobs QUEUE, and `cancel-in-progress` below then kills
+# them when the next event arrives. The result is a run with `steps=0` and
+# conclusion `cancelled`, which is indistinguishable from a legitimately
+# superseded run -- so it does not look like broken CI. Measured 2026-09-19:
+# eleven consecutive such runs on `main` between 2026-09-14 and 2026-09-16
+# (ci-self-hosted) plus ten on the same pushes (precommit), every job at
+# steps=0, none noticed.
+#
+# Restoring the pull_request trigger (#650) makes this MORE likely, not less:
+# PRs are more frequent than pushes to main, and each `synchronize` re-arms
+# cancel-in-progress. A green board here means "a supervisor ran"; a cancelled
+# run at steps=0 means nothing ran and nothing was validated. Do not read it as
+# a pass, and do not read it as a billing cap -- that is the hosted lanes.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-test:
-    # Only runs when the self-hosted runner gate is enabled and a supervisor
-    # is actively running Start-Runner.ps1. Without the gate, jobs queue
-    # indefinitely and cancel-in-progress makes that look like broken CI.
-    if: vars.SELF_HOSTED_RUNNER == 'true'
+    name: build-test (self-hosted)
+    # Three conditions, all required. Full rationale on the `guards` job below;
+    # stated once there rather than duplicated.
+    #
+    #   1. vars.SELF_HOSTED_RUNNER == 'true'  -- supervisor gate (unset on the mirror)
+    #   2. repository_owner == 'jagilber-dev' -- never runs on the public mirror
+    #   3. the fork guard                     -- never runs a fork's code, any remote
+    #
+    # Condition 3 MUST be guarded by the event_name test. On push and
+    # workflow_dispatch `github.event.pull_request` is null, and GitHub's loose
+    # equality coerces null to 0 and a non-empty string to NaN, so a bare
+    # `head.repo.full_name == github.repository` is FALSE on those events and
+    # would silently disable the push-to-main lane.
+    if: >-
+      vars.SELF_HOSTED_RUNNER == 'true' &&
+      github.repository_owner == 'jagilber-dev' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux, container]
     # This job executes on the maintainer's own workstation, where the default
     # 360-minute cap means a hung job holds real hardware, the supervisor slot
@@ -39,6 +92,8 @@ jobs:
           echo "--- Runner toolchain ---"
           node --version
           npm --version
+          test "$(npm config get registry)" = "$NPM_CONFIG_REGISTRY"
+          echo "npm registry=$NPM_CONFIG_REGISTRY"
           git --version
           echo "--- Shell ---"
           echo "SHELL=$SHELL"
@@ -55,7 +110,7 @@ jobs:
 
       # Generated-artifact freshness gate (#558).
       #
-      # `schemas/` and `docs/TOOLS-GENERATED.md` are tracked artifacts produced
+      # `schemas/` and `docs/tools_generated.md` are tracked artifacts produced
       # from source. Nothing looked at them: #558 tabulates seven plausible
       # gates and why each is out of scope -- `check:dist` diffs `dist/` only,
       # `governance-hash` hashes instruction metadata, `verify:manifest` reads
@@ -72,21 +127,26 @@ jobs:
         run: |
           npm run schemas:generate
           npm run docs:tools
-          tracked=$(git ls-files -- schemas docs/TOOLS-GENERATED.md | wc -l)
+          tracked=$(git ls-files -- schemas docs/tools_generated.md | wc -l)
           if [ "$tracked" -eq 0 ]; then
             echo "::error::Freshness gate scanned 0 tracked files -- the paths moved; this gate is vacuous."
             exit 1
           fi
-          if ! git diff --quiet --exit-code -- schemas/ docs/TOOLS-GENERATED.md; then
+          if ! git diff --quiet --exit-code -- schemas/ docs/tools_generated.md; then
             echo "::error::Generated artifacts are stale. Run 'npm run build' (or 'npm run schemas:generate && npm run docs:tools') and commit the result."
-            git diff --stat -- schemas/ docs/TOOLS-GENERATED.md
-            git diff -- schemas/ docs/TOOLS-GENERATED.md | head -200
+            git diff --stat -- schemas/ docs/tools_generated.md
+            git diff -- schemas/ docs/tools_generated.md | head -200
             exit 1
           fi
           echo "Generated artifacts match source: $tracked tracked files checked, no drift."
 
       - name: Validate npm package files
         run: npm run validate:npm-files
+
+      # The hosted security-tier1 audit is skipped on every run (no hosted
+      # budget), so the PR gate audits production dependencies here (#867).
+      - name: Dependency audit (lockfile, prod, high+)
+        run: npm run audit
 
       - name: Ensure instructions directory
         run: |
@@ -120,6 +180,25 @@ jobs:
 
       - name: Contract tests
         run: npm run test:contracts
+
+      # release.yml gates a tag on `npm run test:unit` (vitest.config.unit.ts,
+      # pool: threads) and a strict log crawl of its output. Nothing else ran
+      # that command, so three rows that fail only under it, and a crawl
+      # budget of 5 against 8 real entries, reached the release unseen. Push
+      # runs only: a PR runs the fast suite.
+      - name: Release unit gate (the command release.yml runs)
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p test-results
+          set -o pipefail
+          npm run test:unit 2>&1 | tee test-results/release-unit-output.log
+          node scripts/diagnostics/crawl-logs.mjs \
+            --dir logs \
+            --file test-results/release-unit-output.log \
+            --allowlist .crawl-logs-allowlist \
+            --summary test-results/release-unit-log-hygiene.json \
+            --max-stack-warn 15 \
+            --strict
 
       - name: Crawl test logs
         if: always()
@@ -155,8 +234,67 @@ jobs:
   #
   # Separate job, not extra steps on build-test: a guard failure should be
   # legible on its own and should not sit behind a ~5m build+test cycle.
+  #
+  # ---------------------------------------------------------------------------
+  # The three-part condition below, in full (#650). It is the security-critical
+  # part of this file, so the reasoning is written down once, here.
+  #
+  # This workflow file IS published to the PUBLIC mirror. `.publish-exclude`
+  # strips only `.github/workflows/squad-*` and `sync-squad-labels.yml`, not
+  # `.github/workflows/` as a whole -- verified 2026-09-19 by listing
+  # `jagilber-org/index-server` contents, where `ci-self-hosted.yml` is present.
+  # `jagilber-org` is public with `allow_forking: true`. So every condition here
+  # has to hold on a remote where a stranger can open a fork PR.
+  #
+  #   1. `vars.SELF_HOSTED_RUNNER == 'true'` -- the supervisor gate. Necessary
+  #      but NOT sufficient as a fork guard: it is repository *settings* state,
+  #      invisible in source and settable by any admin. It is currently unset on
+  #      jagilber-org (measured: `gh variable list` returns only PUBLISH_NPMJS
+  #      and PUBLISH_GHPACKAGES), which is a fact about a config page, not a
+  #      property of this file.
+  #
+  #   2. `github.repository_owner == 'jagilber-dev'` -- belt-and-braces. The
+  #      fork guard alone (3) is sufficient in principle; this is here because
+  #      the file lands on a public repo, and defence in depth on the one
+  #      predicate protecting the maintainer's workstation is cheap. It also
+  #      states the intent in-source: this lane belongs to the private dev repo.
+  #      A self-hosted lane must never be copied to a public repo or mirror
+  #      without a fork guard.
+  #
+  #   3. the fork guard -- `head.repo.full_name == github.repository` is false
+  #      for any PR whose head lives in a fork, which is the exact risk f7229d4
+  #      named. `jagilber-dev` is private with `allow_forking: false`, so this is
+  #      already unreachable there; it earns its place on the mirror.
+  #
+  # Both jobs carry the identical condition. Deliberately duplicated rather than
+  # factored into an env var: job-level `if:` cannot read `env:`, and a
+  # `needs:`-based gate job would serialise the two lanes.
+  #
+  # ACTIONLINT DOES NOT CHECK THIS CONDITION. #654 wired actionlint into
+  # pre-commit and into `guard:workflows`, so it is tempting to read a green
+  # workflow-lint as evidence that the fork guard above is correct. It is not.
+  # actionlint types context NAMES, not the FIELDS selected off `github.event`,
+  # which it leaves untyped. Measured on v1.7.7 with a probe workflow:
+  #
+  #     github.repostory_owner                        -> CAUGHT
+  #     a dangling `&&` in an if:                     -> CAUGHT
+  #     github.event.pull_request.head.repo.fullName  -> PASSES CLEAN
+  #
+  # That third one is the wrong casing of `full_name`. It would evaluate to
+  # null on every run, silently disabling this guard and letting a fork PR
+  # execute untrusted code on the maintainer's workstation -- with every check
+  # green. Nor would actionlint object to dropping the `event_name` disjunct,
+  # which is valid syntax and valid contexts and would kill the push-to-main
+  # lane. Changes to these four lines need human reasoning; the linter is not a
+  # substitute for it.
+  # ---------------------------------------------------------------------------
   guards:
-    if: vars.SELF_HOSTED_RUNNER == 'true'
+    name: guards (self-hosted)
+    if: >-
+      vars.SELF_HOSTED_RUNNER == 'true' &&
+      github.repository_owner == 'jagilber-dev' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux, container]
     timeout-minutes: 10
     steps:
@@ -199,3 +337,20 @@ jobs:
       # script unrunnable on a machine without pwsh.
       - name: Template metadata guard
         run: npm run validate:template
+
+      # Generated tool-doc contract (#824). build-test's freshness gate (#558)
+      # regenerates with `docs:tools` but diffs only schemas/ and
+      # docs/tools_generated.md, so a stale row in docs/tools.md's generated
+      # tool inventory or in tool-tier-architecture.mmd was rewritten in the
+      # CI workspace and never compared: 621a794b on #824 reverted the
+      # index_patch inventory row and every check stayed green.
+      # `contract:tools` runs each generator with --check against all three.
+      #
+      # Compile with tsc only, never `npm run build`: build runs the same
+      # generators in write mode, so a --check after it compares each file
+      # with the copy it just wrote and cannot fail.
+      - name: Compile for the tool-doc contract
+        run: npx tsc -p tsconfig.json
+
+      - name: Generated tool docs contract (contract:tools)
+        run: npm run contract:tools

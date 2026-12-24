@@ -6,7 +6,7 @@ import { registerHandler } from '../../server/registry';
 import { ensureLoadedAsync, getInstructionsDir, invalidate, isDuplicateInstructionWriteError, touchIndexVersion, writeEntryAsync } from '../indexContext';
 import { incrementCounter } from '../features';
 import { SCHEMA_VERSION } from '../../versioning/schemaVersion';
-import { ClassificationService } from '../classificationService';
+import { ClassificationService, deriveSemanticSummary } from '../classificationService';
 import { resolveOwner } from '../ownershipService';
 import { governanceDenylistError, isGovernanceDeniedId } from '../governanceDenylist';
 import { logAudit } from '../auditLog';
@@ -14,13 +14,16 @@ import { logError } from '../logger';
 import { getToolRegistry } from '../toolRegistry';
 import { getRuntimeConfig } from '../../config/runtimeConfig';
 import { hashBody } from '../canonical';
+import { computeBodyIntegrityHash } from '../bodyHash';
 import { writeManifestFromIndex, attemptManifestUpdate } from '../manifestManager';
 import { emitTrace } from '../tracing';
 import { INSTRUCTION_INPUT_SCHEMA_REF, validateInstructionInputSurface, validateInstructionRecord, sanitizeLoadError, sanitizeErrorDetail, type SanitizedLoadError } from '../instructionRecordValidation';
 import { isInstructionValidationError } from '../instructionRecordValidation';
-import { guard, ImportEntry, traceVisibility, traceInstructionVisibility, traceEnvSnapshot, normalizeInputCategories, repairChangeLog, ADD_GOVERNANCE_KEYS, applyGovernanceKeys, validateLinks } from './instructions.shared';
+import { CatalogStoreUnavailableError } from '../storage/storeHandles';
+import { casRevisionFor, checkExpectedRevision, parseExpectedRevision, revisionConflictFromError, revisionFailure, revisionFailureFromError } from './revisionPrecondition';
+import { guard, ImportEntry, traceVisibility, traceInstructionVisibility, traceEnvSnapshot, normalizeInputCategories, repairChangeLog, changeLogEquals, ADD_GOVERNANCE_KEYS, applyGovernanceKeys, validateLinks } from './instructions.shared';
 
-interface AddParams { entry: ImportEntry & { lax?: boolean }; overwrite?: boolean; lax?: boolean }
+interface AddParams { entry: ImportEntry & { lax?: boolean }; overwrite?: boolean; lax?: boolean; expectedRevision?: number }
 
 registerHandler('index_add', guard('index_add', async (p: AddParams) => {
   const e = p.entry as ImportEntry | undefined;
@@ -71,7 +74,11 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
     try {
       const stExisting = await ensureLoadedAsync();
       const memEntry = stExisting.byId.get(id);
-      if (memEntry) return { entry: { ...memEntry } };
+      // #833 follow-up: a deep copy. The overwrite branch edits nested fields of
+      // what this returns (changeLog.push, categories.sort); on a shallow copy those
+      // are the live entry's arrays, so a failed add left a phantom changeLog row in
+      // the served index until the next reload.
+      if (memEntry) return { entry: structuredClone(memEntry) };
     } catch (err) {
       priorLoad = sanitizeLoadError(err, 'load_failed');
     }
@@ -185,6 +192,11 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
     return false;
   };
   if (!e) return fail('missing entry');
+  // #682: expectedRevision conditions an overwrite on the entry's contentRevision.
+  const expected = parseExpectedRevision(p.expectedRevision);
+  if (expected.invalid) return fail('invalid_params', { id: e.id, message: expected.invalid });
+  // 0 ("must not exist") also works without overwrite: it is the createOnly precondition (#793 T4f).
+  if (expected.value !== undefined && expected.value > 0 && !p.overwrite) return fail('invalid_params', { id: e.id, message: 'expectedRevision >= 1 applies only with overwrite:true' });
   const lax = !!(p.lax || (e as unknown as { lax?: boolean })?.lax);
   if (lax) {
     if (!e.id) return fail('missing id');
@@ -290,6 +302,8 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
   if ((e.requirement === 'mandatory' || e.requirement === 'critical') && !e.owner) return fail('mandatory/critical require owner', { id: e.id });
   const classifier = new ClassificationService();
   let base: InstructionEntry;
+  let casBase: number | undefined; // revision the overwrite is conditioned on (implicit CAS when the caller sent none)
+  if (!exists && expected.value !== undefined && expected.value > 0) return revisionFailure('add', e.id, expected.value, null);
   if (exists) {
     const existingLoad = await loadExistingEntry(e.id, file);
     if (!existingLoad.entry) {
@@ -303,6 +317,9 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
       });
     }
     const existing = existingLoad.entry;
+    const revisionConflict = checkExpectedRevision('add', existing, expected.value);
+    if (revisionConflict) return revisionConflict;
+    casBase = casRevisionFor(existing, expected.value);
     base = { ...existing } as InstructionEntry;
     const prevBody = existing.body;
     const prevVersion = existing.version || '1.0.0';
@@ -319,8 +336,17 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
     const semverRegex = SEMVER_REGEX;
     const parse = (v: string) => { const m = semverRegex.exec(v); if (!m) return null; return { major: +m[1], minor: +m[2], patch: +m[3] }; };
     const gt = (a: string, b: string) => { const pa = parse(a), pb = parse(b); if (!pa || !pb) return false; if (pa.major !== pb.major) return pa.major > pb.major; if (pa.minor !== pb.minor) return pa.minor > pb.minor; return pa.patch > pb.patch; };
-    const bodyChanged = e.body ? (bodyTrimmed !== prevBody) : false;
+    // #735: two gates, as in index_patch and promote. Any byte difference is a real
+    // edit and must be written; only a canonical change (not CRLF or trailing
+    // spaces) bumps the version, appends a changeLog line or re-derives the summary.
+    const bodyBytesChanged = e.body ? (bodyTrimmed !== prevBody) : false;
+    const bodyChanged = bodyBytesChanged && computeBodyIntegrityHash(bodyTrimmed) !== computeBodyIntegrityHash(prevBody);
     const titleChanged = e.title !== undefined && e.title !== existing.title;
+    // #810: `base` is a copy of `existing`, so without this the summary of the old
+    // body survives the edit (and stays findable by keyword search and FTS5).
+    // A caller-supplied summary is kept; any existing summary, derived or curated,
+    // is re-derived from the new body.
+    if (bodyChanged && e.semanticSummary === undefined) base.semanticSummary = deriveSemanticSummary(base.body, base.title);
     const eRec = e as unknown as Record<string, unknown>;
     // Derived from ADD_GOVERNANCE_KEYS (minus version, handled separately) so a field
     // that can be merged is always a field that can defeat the noop-overwrite short
@@ -331,8 +357,17 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
     );
     const versionChanged = e.version !== undefined && e.version !== existing.version;
     const categoriesChanged = categories.length > 0 && JSON.stringify(categories.sort()) !== JSON.stringify((existing.categories || []).sort());
-    const governanceMetaChanged = titleChanged || metadataChanged || versionChanged || categoriesChanged;
-    if (overwrite && !bodyChanged && !governanceMetaChanged) {
+    // Merged into `base` above, so each must also defeat the noop short circuit:
+    // a rationale-only overwrite used to return skipped:true and write nothing (#668 S6 row 15, the #492 class).
+    const contentFieldChanged = (e.rationale !== undefined && e.rationale !== existing.rationale)
+      || (typeof e.priority === 'number' && e.priority !== existing.priority)
+      || (!!e.audience && e.audience !== existing.audience)
+      || (!!e.requirement && e.requirement !== existing.requirement);
+    // #816: changeLog is a content field merged at the top too. Compared after the
+    // per-entry rule the write applies, so a plain re-send of the stored list stays a no-op.
+    const changeLogChanged = e.changeLog !== undefined && !changeLogEquals(e.changeLog, existing.changeLog);
+    const governanceMetaChanged = titleChanged || metadataChanged || versionChanged || categoriesChanged || contentFieldChanged || changeLogChanged;
+    if (overwrite && !bodyBytesChanged && !governanceMetaChanged) {
       // Noop overwrite: no mutation needed because the incoming entry matches
       // the existing record. Even so, verify the persisted state still matches
       // the in-memory index — the file (or store row) may have disappeared
@@ -412,7 +447,9 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
         incomingVersion = autoVersion;
       }
     } else if (incomingVersion) {
-      if (!gt(incomingVersion, prevVersion)) return fail('version_not_bumped', { id: e.id });
+      // #816: an edit that leaves the body alone needs no bump. An equal version
+      // means "unchanged" (agents round-trip the whole entry); only a lower one is refused.
+      if (incomingVersion !== prevVersion && !gt(incomingVersion, prevVersion)) return fail('version_not_bumped', { id: e.id });
     } else {
       base.version = prevVersion;
       incomingVersion = prevVersion;
@@ -454,6 +491,15 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
   }
   applyGovernanceKeys(base, e as ImportEntry, ADD_GOVERNANCE_KEYS);
   // Link validation (spec 511, V1)
+  //
+  // #657: link warnings MUST NOT be stashed on `base`. `base` is normalized into
+  // the canonical record a few lines below and handed to validateInstructionRecord,
+  // whose schema is additionalProperties:false -- so a temporary `_linkWarnings`
+  // property made the server reject its own field with
+  // `/: unexpected property "_linkWarnings"`, failing every otherwise-valid add
+  // that carried a dead link. Keep them in a local and attach them to the
+  // response only.
+  let linkWarnings: string[] | undefined;
   if (e.links !== undefined) {
     const st = await ensureLoadedAsync();
     const linkResult = validateLinks(e.id, e.links, st.byId);
@@ -461,7 +507,7 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
     base.links = linkResult.links.length > 0 ? linkResult.links : undefined;
     if (linkResult.warnings.length) {
       // warnings are included in the success response below
-      (base as unknown as Record<string, unknown>)._linkWarnings = linkResult.warnings;
+      linkWarnings = linkResult.warnings;
     }
   }
   if (!base.sourceWorkspace) base.sourceWorkspace = instructionsCfg.workspaceId;
@@ -478,7 +524,13 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
   if (recordValidation.validationErrors.length) {
     return failValidation('invalid_instruction', recordValidation.validationErrors, recordValidation.hints, { id: e.id });
   }
-  try { await writeEntryAsync(record, overwrite ? undefined : { createOnly: true }); } catch (err) {
+  let contentRevision: number | undefined;
+  try { ({ contentRevision } = await writeEntryAsync(record, { ...(overwrite ? { expectedRevision: casBase ?? expected.value } : { createOnly: true, expectedRevision: expected.value }), mutation: 'add-overwrite' })); } catch (err) {
+    const conflict = revisionFailureFromError('add', err);
+    if (conflict) return conflict;
+    // S11 R2: mapped as a refused write that says why and how to recover (like #769's), never "internal error".
+    const historyConflict = revisionConflictFromError('add', err);
+    if (historyConflict) return fail('write_failed', { id: e.id, errorCode: historyConflict.error, message: historyConflict.message, hints: [historyConflict.hint] });
     if (isInstructionValidationError(err)) {
       return failValidation('invalid_instruction', err.validationErrors, err.hints, { id: e.id });
     }
@@ -573,6 +625,8 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
       errorName: writeError.name,
       overwrite: Boolean(overwrite),
     });
+    // #769: a refused sqlite write says why and how to fix it; its message names only the configured DB.
+    if (writeError instanceof CatalogStoreUnavailableError) return fail('write_failed', { id: e.id, errorCode: writeError.code, message: writeError.message });
     return fail('write_failed', {
       id: e.id,
       message: 'Instruction write failed due to an internal error. The error details are not exposed to clients.',
@@ -621,8 +675,6 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
       bodyLength: bodyTrimmed.length,
     };
   }
-  const linkWarnings = (base as unknown as Record<string, unknown>)._linkWarnings as string[] | undefined;
-  delete (base as unknown as Record<string, unknown>)._linkWarnings;
   const addResult: Record<string, unknown> = {
     id: e.id,
     success: true,
@@ -635,6 +687,7 @@ registerHandler('index_add', guard('index_add', async (p: AddParams) => {
     verifyIssues: undefined,
     strictMode,
     bodyLength: bodyTrimmed.length,
+    contentRevision,
   };
   if (linkWarnings?.length) addResult.linkWarnings = linkWarnings;
   return addResult;

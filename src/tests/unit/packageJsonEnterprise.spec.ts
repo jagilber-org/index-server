@@ -27,10 +27,11 @@ describe('package.json enterprise fields', () => {
   }
 
   describe('engines constraint', () => {
-    it('engines.node requires Node 22+', () => {
+    // @inquirer/prompts 8.8.0 and its transitives require this range (#856).
+    it('engines.node matches the @inquirer/prompts floor', () => {
       const pkg = load();
       expect(pkg.engines).toBeDefined();
-      expect(pkg.engines!.node).toBe('>=22');
+      expect(pkg.engines!.node).toBe('^22.22.2 || ^24.15.0 || >=26');
     });
   });
 

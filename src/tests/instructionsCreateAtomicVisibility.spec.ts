@@ -22,7 +22,7 @@ import { createTestClient } from './helpers/mcpTestClient.js';
 function makeTempDir(){
   const dir = path.join(process.cwd(), 'tmp', 'atomic-create-visibility');
   if(fs.existsSync(dir)){
-    for(const f of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir,f));
+    for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f), { recursive: true, force: true }); // the catalog holds .revisions/ (#682)
   } else fs.mkdirSync(dir, { recursive:true });
   return dir;
 }

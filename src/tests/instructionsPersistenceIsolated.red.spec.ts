@@ -79,7 +79,7 @@ describe('RED: Isolated Instruction Persistence Divergence (fresh directory)', (
     tempDir = path.join(process.cwd(), 'tmp', 'red-isolated-persistence-test');
     if(fs.existsSync(tempDir)){
       for(const f of fs.readdirSync(tempDir)){
-        fs.unlinkSync(path.join(tempDir,f));
+        fs.rmSync(path.join(tempDir,f), { recursive: true, force: true }); // the catalog holds .revisions/_locks/ (#682)
       }
     } else {
       fs.mkdirSync(tempDir, { recursive: true });

@@ -71,6 +71,10 @@ $args = @(
   '--file', 'test-results/test-output.log',
   '--allowlist', '.crawl-logs-allowlist',
   '--summary', 'test-results/log-hygiene.json',
+  # Same budget as the CI "Crawl test logs" step (.github/workflows/ci-self-hosted.yml).
+  # Without it the crawler's default of 5 applied, so a full local run failed here
+  # while passing in CI. Change both together.
+  '--max-stack-warn', '15',
   '--strict'
 )
 if ($since) {

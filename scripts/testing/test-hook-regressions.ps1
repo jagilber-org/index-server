@@ -73,11 +73,12 @@ function New-TestFile {
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
     }
 
-    Set-Content -Path $Path -Value $Lines
+    Set-Content -LiteralPath $Path -Value $Lines
 }
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $preCommitScript = Join-Path $repoRoot 'scripts/hooks/pre-commit.ps1'
+$wrapperScript = Join-Path $repoRoot 'hooks/check-dotenv-leaks.ps1'
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("index-server-hook-tests-" + [guid]::NewGuid().ToString('N'))
 $managedEnv = @(
@@ -236,6 +237,34 @@ try {
     $tinyValueLeak = Invoke-PreCommitScript -ScriptPath $preCommitScript -Arguments @($tinyValueLeakPath)
     Assert-ExitCode -Name 'pre-commit ignores tiny dotenv values' -Expected 0 -Result $tinyValueLeak
     Write-Host 'PASS: pre-commit ignores tiny dotenv values.' -ForegroundColor Green
+
+    # #826: filenames that used to leave the scan silently. These go through
+    # the CI entry point (the wrapper) with repo-relative names, as pre-commit
+    # passes them, so the run starts in the temp directory.
+    $leakLine = 'DefaultEndpointsProtocol=https;AccountName=demo;AccountKey=abc123' # pii-allowlist
+    New-TestFile -Path (Join-Path $tempRoot 'bracket[1].md') -Lines @($leakLine)
+    New-TestFile -Path (Join-Path $tempRoot '-Verbose') -Lines @($leakLine)
+    Push-Location -LiteralPath $tempRoot
+    try {
+        $bracketName = Invoke-PreCommitScript -ScriptPath $wrapperScript -Arguments @('bracket[1].md')
+        $switchName = Invoke-PreCommitScript -ScriptPath $wrapperScript -Arguments @('-Verbose')
+        $missingName = Invoke-PreCommitScript -ScriptPath $wrapperScript -Arguments @('not-there.md')
+    }
+    finally {
+        Pop-Location
+    }
+    Assert-ExitCode -Name 'pre-commit scans a filename containing [' -Expected 1 -Result $bracketName
+    Assert-OutputContains -Name 'pre-commit scans a filename containing [' -Needle 'Azure connection string) in bracket[1].md' -Result $bracketName
+    Write-Host 'PASS: pre-commit scans a filename containing a wildcard bracket.' -ForegroundColor Green
+
+    Assert-ExitCode -Name 'pre-commit scans a file named -Verbose' -Expected 1 -Result $switchName
+    Assert-OutputContains -Name 'pre-commit scans a file named -Verbose' -Needle 'Scanning 1 passed files' -Result $switchName
+    Assert-OutputContains -Name 'pre-commit scans a file named -Verbose' -Needle 'Azure connection string) in -Verbose' -Result $switchName
+    Write-Host 'PASS: pre-commit scans a file named like a common parameter.' -ForegroundColor Green
+
+    Assert-ExitCode -Name 'pre-commit fails on a listed file it cannot find' -Expected 1 -Result $missingName
+    Assert-OutputContains -Name 'pre-commit fails on a listed file it cannot find' -Needle 'Listed file not found, so it was not scanned: not-there.md' -Result $missingName
+    Write-Host 'PASS: pre-commit fails closed on a listed file it cannot find.' -ForegroundColor Green
 }
 finally {
     foreach ($name in $managedEnv) {

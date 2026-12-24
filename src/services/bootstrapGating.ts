@@ -3,6 +3,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { getInstructionsDir, ensureLoaded } from './indexContext';
 import { getRuntimeConfig } from '../config/runtimeConfig';
+import { setCatalogGateProbe } from './catalogGateProbe';
 
 /**
  * Bootstrap / confirmation gating logic.
@@ -72,6 +73,10 @@ export function hasNonBootstrapInstructions(){
  */
 export function shouldRequireConfirmation(){
   if(isReferenceMode()) return false; // immutable anyway
+  // INDEX_SERVER_BOOTSTRAP_AUTOCONFIRM ("skip token prompt") is honoured at the
+  // gate, not only by the startup confirm in index-server.ts, so in-process
+  // callers see the same answer as a spawned server (#867).
+  if(bootstrapConfig().autoconfirm) return false;
   if(isBootstrapConfirmed()) return false;
   if(hasNonBootstrapInstructions()) return false; // existing workspace
   return true; // only seeds present
@@ -87,6 +92,10 @@ export function mutationGatedReason(): string | null {
   if(shouldRequireConfirmation()) return 'bootstrap_confirmation_required';
   return null;
 }
+
+// The central gate (mutationGate.ts, applied in registerHandler) asks this
+// module through a probe; see catalogGateProbe.ts for why it is not an import.
+setCatalogGateProbe(mutationGatedReason);
 
 /**
  * Issue a short-lived one-time token that an operator must confirm to unlock mutations.
@@ -107,7 +116,10 @@ export function requestBootstrapToken(rationale?: string){
   const expiresSec = Math.max(1, bootstrapConfig().tokenTtlSec);
   const rec: PendingRecord = { hash, expiresAt: now + (expiresSec*1000), issuedAt: now, hint: rationale || 'Human operator: review context, then submit token via bootstrap action=confirm (legacy admin tool: bootstrap_confirmFinalize).' };
   inMemoryPending = rec;
-  // Persist (best-effort): do not write the raw token, only its hash
+  // Persist (best-effort): do not write the raw token, only its hash.
+  // #673: a read-only runtime keeps the token in memory only; the pending
+  // file is an informational marker, finalize validates against memory.
+  if(getRuntimeConfig().mutation?.enabled === false) return { token: raw, expiresAt: rec.expiresAt, hint: rec.hint } as const;
   try {
     const dir = instructionsDirSafe();
     fs.writeFileSync(path.join(dir, PENDING_FILE), JSON.stringify({ issuedAt: rec.issuedAt, expiresAt: rec.expiresAt }, null, 2));

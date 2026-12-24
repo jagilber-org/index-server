@@ -40,7 +40,8 @@ interface ApiResult {
 
 async function api(page: Page, method: string, apiPath: string, body?: unknown, contentType = 'application/json'): Promise<ApiResult> {
   const baseURL = page.url().replace(/\/admin.*$/, '') || 'http://127.0.0.1:8787';
-  const headers: Record<string, string> = {};
+  // X-Index-Server: CSRF proof; APIRequestContext sends no Origin (#672).
+  const headers: Record<string, string> = { 'X-Index-Server': '1' };
   if (contentType) headers['Content-Type'] = contentType;
   const resp = await page.request.fetch(`${baseURL}${apiPath}`, {
     method,

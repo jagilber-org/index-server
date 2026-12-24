@@ -31,4 +31,7 @@ declare module 'node:sqlite' {
     prepare(sql: string): StatementSync;
     open(): void;
   }
+
+  /** Online backup of `sourceDb` into the DB at `path`. Added in Node 22.16.0 (#759). */
+  export function backup(sourceDb: DatabaseSync, path: string, options?: { source?: string; target?: string; rate?: number; progress?: (p: { totalPages: number; remainingPages: number }) => void }): Promise<number>;
 }

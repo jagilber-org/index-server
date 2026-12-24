@@ -1,11 +1,22 @@
 # Prompt Injection Allowlist
 #
-# Each non-comment, non-blank line is a regex tested against matched values.
-# Lines starting with # are comments.
+# Each non-comment, non-blank line is a regex tested against the MATCHED VALUE
+# of a finding (the text the detection regex matched), never the whole line, so
+# an entry cannot hide a different match on the same line (#867).
+# Optional path scope: `@<path-regex> <value-regex>`, paths with forward slashes.
+# Matching is case-insensitive unless the regex starts with (?-i).
+# Every entry needs a reason comment. Changes require CODEOWNERS review.
 #
-# Example: suppress a specific pattern match
-# ^ignore all previous instructions$
+# "instruction" is this product's catalog entry type, so "new instruction(s)"
+# is ordinary UI, API and documentation text here ("New Instruction" button,
+# "create a new instruction" route comments, docs). Only that exact value is
+# accepted: "ignore previous instructions", "you are now", "override system
+# prompt" and the other override phrases on the same line are still reported.
+^new\s+instructions?$
 #
-# The word "jailbreak" appears in constitution rules and changelog describing
-# what the prompt injection scanner detects — not actual injection content.
-jailbreak delimiters
+# `[inst]` is a one-element array of an instruction named `inst` in embedding
+# specs. Case-sensitive, so the chat-template token [INST] is still reported.
+(?-i)^\[inst\]$
+#
+# The constitution describes what the scanner detects ("jailbreak delimiters").
+@^constitution\.(md|json)$ ^jailbreak$

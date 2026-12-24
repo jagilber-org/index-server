@@ -54,7 +54,7 @@ export interface McpProfileConfig {
   tls: boolean;
   mutation: boolean;
   logLevel: string;
-  /** Explicit storage backend; falls back to profile-derived ('experimental' → sqlite, else json). */
+  /** Explicit storage backend, always written to the generated env. Unset: profile-derived (the 'experimental' profile → sqlite, else json). The setup wizard always sets it, so choosing sqlite no longer selects the 'experimental' profile (#872). */
   storageBackend?: 'json' | 'sqlite';
   /** Explicit semantic search toggle; falls back to profile-derived (enhanced/experimental on, default off). */
   semanticEnabled?: boolean;
@@ -78,6 +78,7 @@ export const DOCUMENTED_INDEX_SERVER_FLAGS = [
   'INDEX_SERVER_AUTO_BACKUP',
   'INDEX_SERVER_AUTO_BACKUP_INTERVAL_MS',
   'INDEX_SERVER_AUTO_BACKUP_MAX_COUNT',
+  'INDEX_SERVER_AUTO_BACKUP_EMBEDDINGS_MAX_COUNT',
   'INDEX_SERVER_AUTO_BACKUP_ALLOW_IMPLICIT_DIR',
   'INDEX_SERVER_AUTO_EMBED_ON_IMPORT',
   'INDEX_SERVER_AUTO_SEED',
@@ -95,6 +96,7 @@ export const DOCUMENTED_INDEX_SERVER_FLAGS = [
   'INDEX_SERVER_CACHE_MODE',
   'INDEX_SERVER_CANONICAL_DISABLE',
   'INDEX_SERVER_DASHBOARD',
+  'INDEX_SERVER_DASHBOARD_ALLOWED_HOSTS',
   'INDEX_SERVER_DASHBOARD_GRAPH',
   'INDEX_SERVER_DASHBOARD_HOST',
   'INDEX_SERVER_DASHBOARD_PORT',
@@ -154,6 +156,8 @@ export const DOCUMENTED_INDEX_SERVER_FLAGS = [
   'INDEX_SERVER_LOG_FILE',
   'INDEX_SERVER_LOG_JSON',
   'INDEX_SERVER_LOG_LEVEL',
+  'INDEX_SERVER_LOG_MAX_BYTES',
+  'INDEX_SERVER_LOG_MAX_FILES',
   'INDEX_SERVER_LOG_MUTATION',
   'INDEX_SERVER_LOG_PROTOCOL',
   'INDEX_SERVER_LOG_SEARCH',
@@ -197,11 +201,20 @@ export const DOCUMENTED_INDEX_SERVER_FLAGS = [
   'INDEX_SERVER_REQUIRE_CATEGORY',
   'INDEX_SERVER_RESOURCE_CAPACITY',
   'INDEX_SERVER_RESOURCE_SAMPLE_INTERVAL_MS',
+  'INDEX_SERVER_REVISION_CLEANUP_INTERVAL_MS',
+  'INDEX_SERVER_REVISION_HARD_CAP_PER_ENTRY',
+  'INDEX_SERVER_REVISION_HISTORY_ENABLED',
+  'INDEX_SERVER_REVISION_MAX_PER_ENTRY',
+  'INDEX_SERVER_REVISION_RETENTION_DAYS',
   'INDEX_SERVER_SEED_VERBOSE',
+  'INDEX_SERVER_SEMANTIC_BODY_CHUNKS',
   'INDEX_SERVER_SEMANTIC_CACHE_DIR',
+  'INDEX_SERVER_SEMANTIC_CHUNK_OVERLAP',
+  'INDEX_SERVER_SEMANTIC_CHUNK_TOKENS',
   'INDEX_SERVER_SEMANTIC_DEVICE',
   'INDEX_SERVER_SEMANTIC_ENABLED',
   'INDEX_SERVER_SEMANTIC_LOCAL_ONLY',
+  'INDEX_SERVER_SEMANTIC_MAX_CHUNKS',
   'INDEX_SERVER_SEMANTIC_MODEL',
   'INDEX_SERVER_SEARCH_OMIT_ZERO_QUERY',
   'INDEX_SERVER_SESSION_BACKUP_INTEGRATION',
@@ -222,12 +235,15 @@ export const DOCUMENTED_INDEX_SERVER_FLAGS = [
   'INDEX_SERVER_STATE_DIR',
   'INDEX_SERVER_STATE_ROOT',
   'INDEX_SERVER_STORAGE_BACKEND',
+  'INDEX_SERVER_UPGRADE_WITHOUT_SNAPSHOT',
   'INDEX_SERVER_STRESS_DIAG',
   'INDEX_SERVER_STRESS_MODE',
   'INDEX_SERVER_STRICT_',
   'INDEX_SERVER_STRICT_CREATE',
   'INDEX_SERVER_STRICT_REMOVE',
   'INDEX_SERVER_TEST_MODE',
+  'INDEX_SERVER_TEST_REAL_STATE_ROOT',
+  'INDEX_SERVER_TEST_RUN',
   'INDEX_SERVER_TEST_STRICT_VISIBILITY',
   'INDEX_SERVER_TIMING_JSON',
   'INDEX_SERVER_TOOLCALL_APPEND_LOG',
@@ -260,6 +276,13 @@ export const DOCUMENTED_INDEX_SERVER_FLAGS = [
   'INDEX_SERVER_WARN_BUDGET',
   'INDEX_SERVER_WORKSPACE',
 ] as const;
+
+/**
+ * Still accepted in an existing config (validation passes and a setup re-run
+ * keeps the value), but never offered or written for a new install.
+ * INDEX_SERVER_SQLITE_WAL never had an effect: SQLite always runs in WAL mode.
+ */
+export const DEPRECATED_INDEX_SERVER_FLAGS: readonly string[] = ['INDEX_SERVER_SQLITE_WAL'];
 
 export function toForwardSlashes(value: string): string {
   return value.split(path.sep).join('/');
@@ -335,17 +358,39 @@ export function buildEnvCatalog(config: McpProfileConfig, paths: McpDataPaths): 
     { key: 'INDEX_SERVER_DASHBOARD_TLS_KEY', desc: 'Path to TLS private key file', active: config.tls, value: `${paths.certs}/server.key` },
     { key: 'INDEX_SERVER_DASHBOARD_TLS_CA', desc: 'Path to CA certificate', active: false, value: '' },
     { section: 'Semantic Search - embeddings' },
-    { key: 'INDEX_SERVER_SEMANTIC_ENABLED', desc: 'Enable semantic search', active: semanticEnabled, value: semanticEnabled ? '1' : '0' },
+    // An explicit "off" is written too: the 'enhanced' and 'experimental'
+    // runtime profiles default it on, so leaving it out did not disable it.
+    { key: 'INDEX_SERVER_SEMANTIC_ENABLED', desc: 'Enable semantic search', active: semanticEnabled || config.semanticEnabled !== undefined, value: semanticEnabled ? '1' : '0' },
     { key: 'INDEX_SERVER_SEMANTIC_MODEL', desc: 'HuggingFace model name', active: false, value: 'Xenova/all-MiniLM-L6-v2' },
     { key: 'INDEX_SERVER_SEMANTIC_DEVICE', desc: 'Compute device', active: false, value: 'cpu' },
     { key: 'INDEX_SERVER_SEMANTIC_CACHE_DIR', desc: 'Downloaded model cache directory', active: false, value: paths.modelCache },
     { key: 'INDEX_SERVER_EMBEDDING_PATH', desc: 'Cached embeddings file', active: false, value: paths.embeddings },
-    { key: 'INDEX_SERVER_SEMANTIC_LOCAL_ONLY', desc: 'Block remote model downloads', active: false, value: semanticEnabled ? '0' : '1' },
+    // Active when semantic search is on: with LOCAL_ONLY left at the runtime
+    // default (1) no model is downloaded and search silently falls back to
+    // keywords, whatever the profile (#872).
+    { key: 'INDEX_SERVER_SEMANTIC_LOCAL_ONLY', desc: 'Block remote model downloads', active: semanticEnabled, value: semanticEnabled ? '0' : '1' },
+    { section: 'Semantic body chunks - not yet active (#676)' },
+    { key: 'INDEX_SERVER_SEMANTIC_BODY_CHUNKS', desc: 'Embed entry bodies as token chunks and score max(summary, best chunk) (no effect until body chunks ship)', active: false, value: '0' },
+    { key: 'INDEX_SERVER_SEMANTIC_CHUNK_TOKENS', desc: 'Content tokens per body chunk (>= 16); changing it rebuilds every chunk', active: false, value: '254' },
+    { key: 'INDEX_SERVER_SEMANTIC_CHUNK_OVERLAP', desc: 'Tokens shared by consecutive chunks (< CHUNK_TOKENS); changing it rebuilds every chunk', active: false, value: '32' },
+    { key: 'INDEX_SERVER_SEMANTIC_MAX_CHUNKS', desc: 'Most chunks per entry (1-100); changing it rebuilds every chunk', active: false, value: '32' },
     { section: 'Storage Backend - JSON or SQLite' },
-    { key: 'INDEX_SERVER_STORAGE_BACKEND', desc: 'Storage engine', active: isSqlite, value: storageBackend },
-    { key: 'INDEX_SERVER_SQLITE_PATH', desc: 'SQLite database file path', active: false, value: paths.sqliteDb },
-    { key: 'INDEX_SERVER_SQLITE_WAL', desc: 'Enable SQLite WAL mode', active: false, value: '1' },
-    { key: 'INDEX_SERVER_SQLITE_MIGRATE_ON_START', desc: 'Auto-migrate JSON to SQLite', active: false, value: '1' },
+    // An explicit choice is always written, json included: a config generated
+    // for json must stay json if the runtime default changes (#872).
+    { key: 'INDEX_SERVER_STORAGE_BACKEND', desc: 'Storage engine', active: isSqlite || config.storageBackend !== undefined, value: storageBackend },
+    // ACTIVE on purpose (review S1): without it the database, and with it the
+    // revision history, lands under the per-user state root, outside the data
+    // folder the user chose, backs up and moves. The wizard, the uninstaller
+    // and existing-install detection all use this same <root>/data/index.db.
+    { key: 'INDEX_SERVER_SQLITE_PATH', desc: 'SQLite database file path', active: true, value: paths.sqliteDb },
+    { key: 'INDEX_SERVER_UPGRADE_WITHOUT_SNAPSHOT', desc: 'Upgrade an older catalog even when no pre-upgrade snapshot can be written (no way back to the older version). Off: such a catalog is not upgraded, and catalog calls get a retryable refusal naming the backups folder and the reason.', active: false, value: '0' },
+    { key: 'INDEX_SERVER_SQLITE_MIGRATE_ON_START', desc: 'Import INDEX_SERVER_DIR JSON files into an empty SQLite catalog once, on the first start; recorded as migrated_at in the DB, so it never re-imports. Use index_import after that.', active: false, value: '1' },
+    { section: 'Revision history (Epic #668)' },
+    { key: 'INDEX_SERVER_REVISION_HISTORY_ENABLED', desc: 'Capture prior content on content-changing writes (on by default; 0 stops capture and deletes nothing; editing does not erase history: retention prunes it, purge erases it from the live index, not from backups)', active: false, value: '1' },
+    { key: 'INDEX_SERVER_REVISION_MAX_PER_ENTRY', desc: 'Revisions per entry kept with no time limit', active: false, value: '50' },
+    { key: 'INDEX_SERVER_REVISION_RETENTION_DAYS', desc: 'Age after which revisions beyond the newest MAX_PER_ENTRY are pruned', active: false, value: '365' },
+    { key: 'INDEX_SERVER_REVISION_HARD_CAP_PER_ENTRY', desc: 'Per-entry revision ceiling (>= MAX_PER_ENTRY)', active: false, value: '1000' },
+    { key: 'INDEX_SERVER_REVISION_CLEANUP_INTERVAL_MS', desc: 'Retention pass interval in ms (60000 to 2^31-1, the Node timer limit)', active: false, value: '86400000' },
     { section: 'Logging and diagnostics' },
     { key: 'INDEX_SERVER_LOG_LEVEL', desc: 'Log level', active: true, value: config.logLevel },
     { key: 'INDEX_SERVER_LOG_FILE', desc: 'Enable file logging', active: isEnhanced, value: isEnhanced ? '1' : '0' },
@@ -357,6 +402,7 @@ export function buildEnvCatalog(config: McpProfileConfig, paths: McpDataPaths): 
     { key: 'INDEX_SERVER_AUTO_BACKUP', desc: 'Enable instruction backups', active: false, value: config.mutation ? '1' : '0' },
     { key: 'INDEX_SERVER_AUTO_BACKUP_INTERVAL_MS', desc: 'Backup interval in ms', active: false, value: '3600000' },
     { key: 'INDEX_SERVER_AUTO_BACKUP_MAX_COUNT', desc: 'Max instruction backups retained', active: false, value: '10' },
+    { key: 'INDEX_SERVER_AUTO_BACKUP_EMBEDDINGS_MAX_COUNT', desc: 'Auto-backups that keep their embeddings.db snapshot', active: false, value: '2' },
     { key: 'INDEX_SERVER_AUTO_BACKUP_ALLOW_IMPLICIT_DIR', desc: 'Allow auto-backup when INDEX_SERVER_DIR is unset', active: false, value: '0' },
     { key: 'INDEX_SERVER_BACKUP_BEFORE_BULK_DELETE', desc: 'Backup before bulk delete', active: false, value: '1' },
     { section: 'Features and flags' },
@@ -386,6 +432,7 @@ export function buildEnvCatalog(config: McpProfileConfig, paths: McpDataPaths): 
   ];
   const seen = new Set(entries.flatMap(entry => 'key' in entry ? [entry.key] : []));
   for (const flag of DOCUMENTED_INDEX_SERVER_FLAGS) {
+    if (DEPRECATED_INDEX_SERVER_FLAGS.includes(flag)) continue;
     if (!seen.has(flag)) entries.push({ key: flag, desc: 'Documented runtime configuration flag', active: false, value: '' });
   }
   return entries.map((entry): McpEnvCatalogEntry => {

@@ -18,7 +18,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { logWarn, logInfo } from './logger';
+import { log, logWarn, logInfo } from './logger';
 import { isTestEnvironment } from '../utils/envUtils.js';
 import { INSTALL_ROOT } from '../config/configUtils.js';
 import {
@@ -32,6 +32,7 @@ import {
   type ActivityEvent,
   type ActivityType,
   type CatalogSampleRow,
+  type CatalogSampleWindow,
 } from './storage/sqliteActivityStore.js';
 
 const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6h
@@ -170,8 +171,11 @@ function maybePrune(): void {
 /**
  * One-shot import of activity history from the pre-migration install-root
  * database. Runs at most once per process lifetime: if the legacy database
- * exists and STATE_ROOT differs from INSTALL_ROOT, its rows are imported
- * (skipping timestamps already present in the target).
+ * exists and STATE_ROOT differs from INSTALL_ROOT, its rows older than what
+ * the target already holds are imported (see SqliteActivityStore.importFrom:
+ * activity older than the oldest event, samples older than the oldest sample
+ * of the same catalog). What that leaves behind is reported by
+ * reportLegacyLeftBehind.
  */
 function maybeMigrateLegacy(): void {
   if (state.legacyMigrated || !store) return;
@@ -183,6 +187,7 @@ function maybeMigrateLegacy(): void {
   if (!fs.existsSync(legacyDb)) return;
 
   try {
+    const targetOldest = store.oldestActivityTs();
     const result = store.importFrom(legacyDb);
     if (result.activity > 0 || result.samples > 0) {
       logInfo('[activity] Migrated legacy activity history', {
@@ -192,12 +197,41 @@ function maybeMigrateLegacy(): void {
       });
       store.checkpoint();
     }
+    reportLegacyLeftBehind(store, legacyDb, currentDb, targetOldest);
   } catch (error) {
     logWarn('[activity] Legacy migration failed (non-fatal)', {
       source: legacyDb,
       error: error instanceof Error ? error.message : String(error),
     });
   }
+}
+
+/**
+ * Say whether a legacy database still holds history worth merging (#638).
+ *
+ * `importFrom` takes only events older than the target's oldest, so a legacy
+ * database whose history overlaps the target keeps the rest; that happens when
+ * two install roots wrote at once, e.g. dev runs from a source checkout beside
+ * a deployed server. Only events at or after both the target's oldest and the
+ * retention cutoff count: older ones were imported, or would be pruned by the
+ * next sweep if merged. Events the target already holds, by the merge script's
+ * key, do not count, so the notice stops once the import or the merge has
+ * taken them, even after the import moved the target's oldest event back.
+ */
+function reportLegacyLeftBehind(s: SqliteActivityStore, legacyDb: string, currentDb: string, targetOldest: number | null): void {
+  const retentionDays = activityRetentionDays();
+  const since = Math.max(targetOldest ?? Number.MAX_SAFE_INTEGER, Date.now() - retentionDays * 24 * 60 * 60 * 1000);
+  const left = s.countActivityMissingFrom(legacyDb, since);
+  if (left === 0) {
+    logInfo('[activity] Legacy activity.db has no activity left to recover; it can be deleted', { source: legacyDb });
+    return;
+  }
+  log('WARN', `[activity] ${left} legacy activity events in ${legacyDb} are not in ${currentDb} and were not imported automatically. ` +
+    'Only events older than the current database\'s oldest are imported automatically. ' +
+    'To keep the rest, stop the server and run scripts/deploy/merge-activity-dbs.mjs from an index-server source checkout: ' +
+    `node scripts/deploy/merge-activity-dbs.mjs --target "${currentDb}" "${legacyDb}" ` +
+    `(add --dry-run for the exact count; re-running adds nothing). Merged events older than ${retentionDays} days are pruned by the next sweep. ` +
+    'Do not copy the legacy file over the current one: that replaces the newer history.');
 }
 
 /**
@@ -230,6 +264,31 @@ export function recordActivity(
   }
 }
 
+/**
+ * Record one event of `type` per id in a single transaction, then prune once.
+ * Never throws. Bulk callers use this instead of a `recordActivity` loop, which
+ * commits once per id (#776).
+ */
+export function recordActivities(
+  type: ActivityType,
+  ids: ReadonlyArray<string | null>,
+  extra?: { correlationId?: string | null },
+): void {
+  if (!ids.length) return;
+  const s = getStore();
+  if (!s) return;
+  const ts = Date.now();
+  const instance = getInstanceId();
+  const correlationId = extra?.correlationId ?? null;
+  try {
+    s.recordActivities(ids.map(id => ({ ts, type, instructionId: id, signal: null, prevSignal: null, instance, correlationId })));
+    maybePrune();
+  } catch (error) {
+    state.writeFailures += 1;
+    markFailure(error, 'write');
+  }
+}
+
 /** Persist one catalog stock sample. Never throws. */
 export function recordCatalogSample(sample: CatalogSampleRow): void {
   const s = getStore();
@@ -243,7 +302,7 @@ export function recordCatalogSample(sample: CatalogSampleRow): void {
 }
 
 /** Read catalog samples for charting. Returns [] when unavailable. */
-export function getCatalogSamples(opts: { since?: number; until?: number; limit?: number } = {}): CatalogSampleRow[] {
+export function getCatalogSamples(opts: { since?: number; until?: number; limit?: number; catalog?: string } = {}): CatalogSampleRow[] {
   const s = getStore();
   if (!s) return [];
   try {
@@ -251,6 +310,24 @@ export function getCatalogSamples(opts: { since?: number; until?: number; limit?
   } catch (error) {
     markFailure(error, 'read');
     return [];
+  }
+}
+
+/**
+ * Catalog samples spanning a whole window, downsampled to `maxPoints`.
+ *
+ * Returns null — not an empty window — when the store is unavailable or the
+ * read fails, so a caller can tell "nothing was observed in this range" apart
+ * from "the history could not be read".
+ */
+export function getCatalogSampleWindow(opts: { since?: number; until?: number; maxPoints: number; catalog?: string }): CatalogSampleWindow | null {
+  const s = getStore();
+  if (!s) return null;
+  try {
+    return s.getSampleWindow(opts);
+  } catch (error) {
+    markFailure(error, 'read');
+    return null;
   }
 }
 
@@ -303,6 +380,10 @@ export function listActivity(opts: { since?: number; until?: number; type?: Acti
  *   - `add` with `created:false` is an overwrite, i.e. a modification
  *   - `add` with `skipped:true` changed nothing at all
  *   - `patch` with `changed:false` is a no-op or a rejected precondition
+ *   - `promote_from_repo` carries `action:'add'|'update'` per written entry
+ *
+ * `import` is aggregate (its ids include skipped and rejected entries), so it
+ * maps to null here; `recordActivityFromAudit` reads its per-id outcome lists.
  */
 export function activityTypeFromAudit(
   action: string,
@@ -317,6 +398,8 @@ export function activityTypeFromAudit(
     }
     case 'patch':
       return meta?.changed === true ? 'modified' : null;
+    case 'promote_from_repo':
+      return meta?.action === 'add' ? 'added' : meta?.action === 'update' ? 'modified' : null;
     case 'archive_edit':
       return 'modified';
     case 'archive':
@@ -341,12 +424,20 @@ export function recordActivityFromAudit(
   meta: Record<string, unknown> | undefined,
   correlationId?: string,
 ): void {
+  // #773: a bulk import writes some ids, overwrites others and skips or rejects
+  // the rest, so its outcome is per id: `addedIds` / `modifiedIds` list only
+  // entries that were written and verified after reload.
+  if (action === 'import') {
+    for (const [type, key] of [['added', 'addedIds'], ['modified', 'modifiedIds']] as const) {
+      const list = meta?.[key];
+      if (!Array.isArray(list)) continue;
+      recordActivities(type, list.filter((id): id is string => typeof id === 'string'), { correlationId });
+    }
+    return;
+  }
   const type = activityTypeFromAudit(action, meta);
   if (!type) return;
-  const targets = ids && ids.length ? ids : [null];
-  for (const id of targets) {
-    recordActivity(type, id, { correlationId: correlationId ?? null });
-  }
+  recordActivities(type, ids && ids.length ? ids : [null], { correlationId });
 }
 
 export interface ActivityLogHealth {
@@ -406,4 +497,4 @@ export function setActivityStore(next: SqliteActivityStore | null): void {
   store = next;
 }
 
-export type { ActivityEvent, ActivityType, CatalogSampleRow };
+export type { ActivityEvent, ActivityType, CatalogSampleRow, CatalogSampleWindow };

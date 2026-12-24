@@ -61,4 +61,4 @@ Prefer INDEX_SERVER_HOOK_CONTEXT when a hook consumes multiple identifiers or mu
 5. Test the command directly under the same account and environment as Index Server.
 6. In blocking mode, confirm the command finishes within the configured timeout.
 
-See the [Configuration panel documentation](/api/docs/config) for dashboard configuration behavior and authorization requirements.
+See the [Configuration panel documentation](config.md) for dashboard configuration behavior and authorization requirements.

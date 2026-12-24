@@ -178,7 +178,7 @@
 - **promotionMap**: `.specify/config/promotion-map.json`
 - **constitutionSyncScript**: `scripts/build/sync-constitution.ps1`
 - **architecture**: `docs/architecture.md`
-- **prd**: `docs/project_prd.md`
+- **prd**: `specs/internal/project_prd.md`
 - **contributing**: `CONTRIBUTING.md`
 - **tools**: `docs/tools.md`
 - **changelog**: `CHANGELOG.md`

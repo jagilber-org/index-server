@@ -1,6 +1,6 @@
 # ARCHITECTURE
 
-Updated for 1.24.0 (adds: `IEmbeddingStore` abstraction with sqlite-vec KNN backend, device probe fallback chain, model readiness checks, structured logging enforcement across 27 server-side files). Previous: 1.12.0 (pluggable storage abstraction layer with SQLite backend [experimental], FTS5 full-text search, bidirectional JSON↔SQLite migration engine, SQLite message & usage stores).
+How Index Server 1.50.0 is built: components, data flow, hashing, write safety, storage, revision history and the dashboard security model.
 
 ## High-Level Components
 
@@ -82,7 +82,7 @@ graph LR
 
 | Component | Responsibility | Notes |
 |-----------|----------------|-------|
-| Instruction Files | Author-managed JSON entries | Enriched placeholders persisted lazily (owner, review dates, schemaVersion) |
+| Catalog | Instruction entries in a SQLite database or one JSON file per entry ([Storage Abstraction Layer](#storage-abstraction-layer)) | Enriched placeholders persisted lazily (owner, review dates, schemaVersion) |
 | IndexLoader | Read + schema validate + minimal defaults | Computes index hash (id:sourceHash) |
 | Classification | Normalize (trim, dedupe, scope derivation), risk, priority tier | Derives semantic summary + review cadence |
 | Migration | Ensure `schemaVersion` matches current constant | Rewrites file if version upgraded |
@@ -91,22 +91,24 @@ graph LR
 | Tool Registry | Central schemas + stable flags + dynamic listing (`meta_tools`) | Exposes machine-consumable tool metadata |
 | Tool Handlers | JSON-RPC implementation (instructions/*, feedback/*, governanceHash, usage, integrity, gates, metrics) | Write tools are enabled by default and can be forced read-only with INDEX_SERVER_MUTATION=0 |
 | MCP SDK Transport | Standard MCP over stdio | Emits `server/ready`, handles capabilities |
-| Usage Tracking | usage_track increments with firstSeenTs + debounced persistence | Optional gating via INDEX_SERVER_FEATURES='usage' |
+| Usage Tracking | usage_track increments with firstSeenTs + debounced persistence | On by default; `INDEX_SERVER_USAGE_ENABLED=0` turns it off |
 | Feedback / Emit System | `feedback_submit` MCP tool + dashboard feedback CRUD | Persistent JSON store + feedback audit & security logging |
 | Lifecycle Hooks | Post-commit operator automation dispatched from `logAudit` | Optional create/update/remove/change commands; command data is delivered through env/stdin, never shell interpolation |
 | Metrics Snapshot | Aggregate per-method counts + feature counters | Lightweight in-memory aggregation |
 | Integrity Verify | Recompute vs stored sourceHash | Detects tampering or stale placeholders |
 | Gates Evaluate | Evaluate gating rules from `instructions/gates.json` | Summarizes pass/fail severities |
-| Dashboard | Optional visualization, admin REST API & /tools.json | Enabled via CLI flags. **Not read-only**: 56 `POST`/`PUT`/`PATCH`/`DELETE` handlers across 12 route modules under `src/dashboard/server/routes/`, including instruction CRUD, archive edit, messaging and SQLite operations. 35 of the 56 carry an inline `dashboardAdminAuth`; the authentication posture of the remainder is being reviewed under #605 and is deliberately not characterised here. |
-| Leader Election | [EXPERIMENTAL] Port-based leader election for multi-instance deployments | See `docs/multi-instance-design.md` |
+| Dashboard | Optional visualization, admin REST API & /tools.json | Enabled via CLI flags. **Not read-only**: 53 `POST`/`PUT`/`PATCH`/`DELETE` handlers across 11 route modules under `src/dashboard/server/routes/`, including instruction CRUD, archive edit, messaging and SQLite operations. 52 require `dashboardAdminAuth` (36 inline, 16 router-level) and 1 has no auth check. See [Dashboard HTTP Authentication](#dashboard-http-authentication) for the measured breakdown, what "auth" means with and without an admin key, and where the request-origin guard does and does not apply. |
+| Leader Election | [EXPERIMENTAL] Port-based leader election for multi-instance deployments | See [multi_instance_design.md](multi_instance_design.md) |
 | ThinClient | [EXPERIMENTAL] Stdio-to-HTTP bridge forwarding JSON-RPC to leader | Follower mode entry point |
 | Optimizer | Hotset selection / ranking | Implemented: `usage_hotset` is a registered extended-tier tool returning the most-used entries |
+| Revision History | Keeps the content a write replaces, with retention, restore and purge | See [Revision History](#revision-history) |
+| Activity Database | Activity events and catalog-size samples for the dashboard charts | See [Activity Database](#activity-database) |
 
 ## Data Flow Summary
 
-1. Loader enumerates `instructions/*.json`, applies Ajv validation (draft-07) and minimal bootstrap defaults.
+1. The loader reads every entry (JSON backend: `instructions/*.json`; SQLite: the `instructions` table), applies Ajv validation (draft-07) and minimal bootstrap defaults.
 2. Classification normalizes + derives governance fields (version/status/owner/priorityTier/review dates/semantic summary) & risk score.
-3. Migration hook updates schemaVersion if older (current schemaVersion: 8 per instruction.schema.json).
+3. Migration hook updates schemaVersion if older (current schemaVersion: 10, `src/versioning/schemaVersion.ts`; see [Schema Versions](#schema-versions)).
 4. index hash (id:sourceHash) and governance hash (projection set) computed.
 5. Entries cached (map + sorted list); enrichment persistence pass rewrites placeholders once.
 6. Tools served: diff / list / governanceHash / integrity / gates / prompt review / usage / metrics.
@@ -124,8 +126,8 @@ operation-specific command plus the change command when configured.
 `onChange` is **not** a catch-all for every committed mutation. Only four audit
 actions — `add`, `remove`, `import`, `promote_from_repo` — classify to a
 lifecycle operation; `archive`, `restore`, `archive_edit`, `purge`, `groom`,
-`governanceUpdate`, `patch`, `normalize`, `enrich` and `repair` dispatch nothing
-at all. Full table in [lifecycle-hooks.md](lifecycle-hooks.md).
+`governanceUpdate`, `patch`, `normalize`, `enrich`, `repair`, `restore_revision` and
+`prune_revisions` dispatch nothing at all. Full table in [lifecycle_hooks.md](lifecycle_hooks.md).
 
 ```mermaid
 ---
@@ -170,7 +172,7 @@ Design invariants:
   presence but never command text. Authenticated operators can submit write-only
   replacements or clear a command, and no read or write response echoes it.
 
-See [Lifecycle Hooks](lifecycle-hooks.md) for event mapping, configuration,
+See [Lifecycle Hooks](lifecycle_hooks.md) for event mapping, configuration,
 security boundaries, delivery semantics, dashboard behavior, and
 troubleshooting.
 
@@ -178,7 +180,7 @@ troubleshooting.
 
 Two distinct checks guard an instruction write (`src/services/indexContext.ts`,
 `writeEntry` and `writeEntryAsync`). They have **different strengths**, and the
-difference matters to callers (#591 — neither was documented anywhere).
+difference matters to callers (neither was documented anywhere).
 
 | Check | When | On failure |
 |---|---|---|
@@ -249,12 +251,16 @@ Future: extend to include governance-only delta classification and optional stre
 
 ## Prompt Governance
 
-`prompt_review` consumes versioned `docs/prompt_criteria.json` patterns:
+`prompt_review` reads its patterns from `docs/PROMPT-CRITERIA.json`, looked up in the working
+directory and then relative to the installed package:
 
 - Pattern rules (regex) produce issues on match (policy violations).
 - MustContain rules produce issues on absence (missing required guidance).
 
-Results summarize counts, highest severity enabling fast gating flows.
+Results summarize counts, highest severity enabling fast gating flows. When no criteria file is
+found, the server logs `[promptReviewService] WARN: Could not locate PROMPT-CRITERIA.json ...`
+once and `prompt_review` reports no issues for any prompt.
+
 
 ## Error Handling Philosophy
 
@@ -266,10 +272,54 @@ Results summarize counts, highest severity enabling fast gating flows.
 ## Security & Governance
 
 - Mutations are enabled by default; use `INDEX_SERVER_MUTATION=0` when you need an explicit read-only runtime.
-- Feature gating via `INDEX_SERVER_FEATURES` (e.g. usage) guarded by `feature_status` introspection.
+- Feature counters via `INDEX_SERVER_FEATURES`, reported by `feature_status`. Usage tracking has its own switch, `INDEX_SERVER_USAGE_ENABLED` (on by default).
 - Governance projection enables reproducible policy diffing; hash reproducibility flag `GOV_HASH_TRAILING_NEWLINE` optional.
 - Prompt review and search regexes are screened to avoid catastrophic patterns; search also caps explicit regex patterns at 200 characters.
 - Integrity verification & diff support tamper detection.
+
+### Dashboard HTTP Authentication
+
+Measured at `main` 2d8e944. Line references are to that commit. To re-measure:
+
+```bash
+# Mutating handlers per route module (53 total, 11 modules)
+grep -rcE "router\.(post|put|patch|delete)\(" src/dashboard/server/routes/ | grep -v ':0$'
+# Of those, handlers that name dashboardAdminAuth inline (36)
+grep -rhE "router\.(post|put|patch|delete)\(" src/dashboard/server/routes/ | grep -c dashboardAdminAuth
+# Router-level auth (admin.routes.ts:34, synthetic.routes.ts:16)
+grep -rnE "router\.use\(" src/dashboard/server/routes/
+```
+
+The `router\.` anchor matters. A looser `\.delete\(` pattern also counts four `Map.delete()` calls in `api.instructions.routes.ts:280-293`, which are not handlers.
+
+| Coverage | Handlers | Modules |
+|----------|---------:|---------|
+| Inline `dashboardAdminAuth` | 36 | `admin.feedback` 4, `alerts` 2, `embeddings` 2, `instructions` 7, `knowledge` 1, `messaging` 6, `sqlite` 13, `tools` 1 |
+| Router-level `dashboardAdminAuth` | 16 | `admin` 15 (`router.use` at `admin.routes.ts:34`), `synthetic` 1 (`synthetic.routes.ts:16`) |
+| None | 1 | `POST /api/system/reveal-path` (`status.routes.ts:225`) |
+
+**What `dashboardAdminAuth` checks** (`routes/adminAuth.ts:21-42`):
+
+- **No `INDEX_SERVER_ADMIN_API_KEY` (the default):** the request passes if its socket address is loopback, and is refused with 403 otherwise (`adminAuth.ts:23-30`). A browser on the same machine also connects from a loopback socket, so this check alone cannot tell the dashboard UI from a hostile page. The request-origin guard (below) is what draws that line.
+- **Key set:** `Authorization: Bearer <key>` is required (constant-time compare), and anything else gets 401 (`adminAuth.ts:33-41`).
+
+**Router-level reach.** `router.use(dashboardAdminAuth)` at `admin.routes.ts:34` has no path prefix, and the admin router is mounted at the root of the `/api` router (`ApiRoutes.ts:194`). The check therefore runs for every `/api` request that reaches the admin router. That includes every route in the modules mounted after it (`ApiRoutes.ts:195-221`), GETs included. Modules mounted ahead of it (`status` at `ApiRoutes.ts:192`, `metrics` at `:193`) are outside its reach. Measured with an admin key set, using a throwaway probe against the real `createApiRoutes()`:
+
+| Request (no `Authorization`) | Status |
+|------------------------------|-------:|
+| `GET /api/status` | 200 |
+| `GET /api/instructions` | 401 (200 with the bearer key) |
+| `GET /api/graph/mermaid` | 401 |
+| `POST /api/system/reveal-path` `{"key":"bogus"}` | 400, so the handler ran |
+
+**The unauthenticated handler.** `POST /api/system/reveal-path` opens a folder in the OS file manager on the server host. It accepts only the keys `instructions`, `sqlite` and `backups`, and it resolves the actual path from runtime config (`status.routes.ts:230-235`), so the client never supplies a path. Its comment says it is "loopback-only by virtue of the dashboard binding to 127.0.0.1" (`status.routes.ts:223`). That holds only while the dashboard is bound to loopback. Any client that passes the request-origin guard can call it.
+
+**Request-origin guard.** `createRequestOriginGuard()` is the first middleware on the dashboard app (`DashboardServer.ts:192`), and the same check runs on the WebSocket upgrade (`WebSocketManager.ts:152`). It applies two checks, in order:
+
+1. **Every method:** the `Host` hostname must be a loopback name, an IP literal, the bind host, or a name listed in `INDEX_SERVER_DASHBOARD_ALLOWED_HOSTS` (`requestOriginGuard.ts:95-104`). This refuses DNS-rebound hostnames.
+2. **State-changing methods:** the request needs a same-origin `Origin` (`null` is refused) or a same-origin `Referer`. If it sends neither, it needs the `x-index-server` header or an `Authorization` header (`requestOriginGuard.ts:149-175`; header name at `:43`). This refuses cross-site requests (CSRF).
+
+**Leader transport.** In `INDEX_SERVER_MODE=leader` or `auto` (EXPERIMENTAL, off by default), the leader serves `POST /mcp/rpc` from its own express app. That app mounts the same request-origin guard ahead of its routes (`src/server/multiInstanceStartup.ts:27-29`), then `mcpTransportAuth`, which admits a loopback socket when no admin key is set and requires the bearer key when one is. In the default `standalone` mode that listener is never started: `createMcpTransportRoutes(` has one call site, `multiInstanceStartup.ts:29`.
 
 ### Path Traversal Defense
 
@@ -288,7 +338,7 @@ The `ensureLoadedMiddleware` (mounted in `ApiRoutes.ts`) calls `ensureLoaded()` 
 ## Observability
 
 - `metrics_snapshot` returns per-method counts, feature counters, env feature list.
-- Optional verbose/mutation logging to stderr (INDEX_SERVER_VERBOSE_LOGGING / INDEX_SERVER_LOG_MUTATION).
+- Optional verbose logging to stderr (`INDEX_SERVER_VERBOSE_LOGGING`).
 - Structured tracing (1.1.2+): each line `[trace:category[:sub]] { json }` persisted to rotating JSONL (env controlled categories via `INDEX_SERVER_TRACE_CATEGORIES`).
 - Future: latency buckets & richer trace event taxonomy.
 
@@ -305,18 +355,43 @@ The `ensureLoadedMiddleware` (mounted in `ApiRoutes.ts`) calls `ensureLoaded()` 
 - `INDEX_SERVER_ALWAYS_RELOAD=1` disables caching (test/debug determinism).
 - Enrichment persistence rewrites placeholder fields once; subsequent loads stable.
 
-## Feature & Mutation Gating
+## Write Confirmation and Read-Only Mode
+
+Three gates decide whether a write may run. They are checked before any handler touches the
+catalog, and a refused write writes nothing.
+
+| Gate | Trigger | Result through `index_dispatch` |
+|------|---------|--------------------------------|
+| Read-only runtime | `INDEX_SERVER_MUTATION=0` | `{ "error": "mutation_blocked", "reason": "mutation_disabled" }`; a direct write tool fails with `-32601`; every non-GET dashboard `/api` route returns `403 mutation_disabled` |
+| Reference mode | `INDEX_SERVER_REFERENCE_MODE=1` | `reason: "reference_mode_read_only"` |
+| First-write confirmation | The catalog holds only the bootstrap seed entries and writes have not been confirmed | `reason: "bootstrap_confirmation_required"`; confirmed once with `index_dispatch` `bootstrapRequest`, then `bootstrapConfirm` with the token (the extended `bootstrap` tool does the same). The token is returned to the agent, so this is a prompt for the agent to ask its user, not a lock |
+
+First-write confirmation ends by itself once the catalog holds any non-seed entry
+(`src/services/bootstrapGating.ts`, `shouldRequireConfirmation`).
+
+Reference mode and first-write confirmation apply to the 17 tools in `CATALOG_WRITE_TOOLS`
+(`src/services/mutationGate.ts`) on every route: stdio, `POST /mcp/rpc`, the dashboard tool
+bridge and `index_dispatch`. Usage tracking, feedback and messaging are not catalog writes and
+stay available in reference mode; `INDEX_SERVER_MUTATION=0` refuses them too.
+
+Under `INDEX_SERVER_MUTATION=0` the server also skips its own background writes: no schema
+migration, no auto-backup, no revision retention pass, no saved usage counters or embeddings.
+Logs, the audit log and the metrics directory are still written.
 
 | Env Var | Purpose |
 |---------|---------|
-| INDEX_SERVER_MUTATION | Optional read-only override for mutation tools (`0` disables direct writes) |
-| INDEX_SERVER_FEATURES=usage | Activate usage tracking feature counters & persistence |
-| INDEX_SERVER_VERBOSE_LOGGING / INDEX_SERVER_LOG_MUTATION | Diagnostic logging scopes |
+| INDEX_SERVER_MUTATION | `0` makes the runtime read-only |
+| INDEX_SERVER_REFERENCE_MODE | `1` serves a read-only reference catalog |
+| INDEX_SERVER_USAGE_ENABLED | Usage tracking (default on) |
+| INDEX_SERVER_FEATURES | Extra feature counters (`window,hotness,drift,risk`) |
+| INDEX_SERVER_VERBOSE_LOGGING | Verbose diagnostic logging |
 | GOV_HASH_TRAILING_NEWLINE=1 | Optional governance hash newline sentinel |
+
 
 ## Usage Persistence Flow
 
-1. usage_track resolves a usage *kind* (retrieved vs applied) from the action/signal, sets firstSeenTs if absent, updates lastUsedAt, and increments the matching sub-counter (`retrievedCount` or `appliedCount`). `usageCount` is the derived total `retrievedCount + appliedCount`. It was deprecated in #418 and marked "kept one minor version"; that window closed many minors ago and it is still emitted, so treat it as **deprecated but indefinitely retained** rather than about to be removed. Removing it is a breaking change for any consumer reading the field and needs its own issue, not a quiet drop. Signal-only calls (e.g. `signal:'helpful'`) record the signal without incrementing either counter.
+1. usage_track resolves a usage *kind* (retrieved vs applied) from the action/signal, sets firstSeenTs if absent, updates lastUsedAt, and increments the matching sub-counter (`retrievedCount` or `appliedCount`). `usageCount` is the derived total `retrievedCount + appliedCount`. It was deprecated earlier and marked "kept one minor version"; that window closed many minors ago and it is still emitted, so treat it as **deprecated but indefinitely retained** rather than about to be removed. Removing it is a breaking change for any consumer reading the field and needs its own issue, not a quiet drop. Signal-only calls (e.g. `signal:'helpful'`) record the signal without incrementing either counter.
+   Impressions are a third, separate counter (`impressionCount`, column `usage.impression_count`): the search/query auto-track records them, and they move nothing else (not `usageCount`, `lastUsedAt`, `lastAction` or a signal). They are kept in the usage records only, never on the instruction entry. The column is added to an existing `usage` table on a read-write open; pre-existing rows keep their counters and read `impression_count` NULL, because their `retrievedCount` already mixes impressions with retrievals (legacy) and cannot be split. A read-only open does not add the column and reads a table from before 1.50.0 as before.
 2. First usage forces immediate flush to `data/usage-snapshot.json`.
 3. Subsequent usages debounced (500ms) unless process exits (beforeExit/SIGINT/SIGTERM flush).
 4. On startup, snapshot merged into in-memory entries.
@@ -325,7 +400,7 @@ The `ensureLoadedMiddleware` (mounted in `ApiRoutes.ts`) calls `ensureLoaded()` 
 
 - Governance projection & `index_governanceHash` enable metadata-only drift detection.
 - Schema version constant centralizes on-disk version; migration hook rewrites outdated files.
-- MIGRATION guide details reproducibility & verification steps.
+- [migration.md](migration.md) covers upgrading, rollback and verification.
 
 ## Storage Abstraction Layer
 
@@ -377,9 +452,9 @@ All storage backends implement `IInstructionStore` (`src/services/storage/types.
 | `computeHash(): string` | Deterministic SHA-256 over governance projections |
 | `count(): number` | Total entry count |
 
-### JsonFileStore (Default)
+### JsonFileStore
 
-File-per-instruction backend (`src/services/storage/jsonFileStore.ts`). Each instruction is stored as `{id}.json` in the configured directory (default `./instructions`).
+File-per-instruction backend (`src/services/storage/jsonFileStore.ts`). Each instruction is stored as `{id}.json` in the catalog directory (`INDEX_SERVER_DIR`; unset, an existing `<cwd>/instructions` with entries, else `<STATE_ROOT>/instructions`). Existing JSON catalogs stay on this backend unless the variable says otherwise.
 
 - **Atomic writes**: Temp-file + rename pattern prevents partial writes
 - **In-memory cache**: `Map<string, InstructionEntry>` populated on first `load()`
@@ -387,9 +462,9 @@ File-per-instruction backend (`src/services/storage/jsonFileStore.ts`). Each ins
 - **Deduplication**: Last-write-wins on duplicate IDs across files
 - **UTF-8 BOM handling**: Gracefully strips BOM when parsing
 
-### SqliteStore (Experimental)
+### SqliteStore
 
-Single-file SQLite backend (`src/services/storage/sqliteStore.ts`). Requires Node.js ≥ 22.5.0 (uses built-in `node:sqlite` `DatabaseSync` API).
+Single-file SQLite backend (`src/services/storage/sqliteStore.ts`). Stable, and the default for new catalogs since 1.50.0. Uses the built-in `node:sqlite` `DatabaseSync` API, present in every Node version in the package `engines` range. Each catalog has its own database by default (`<STATE_ROOT>/data/catalogs/default/index.db` for the state-root catalog, `data/catalogs/<hash>/index.db` for others; `data/index.db` is the shared pre-1.50 database); the store factory creates its folder on the first writable open.
 
 - **WAL mode**: Write-Ahead Logging for concurrent read performance (`PRAGMA journal_mode=WAL`)
 - **Pragmas**: `busy_timeout=5000`, `synchronous=NORMAL`, `foreign_keys=ON`
@@ -432,12 +507,12 @@ Bidirectional migration between backends (`src/services/storage/migrationEngine.
 | Function | Direction | Purpose |
 |----------|-----------|---------|
 | `migrateJsonToSqlite(jsonDir, dbPath, opts?)` | JSON → SQLite | Import file-per-instruction into SQLite database |
-| `migrateSqliteToJson(dbPath, jsonDir, opts?)` | SQLite → JSON | Export SQLite entries back to individual JSON files |
+| `migrateSqliteToJson(dbPath, jsonDir, opts?)` | SQLite → JSON | Export active and archived entries, history and usage to JSON files. Archived entries go straight to `.archive/`. Refuses a target that holds ids the export does not contain (governance seed files excepted); never deletes. A usage-table read failure is an `errors` row with id `(usage)`. Shipped as `index-server --storage-export-json <dir>` (`src/server/storageCli.ts`). |
 
 - **Idempotent**: Uses `INSERT OR REPLACE`; safe to re-run
 - **Progress callback**: Optional `onProgress(current, total)` for UI feedback
 - **Error collection**: Returns per-entry error details without aborting the batch
-- **Auto-migrate**: When `INDEX_SERVER_SQLITE_MIGRATE_ON_START=1` (default), JSON instructions are automatically imported into the SQLite database on startup if the backend is set to `sqlite`
+- **Auto-migrate**: When `INDEX_SERVER_SQLITE_MIGRATE_ON_START=1` (default) and the backend is `sqlite`, JSON instructions are imported into an empty database once, on the first start, and `migrated_at` is recorded so they are never re-imported
 
 ### Factory Pattern
 
@@ -450,8 +525,12 @@ createEmbeddingStore(backend?, embeddingPath?) → IEmbeddingStore
 
 Resolution priority:
 1. Function parameter (programmatic override)
-2. `INDEX_SERVER_STORAGE_BACKEND` environment variable
-3. Default: `json`
+2. `config.storage.backend`, which is:
+   1. `INDEX_SERVER_STORAGE_BACKEND` when set (never recorded);
+   2. else this catalog's record in `<STATE_ROOT>/data/storage-backend/catalog-<hash>.json`;
+   3. else decided from where the user's entries are (seed files never count): this catalog's own database, then the catalog folder, then the shared pre-1.50 `data/index.db`; nothing anywhere is a new `sqlite` catalog. A record whose place holds nothing while the other place holds entries yields to the entries, with a warning.
+
+   `src/config/storageBackendChoice.ts` reads only, memoized per process; `src/server/storageBackendStartup.ts` writes the record (backend and database) once at startup, before seeding, atomically and exclusively (a later process adopts the first record verbatim), and logs one `[storage] backend=…` line. `health_check.storage`, `/api/status` and the dashboard header report the same `backend`, `source`, `reason`, `sqlitePath` and any `warning`. Every consumer (store, dashboard, backup, revisions, groom, search) reads `getRuntimeConfig().storage.backend`, so they cannot disagree.
 
 ### Embedding Store Abstraction
 
@@ -526,7 +605,7 @@ sqlite-vec backed embedding storage (`src/services/storage/sqliteEmbeddingStore.
 | Feature | JsonFileStore | SqliteStore |
 |---------|---------------|-------------|
 | Storage format | Individual `.json` files | Single `.db` file (+ WAL/SHM) |
-| Node.js requirement | ≥ 20 | ≥ 22.5.0 (`node:sqlite`) |
+| Node.js requirement | 22.22.2+, 24.15.0+ or 26+ (package `engines`) | ≥ 22.5.0 (`node:sqlite`) |
 | Full-text search | In-memory keyword scan | FTS5 with BM25 ranking |
 | Write atomicity | Temp-file rename | SQLite transactions |
 | Concurrency | File-level locking | WAL mode (readers don't block writers) |
@@ -539,11 +618,12 @@ sqlite-vec backed embedding storage (`src/services/storage/sqliteEmbeddingStore.
 - Tools: `docs/tools.md`
 - Migration & Verification: `docs/migration.md`
 - Versioning Policy: `docs/versioning.md`
-- Prompt Criteria: `docs/prompt_criteria.json`
+- Prompt Criteria: `docs/PROMPT-CRITERIA.json`
+- Revision History operations: `docs/revision_history.md`
 - Multi-Instance Design: `docs/multi_instance_design.md`
 - Change Log: `CHANGELOG.md`
 
-## Archive Lifecycle (spec 006-archive-lifecycle)
+## Archive Lifecycle
 
 Instruction records have a first-class **archive lifecycle** that decouples
 *"retire from the active surface"* from *"permanent deletion"*. Retirement
@@ -553,8 +633,6 @@ context with a reversible `restore` path. Permanent deletion is reserved for
 the explicit `purge` semantics and is gated by the existing bulk-delete
 safeguards.
 
-See `specs/006-archive-lifecycle/spec.md` for the full requirements set; this
-section summarizes the architecture-relevant points.
 
 ### Lifecycle State Machine
 
@@ -612,14 +690,16 @@ backup window).
 `IndexContext` exposes `archiveEntry`, `restoreEntry`, `purgeEntry`,
 `getArchivedEntry`, `listArchivedEntries`, and
 `computeActiveAndArchiveHashes` as the canonical accessors for handlers.
-Each mutating accessor fires registered embedding-store hooks so vectors
-stay coherent with the active surface:
+None of them notifies the embedding store; vectors stay coherent with
+the active surface by construction:
 
-- `archive(id)` → embedding `evict(id)` (drop the vector; archived id must
-  not surface in semantic search).
-- `purge(id)`   → embedding `evict(id)` (entry is irrecoverable).
-- `restore(id)` → embedding `markStale(id)` (vector retained but flagged
-  for refresh on next access — keeps restore cheap).
+- Semantic search scores only active entries, so an archived or purged id
+  never surfaces even while its vector is still on disk.
+- The next `getInstructionEmbeddings` pass prunes vectors for ids that left
+  the active set and rewrites the store, so it cannot grow past the active set.
+- Each vector is keyed on `sha256(derivationVersion + embedded text)`, so a
+  restored or metadata-patched entry is re-embedded exactly when its
+  title/semanticSummary changed, and never otherwise.
 
 ### Active vs Archive Query Surface
 
@@ -657,7 +737,7 @@ The instruction record schema introduces the new archive metadata fields
 older records are accepted as-is — and the writer promotes records to v7 on
 the next write (no big-bang migration; promotion is opportunistic).
 
-## Structured Links (spec 511, schema v7 → v8)
+## Structured Links (schema v7 → v8)
 
 Schema v8 adds an optional `links` array to instruction entries, enabling
 machine-readable cross-references between instructions. Each link has a
@@ -689,6 +769,80 @@ emitted (with `inverse: true` metadata).
 
 `index_groom` auto-cleans dangling links whose targets no longer exist in the
 active index.
+
+## Schema Versions
+
+| What | Version in 1.50.0 | Defined in |
+|------|-------------------|------------|
+| Instruction record (`schemaVersion` on each entry) | `10` (adds `contentRevision`) | `src/versioning/schemaVersion.ts`, `schemas/instruction.schema.json` (accepts 6 to 10) |
+| SQLite catalog database (`index.db`) | `5` (1.42.4 used `3`) | `src/services/storage/sqliteSchema.ts` |
+| SQLite embedding store (`embeddings.db`) | `2` | `src/services/storage/sqliteEmbeddingStore.ts` |
+| Revision export document | `index-server/revision-export`, `formatVersion: 1` | `src/services/revisionExchange.ts` |
+| Index manifest | `version: 1` | `schemas/manifest.schema.json` |
+
+A record is migrated when it is read and stamped with the current version on its next write. A
+SQLite database is migrated when it is first opened with writes enabled. Neither migration is
+reversible; [migration.md](migration.md#2-rolling-back-to-1424) explains rollback.
+
+## Revision History
+
+When a write changes an entry's content, the server first keeps the content it is replacing as a
+**revision**. Reads, retention, restore and purge are described for operators in
+[revision_history.md](revision_history.md) and for clients in
+[tools.md](tools.md#revision-history-reads).
+
+**What is captured.** Every content-changing write: `add` with `overwrite`, `patch` (body or
+metadata), `governanceUpdate`, `import` overwrites, `promote_from_repo` updates, `remove`
+without `mode: "purge"`, and `restoreRevision` itself. Archive and restore append timeline
+events but no revision. A write that changes nothing keeps nothing. Capture is on by default (`INDEX_SERVER_REVISION_HISTORY_ENABLED`).
+
+**Numbering and compare-and-swap.** Each entry carries `contentRevision`, which every
+content-changing write increments. A high-water record per id makes sure a number is never reused,
+even after a purge or a re-created id. Writers that pass `expectedRevision` are refused with
+`precondition_failed` when the stored number has moved, which is how several processes sharing a
+catalog avoid overwriting each other.
+
+**Storage.**
+
+| Backend | Layout |
+|---------|--------|
+| JSON | `<instructionsDir>/.revisions/<id>/<revision>.json` (one immutable file per revision, 10-digit zero-padded), `<id>/events.jsonl` (timeline events), `_journal/` (write-ahead intents; recovery runs before the first load, undecidable intents go to `_journal/_quarantine/`), `_hwm/` and `_locks/` (high-water records and write locks), and a capture-state log |
+| SQLite | Tables `instruction_revisions`, `instruction_revision_events` and `instruction_revision_hwm` in `index.db`; history is written in the same transaction as the change |
+
+The JSON loader skips dot-directories, so `.revisions/` never loads as entries. Archived entries
+keep their history; a removed entry's history stays readable until it is purged.
+
+**Retention.** A cleanup pass runs shortly after start and then every
+`INDEX_SERVER_REVISION_CLEANUP_INTERVAL_MS` (default one day). It keeps the newest
+`INDEX_SERVER_REVISION_MAX_PER_ENTRY` (50) revisions of each entry, prunes older ones past
+`INDEX_SERVER_REVISION_RETENTION_DAYS` (365), and never keeps more than
+`INDEX_SERVER_REVISION_HARD_CAP_PER_ENTRY` (1,000). It never runs under `INDEX_SERVER_MUTATION=0`.
+
+**Erasure.** `index_remove` with `mode: "purge"`, `purgeArchive` and `pruneRevisions` with
+`purgeAll` erase history from the live catalog and report `verified`. Erasure does not reach
+backups, exports or data the storage engine may still hold.
+
+**Integrity, backup and migration.** `integrity_verify` has a separate `revisions` section
+(gaps, hash mismatches, chain breaks); history never feeds the governance hash. JSON
+auto-backups include `.revisions/`; SQLite snapshots include the revision tables. JSON ↔ SQLite
+migration moves history with the records.
+
+## Activity Database
+
+The dashboard's activity feed and catalog-size charts read a separate SQLite database,
+`activity.db`, whatever the catalog backend is (`src/services/storage/sqliteActivityStore.ts`).
+
+- **Location:** `INDEX_SERVER_ACTIVITY_DB`, else `<INDEX_SERVER_METRICS_DIR>/activity.db`, else
+  `<STATE_ROOT>/metrics/activity.db`.
+- **Tables:** `activity` (one row per event: timestamp, type such as added, modified, archived,
+  restored, removed or signaled, instruction id, signal, instance) and `catalog_samples`
+  (periodic counts: entries, usage total, signals by value, never-used entries, keyed by catalog
+  and instance).
+- **History is kept per catalog.** Each sample names the catalog it came from, so several catalogs
+  sharing a state root keep separate chart series, and switching storage backend starts a new
+  series. Rows written before 1.50.0 name no catalog and are not charted. 1.50.0 rebuilds the
+  database the first time it opens it.
+- Activity rows are retained for `INDEX_SERVER_ACTIVITY_RETENTION_DAYS`.
 
 ## Dashboard Asset Refresh & Cache Strategy (1.4.x)
 
@@ -732,7 +886,7 @@ When adding a new list, apply `class="Index-list"` to the container and emit `.I
 
 ## Manifest Manager & Historical Snapshot Flows (1.5.x) — PROPOSAL, NOT IMPLEMENTED
 
-> **This section is a design proposal, not a description of the system** (#591).
+> **This section is a design proposal, not a description of the system**.
 > It sits inside an architecture document and reads as current architecture; it
 > is not. Its "Proposed Configuration Flags" and "Rollout Plan" subsections give
 > it away, but only if you reach them.

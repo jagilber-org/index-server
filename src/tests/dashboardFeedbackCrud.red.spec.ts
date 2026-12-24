@@ -283,7 +283,7 @@ describe('Dashboard Feedback Tab — CRUD API (/api/admin/feedback)', () => {
         port: parsedUrl.port ? Number(parsedUrl.port) : 80,
         path: parsedUrl.pathname + parsedUrl.search,
         method,
-        headers: body ? { 'Content-Type': 'application/json' } : {},
+        headers: body ? { 'Content-Type': 'application/json', 'X-Index-Server': '1' } : { 'X-Index-Server': '1' },
       };
       const req = http.request(options, (res) => {
         let data = '';

@@ -21,7 +21,11 @@
   When specified, runs `npm ci && npm run build` before copying.
 
 .PARAMETER Overwrite
-  When specified, existing destination content (except existing instructions and backups folders) is removed first.
+  Remove the previous deploy's output (dist/, schemas/, scripts/, docs/panels|screenshots,
+  package*.json, LICENSE, start.*, deployment-manifest.json) before copying. Server state and
+  operator files in the destination are always kept: data/ (SQLite index.db), .env, logs/,
+  metrics/, feedback/, snapshots/, state/, instructions/, backups/, .certs/, node_modules/.
+  See scripts/deploy/Clear-DeployDestination.ps1.
 
 
 
@@ -237,52 +241,21 @@ if(Test-Path $Destination){
   }
 
   if($Overwrite){
-  Write-Host '[deploy] Overwrite requested. Preserving existing instructions & backups folders if present...' -ForegroundColor Cyan
-  $preserveInstructions = $destInstructionsPath
-  $hadInstructions = Test-Path $preserveInstructions
-  if($hadInstructions){ Write-Host '[deploy] Preserving instructions folder.' -ForegroundColor Green }
-  # New: also preserve prior backups so historical instruction backups survive repeated deploys
-  $preserveBackups = Join-Path $Destination 'backups'
-  $hadBackups = Test-Path $preserveBackups
-  if($hadBackups){ Write-Host '[deploy] Preserving backups folder (historical instruction backups).' -ForegroundColor Green }
-  # Preserve TLS certs so dashboard HTTPS survives redeployment
-  $preserveCerts = Join-Path $Destination '.certs'
-  $hadCerts = Test-Path $preserveCerts
-  if($hadCerts){ Write-Host '[deploy] Preserving .certs folder (TLS certificates).' -ForegroundColor Green }
-  # Preserve node_modules on Windows redeploys. Native dependencies such as sharp
-  # can keep DLLs loaded while the server is running; destructive cleanup followed
-  # by `npm ci` then fails with EPERM after files have already been copied.
-  $preserveNodeModules = Join-Path $Destination 'node_modules'
-  $hadNodeModules = Test-Path $preserveNodeModules
-  if($hadNodeModules){ Write-Host '[deploy] Preserving existing node_modules folder; dependency install will update in place.' -ForegroundColor Green }
-    # Robust removal: under concurrent test runs transient race conditions or non-filesystem
-    # objects (e.g. $null placeholders) have caused pipeline objects without a FullName
-    # property, aborting the script (and leaving dist/ uncopied). We defensively filter and
-    # swallow per-item errors so deployment can proceed with best-effort cleanup.
-    $preserveSet = @()
-    if($hadInstructions){ $preserveSet += $preserveInstructions }
-    if($hadBackups){ $preserveSet += $preserveBackups }
-    if($hadCerts){ $preserveSet += $preserveCerts }
-    if($hadNodeModules){ $preserveSet += $preserveNodeModules }
-    Get-ChildItem -Force -LiteralPath $Destination -ErrorAction SilentlyContinue | ForEach-Object {
-      $item = $_
-      if(-not $item){ return }
-      # Skip if not a FileSystemInfo (rare edge) or it's one of the preserved directories
-      if( (Get-Member -InputObject $item -Name FullName -ErrorAction SilentlyContinue) ){
-        if($preserveSet -contains $item.FullName){ return }
-      }
-      try {
-        if((Get-Member -InputObject $item -Name FullName -ErrorAction SilentlyContinue)){
-          Remove-Item -Recurse -Force $item.FullName -ErrorAction Stop
-        }
-      } catch {
-  # Best-effort warning (avoid terminating if pipeline object is odd / lacks FullName)
-  Write-Host "[deploy] Warning: failed to remove $($item | ForEach-Object { try { $_.FullName } catch { '<?>' } }): $($_.Exception.Message)" -ForegroundColor Yellow
-      }
-    }
+    # #867 (SR-10): -Overwrite removes only what a deploy writes (dist/, schemas/,
+    # scripts/, docs/panels|screenshots, package*.json, LICENSE, start.*,
+    # deployment-manifest.json). It used to delete every other top-level item
+    # except instructions/, backups/, .certs/ and node_modules/, which took
+    # data/ (the SQLite catalog index.db), .env, logs/, metrics/, feedback/
+    # and snapshots/ with it.
+    Write-Host '[deploy] Overwrite requested: removing previous deploy output only; server state and operator files are kept.' -ForegroundColor Cyan
+    . (Join-Path $PSScriptRoot 'Clear-DeployDestination.ps1')
+    $clearResult = Clear-DeployDestination -Destination $Destination
+    if($clearResult.Removed.Count){ Write-Host ("[deploy] Removed: {0}" -f ($clearResult.Removed -join ', ')) -ForegroundColor DarkGray }
+    foreach($f in $clearResult.Failed){ Write-Host "[deploy] Warning: could not remove $f" -ForegroundColor Yellow }
+    if($clearResult.Kept.Count){ Write-Host ("[deploy] Kept: {0}" -f ($clearResult.Kept -join ', ')) -ForegroundColor Green }
     if(-not (Test-Path $Destination)) { New-Item -ItemType Directory -Force -Path $Destination | Out-Null }
   } else {
-    Write-Host '[deploy] Destination exists (will update in place). Use -Overwrite to clean (instructions always preserved).' -ForegroundColor Yellow
+    Write-Host '[deploy] Destination exists (will update in place). Use -Overwrite to remove stale deploy output first (state is always kept).' -ForegroundColor Yellow
   }
 } else {
   New-Item -ItemType Directory -Force -Path $Destination | Out-Null
@@ -404,7 +377,7 @@ $runtime = [ordered]@{
   repository = Get-PkgProp $pkg 'repository' @{ type = 'git'; url = '' }
   author = Get-PkgProp $pkg 'author' 'Unknown'
   dependencies = Get-PkgProp $pkg 'dependencies' @{}
-  engines = Get-PkgProp $pkg 'engines' @{ node = '>=20 <21' }
+  engines = Get-PkgProp $pkg 'engines' @{ node = '^22.22.2 || ^24.15.0 || >=26' }
   scripts = @{ start = 'node dist/server/index-server.js' }
 }
 # Preserve npm overrides so the lockfile (which is resolved under overrides)
@@ -504,6 +477,10 @@ Set-Content -Path (Join-Path $Destination 'start.cmd') -Value $startCmd -Encodin
 Write-Host '[deploy] Done copying files.' -ForegroundColor Green
 
 # Always install production dependencies — the server cannot start without them
+# The destination is outside the repo, so the repo .npmrc's onnxruntime-node CUDA
+# skip does not reach it. On linux-x64 the postinstall would otherwise fetch a GPU
+# release asset (404 for v1.21.0); on Windows the script ignores this setting.
+if(-not $env:ONNXRUNTIME_NODE_INSTALL_CUDA){ $env:ONNXRUNTIME_NODE_INSTALL_CUDA = 'skip' }
 Write-Host '[deploy] Installing production dependencies...' -ForegroundColor Cyan
 Push-Location $Destination
 try {

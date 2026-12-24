@@ -135,14 +135,18 @@ describe('CatalogSampler honours the settling guard', () => {
 
   it('records NOTHING while a bulk mutation is in flight', () => {
     const recorded: unknown[] = [];
+    const getter = vi.fn(() => makeIndexState(2)); // the partial count we observed
     const sampler = new CatalogSampler({
-      getRawIndexState: () => makeIndexState(2), // the partial count we observed
+      getRawIndexState: getter,
       loadUsageSnapshot: () => snapshot,
       recordSample: (s) => recorded.push(s),
       isSettling: () => true,
     });
     sampler.sample();
     expect(recorded).toEqual([]);
+    // Guard before read: the production getter is ensureLoaded(), so merely
+    // calling it mid-bulk reloads a partial catalog into this process (#778).
+    expect(getter).not.toHaveBeenCalled();
     // The in-memory ring must not keep it either — the chart falls back to the
     // ring when the store is unavailable, so a spike parked there is still a
     // spike on screen.

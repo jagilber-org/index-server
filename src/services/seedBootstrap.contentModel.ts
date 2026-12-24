@@ -121,7 +121,7 @@ export function buildContentModelSeed(): { file: string; id: string; json: Recor
 
 Knowledge for AI agents writing or evaluating instruction entries. This document is regenerated from the canonical \`schemas/instruction.schema.json\` on every server start, so it always matches the validator the index actually runs.
 
-For the full machine-validatable schema (with current ranges, runtime limits, and the promotion-workflow checklist) call the \`index_schema\` MCP tool. Treat that tool as the validation source of truth at runtime; this seed is the conceptual knowledge guide.
+For the full machine-validatable schema (with current ranges, runtime limits, and the promotion-workflow checklist) call the \`index_schema\` MCP tool. Treat that tool as the validation source of truth at runtime; this seed is the conceptual knowledge guide. It is in the extended tool set; if your client does not list it, the server needs \`INDEX_SERVER_FLAG_TOOLS_EXTENDED=1\`.
 
 ## Required fields
 

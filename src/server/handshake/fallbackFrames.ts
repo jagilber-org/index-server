@@ -20,8 +20,8 @@ export interface SyntheticInitRequest {
   params: Record<string, unknown>;
 }
 
-const BASE_INSTRUCTIONS =
-  'Use initialize -> tools/list -> tools/call { name, arguments }.';
+export const MCP_AGENT_INSTRUCTIONS =
+  'Use help_overview, then index_search for knowledge retrieval and index_dispatch action=get for selected content. Never use bootstrap for reads, search, help, or initialization; call it only after a mutation reports bootstrap_confirmation_required.';
 
 /**
  * Build a JSON-RPC `initialize` *response* frame used when the handshake
@@ -40,7 +40,7 @@ export function buildForcedInitResultFrame(
     result: {
       protocolVersion: negotiatedVersion,
       capabilities: {},
-      instructions: `${BASE_INSTRUCTIONS} (${label})`,
+      instructions: `${MCP_AGENT_INSTRUCTIONS} (${label})`,
     },
   };
 }

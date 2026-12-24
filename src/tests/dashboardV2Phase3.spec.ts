@@ -181,37 +181,30 @@ describe('Dashboard V2 Phase 3 — CSS/UX modernization', () => {
       '.search-highlight { background: rgba(255, 213, 79, 0.35); color: #ffd54f; border-radius: 2px; padding: 0 1px; }',
       '.cfg-readonly-tag { display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 3px; background: rgba(255,152,48,0.12); color: #ff9830; }',
       '.cfg-restart-info-banner { padding: 8px 12px; border: 1px solid var(--admin-border); border-left: 3px solid #3b82f6; border-radius: 4px; background: rgba(59,130,246,0.06); font-size: 12px; line-height: 1.5; }',
-      '.cfg-stab-diagnostic { color: #3b82f6; font-size: 11px; }',
-      '.cfg-stab-experimental { color: #8b5cf6; font-size: 11px; }',
       '.cfg-stab-deprecated { color: #ff9830; font-size: 11px; }',
-      '.cfg-stab-reserved { color: #6b7280; font-size: 11px; font-style: italic; }',
-      '.instr-view-toggle .btn-active { background: var(--admin-accent, #3b82f6); color: #fff; }',
       '.archive-badge { display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 3px; background: #2c3038; color: #d0d6de; border: 1px solid #404756; margin-right: 4px; }',
       '.archive-badge.locked { background: #4a1f1f; color: #f2495c; border-color: #6a2c2c; }',
       '.instr-preview-content code { background: rgba(255,255,255,0.08); padding: 1px 5px; border-radius: 3px; font-family: var(--mcp-font-mono); font-size: 0.9em; color: #e8ab6a; }',
       '.instr-preview-content strong { color: #fff; }',
       '.btn-green { background: rgba(115,191,105,0.15); color: #73bf69; border-color: #73bf6944; }',
       'color: #fff;',
-      'background: var(--admin-accent); color: #fff; font-size: 11px;',
       'color: #fff; z-index: 1; position: relative;',
     ]);
 
     expect(countBy(hexColoursOutsideRoot(css))).toEqual({
       '#2c3038': 1,
-      '#3b82f6': 3,
+      '#3b82f6': 1,
       '#404756': 1,
       '#4a1f1f': 1,
       '#6a2c2c': 1,
-      '#6b7280': 1,
       '#73bf69': 1,
       '#73bf6944': 1,
-      '#8b5cf6': 1,
       '#d0d6de': 1,
       '#e8ab6a': 1,
       '#f2495c': 1,
       '#ff9830': 2,
       '#ffd54f': 1,
-      '#fff': 5,
+      '#fff': 3,
     });
   });
 
@@ -221,15 +214,14 @@ describe('Dashboard V2 Phase 3 — CSS/UX modernization', () => {
     loadFiles();
 
     const inlineStyles = inlineStyleValues(html);
-    expect(inlineStyles).toHaveLength(38);
+    expect(inlineStyles).toHaveLength(36);
     expect(countBy(inlineStyles)).toEqual({
       'accent-color:var(--admin-accent)': 1,
-      'background:#7f1d1d;border-color:#ef4444': 1,
       'color:var(--admin-text-dim)': 1,
       'display:flex;align-items:center;gap:4px;font-size:12px;color:var(--admin-text-dim);cursor:pointer;white-space:nowrap': 1,
       'display:flex;gap:8px;flex-wrap:wrap;padding:8px 0': 3,
       'display:flex;gap:8px;margin-top:8px;align-items:center': 1,
-      'display:none': 8,
+      'display:none': 7,
       'font-size:12px': 1,
       'font-size:12px;color:var(--admin-text-dim)': 1,
       'font-size:13px;color:var(--admin-text-dim,#94a3b8)': 1,
@@ -288,7 +280,7 @@ describe('Dashboard V2 Phase 3 — CSS/UX modernization', () => {
     for (const { name, expectedValue } of spacingVars) {
       expect(rootBlock, `Missing spacing token ${name}`).toContain(name);
       // Check value: "<name>: <value>" pattern
-      const valueRe = new RegExp(`${name.replace(/[-/]/g, '\\$&')}\\s*:\\s*${expectedValue.replace(/[()]/g, '\\$&')}`); // lgtm[js/incomplete-sanitization] — regex special char escaping in test
+      const valueRe = new RegExp(`${name.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&')}\\s*:\\s*${expectedValue.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`);
       expect(rootBlock).toMatch(valueRe);
     }
   });

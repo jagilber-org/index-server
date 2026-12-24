@@ -5,7 +5,8 @@
  * Loads a fixture with both active and archived entries, migrates
  *   JSON → SQLite → JSON
  * and asserts:
- *   (a) active-set governance hash identical end-to-end,
+ *   (a) active-set governance hash identical end-to-end (the served view:
+ *       the JSON loader's derived summary, #791 F1),
  *   (b) archive-set hash identical end-to-end,
  *   (c) no archived id appears in the active set after either migration,
  *   (d) archive metadata (reason, source, archivedBy, restoreEligible,
@@ -23,6 +24,8 @@ import {
   migrateSqliteToJson,
 } from '../../../services/storage/migrationEngine.js';
 import type { InstructionEntry } from '../../../models/instruction.js';
+import { ClassificationService } from '../../../services/classificationService.js';
+import { computeGovernanceHashFromEntries } from '../../../services/storage/hashUtils.js';
 
 function makeEntry(overrides: Partial<InstructionEntry> & { id: string }): InstructionEntry {
   const now = new Date().toISOString();
@@ -34,7 +37,7 @@ function makeEntry(overrides: Partial<InstructionEntry> & { id: string }): Instr
     requirement: 'recommended',
     categories: ['test'],
     contentType: 'instruction',
-    sourceHash: 'h',
+    sourceHash: 'a'.repeat(64),
     schemaVersion: '7',
     createdAt: now,
     updatedAt: now,
@@ -89,7 +92,11 @@ describe('migrationEngine — archive round-trip parity', () => {
   it('round-trips active and archive sets without reactivation', () => {
     const j1 = new JsonFileStore(jsonDir1);
     const { activeIds, archivedIds } = seedJson(j1);
-    const activeHashStart = j1.computeHash();
+    // #791 F1: the active set is compared as SERVED (with the JSON loader's derived summary), which is what
+    // migrateJsonToSqlite now stores; the archive set is migrated as stored.
+    const activeHashStart = computeGovernanceHashFromEntries(
+      j1.list().map(e => ({ ...e, semanticSummary: new ClassificationService().normalize(e).semanticSummary })));
+    expect(activeHashStart, 'precondition: the served view differs from the raw files').not.toBe(j1.computeHash());
     const archiveHashStart = j1.computeArchiveHash();
     j1.close();
 

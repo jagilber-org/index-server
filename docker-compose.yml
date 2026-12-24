@@ -17,9 +17,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      # For sqlite-vec support, use: BASE_IMAGE=node:22-slim (glibc required)
+      # For sqlite-vec support, use: BASE_IMAGE=node:24-slim (glibc required)
       args:
-        BASE_IMAGE: ${BASE_IMAGE:-node:22-alpine}
+        BASE_IMAGE: ${BASE_IMAGE:-node:24-alpine}
     container_name: index-server
     restart: unless-stopped
     ports:
@@ -37,6 +37,9 @@ services:
     environment:
       - NODE_ENV=production
       - INDEX_SERVER_DIR=${INDEX_SERVER_CONTAINER_ROOT:-/app}/instructions
+      # Server state (logs, data/, the backend record) on the mounted volumes,
+      # not in the read-only home directory.
+      - INDEX_SERVER_STATE_ROOT=${INDEX_SERVER_CONTAINER_ROOT:-/app}
       - INDEX_SERVER_DASHBOARD=1
       - INDEX_SERVER_DASHBOARD_PORT=8787
       - INDEX_SERVER_DASHBOARD_HOST=0.0.0.0
@@ -44,11 +47,14 @@ services:
       - INDEX_SERVER_MUTATION=${INDEX_SERVER_MUTATION:-0}
       # Uncomment to require Bearer token auth for dashboard mutation endpoints:
       # - INDEX_SERVER_ADMIN_API_KEY=your-secret-key-here
-      - INDEX_SERVER_STORAGE_BACKEND=${INDEX_SERVER_STORAGE_BACKEND:-json}
+      # Unset (the default here): SQLite for a new, empty catalog volume; an
+      # existing volume that holds JSON entries stays on JSON. The choice is
+      # recorded under /app/data/storage-backend/. Set json or sqlite to force one.
+      - INDEX_SERVER_STORAGE_BACKEND=${INDEX_SERVER_STORAGE_BACKEND:-}
       - INDEX_SERVER_SQLITE_PATH=${INDEX_SERVER_SQLITE_PATH:-/app/data/index.db}
       - INDEX_SERVER_SQLITE_WAL=${INDEX_SERVER_SQLITE_WAL:-1}
       - INDEX_SERVER_SQLITE_MIGRATE_ON_START=${INDEX_SERVER_SQLITE_MIGRATE_ON_START:-1}
-      # Uncomment to enable sqlite-vec vector embedding storage (requires node:22-slim for glibc):
+      # Uncomment to enable sqlite-vec vector embedding storage (requires node:24-slim for glibc):
       # - INDEX_SERVER_SQLITE_VEC_ENABLED=1
       - INDEX_SERVER_METRICS_DIR=${INDEX_SERVER_CONTAINER_ROOT:-/app}/metrics
       - INDEX_SERVER_FEEDBACK_DIR=${INDEX_SERVER_CONTAINER_ROOT:-/app}/feedback
@@ -76,9 +82,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      # For sqlite-vec support, use: BASE_IMAGE=node:22-slim (glibc required)
+      # For sqlite-vec support, use: BASE_IMAGE=node:24-slim (glibc required)
       args:
-        BASE_IMAGE: ${BASE_IMAGE:-node:22-alpine}
+        BASE_IMAGE: ${BASE_IMAGE:-node:24-alpine}
     container_name: index-server-tls
     profiles: ["tls"]
     restart: unless-stopped
@@ -97,6 +103,9 @@ services:
     environment:
       - NODE_ENV=production
       - INDEX_SERVER_DIR=${INDEX_SERVER_CONTAINER_ROOT:-/app}/instructions
+      # Server state (logs, data/, the backend record) on the mounted volumes,
+      # not in the read-only home directory.
+      - INDEX_SERVER_STATE_ROOT=${INDEX_SERVER_CONTAINER_ROOT:-/app}
       - INDEX_SERVER_DASHBOARD=1
       - INDEX_SERVER_DASHBOARD_PORT=8787
       - INDEX_SERVER_DASHBOARD_HOST=0.0.0.0
@@ -107,11 +116,14 @@ services:
       - INDEX_SERVER_MUTATION=${INDEX_SERVER_MUTATION:-0}
       # Uncomment to require Bearer token auth for dashboard mutation endpoints:
       # - INDEX_SERVER_ADMIN_API_KEY=your-secret-key-here
-      - INDEX_SERVER_STORAGE_BACKEND=${INDEX_SERVER_STORAGE_BACKEND:-json}
+      # Unset (the default here): SQLite for a new, empty catalog volume; an
+      # existing volume that holds JSON entries stays on JSON. The choice is
+      # recorded under /app/data/storage-backend/. Set json or sqlite to force one.
+      - INDEX_SERVER_STORAGE_BACKEND=${INDEX_SERVER_STORAGE_BACKEND:-}
       - INDEX_SERVER_SQLITE_PATH=${INDEX_SERVER_SQLITE_PATH:-/app/data/index.db}
       - INDEX_SERVER_SQLITE_WAL=${INDEX_SERVER_SQLITE_WAL:-1}
       - INDEX_SERVER_SQLITE_MIGRATE_ON_START=${INDEX_SERVER_SQLITE_MIGRATE_ON_START:-1}
-      # Uncomment to enable sqlite-vec vector embedding storage (requires node:22-slim for glibc):
+      # Uncomment to enable sqlite-vec vector embedding storage (requires node:24-slim for glibc):
       # - INDEX_SERVER_SQLITE_VEC_ENABLED=1
       - INDEX_SERVER_METRICS_DIR=${INDEX_SERVER_CONTAINER_ROOT:-/app}/metrics
       - INDEX_SERVER_FEEDBACK_DIR=${INDEX_SERVER_CONTAINER_ROOT:-/app}/feedback

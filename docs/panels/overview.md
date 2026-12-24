@@ -4,7 +4,13 @@ The Overview panel is the first operational readout for the Index Server admin d
 
 Use this page for fast triage before moving into Monitoring, Maintenance, Instructions, Configuration, or SQLite. The panel is read-only; it reports runtime state and does not mutate instruction data.
 
-![Overview Panel](/api/screenshots/panel-overview.png)
+![Overview Panel](../screenshots/panel-overview.png)
+
+## Header
+
+Every tab shares the header. Its top row shows the server health and one **storage badge**: 🗄️ SQLite or 📄 JSON, the backend serving the catalog; hover it for the reason that backend was chosen. When the server reports a storage warning (`paths.storageBackendWarning` from `GET /api/status`, for example when entries exist that the dashboard does not show), the badge gets a ⚠ and the full warning appears in a banner under the header. **Dismiss** hides the banner for this browser session; a different warning shows it again, and the badge keeps the ⚠ until the cause is fixed.
+
+When this catalog's database cannot be used at all (unreadable, locked, or written by a newer version; `health_check` reports `status: "degraded"`), the badge shows ⛔ and a red banner names the reason. Reads then come from the catalog's JSON files and writes are refused. That banner cannot be dismissed; it goes away when the server no longer reports the problem. Plain information about the catalog location, such as another catalog on this machine, appears as a quiet ℹ line under the header (`paths.storageNote`).
 
 ## Data Sources
 
@@ -12,7 +18,7 @@ The browser refreshes the Overview panel from several admin endpoints.
 
 - **`GET /api/admin/stats`**: feeds System Statistics, Performance, and Individual Tool Call Metrics. This is the primary source for request counters, index counts, connection counts, memory values, and per-tool metrics.
 - **`GET /api/system/health`**: feeds System Health. The client normalizes modern and older health response shapes before rendering status, checks, issues, recommendations, and trend data.
-- **`GET /api/system/resources`**: feeds the Performance card's resource sparklines and the Catalog History chart. The response includes a `catalogHistory` array of samples collected every 5 minutes by the server-side `CatalogSampler`.
+- **`GET /api/system/resources`**: feeds the Performance card's resource sparklines and the Catalog History chart. The response includes a `catalogHistory` array of samples collected every 5 minutes by the server-side `CatalogSampler`, limited to this server's catalog. The chart asks for a window with `since` (omitted for All) and `catalogMaxPoints` (default 1000, clamped to 100-5000). That window is downsampled to the point budget by keeping the latest real observation per time bucket, and the response then also carries `catalogWindow` (`since`, `until`, `maxPoints`, `observedCount`, `returnedCount`, `bucketMs`, `oldestRetained`, `retentionDays`, `source`). A request with neither parameter, such as the resource-trend poll's `?limit=300`, gets the newest `limit` samples and no `catalogWindow`.
 - **`GET /api/admin/maintenance`**: loads maintenance state alongside the overview request so maintenance status can be surfaced where the UI supports it.
 - **`GET /api/usage/snapshot`**: feeds Usage Signals, including instruction usage counts, latest qualitative signals, and top signaled instructions.
 
@@ -28,10 +34,10 @@ System Statistics combines server process counters with instruction-index invent
 - **Total Requests**: cumulative requests handled since process start. This resets when the process restarts, so compare it with uptime before interpreting volume.
 - **Error Rate**: percent of handled requests that failed. Sustained non-zero values should be investigated in Monitoring and logs.
 - **Avg Response Time**: mean tracked response time. Averages can hide tail latency, so use Monitoring for deeper timing analysis.
-- **index Accepted**: instruction entries accepted after load and validation. This is the authoritative loaded-entry count for MCP tools and dashboard views.
-- **index Files**: raw `*.json` files discovered on disk before validation. This can be higher than accepted when files are skipped, rejected, or not instruction entries.
-- **index Skipped**: entries rejected or skipped during validation or normalization. Unexpected non-zero values deserve a log review.
-- **index Version**: runtime package/index version reported by stats. This helps confirm the running build after deployment.
+- **Index Accepted**: instruction entries accepted after load and validation. This is the authoritative loaded-entry count for MCP tools and dashboard views.
+- **Index Files**: the instruction entries the loader read before validation: entry files in the catalog folder on the JSON backend, or rows of the catalog database on SQLite. Support files the loader ignores by design (`_manifest.json`, `_skipped.json`, the bootstrap denylist seeds, templates) are not counted, so Files = Accepted + Skipped.
+- **Index Skipped**: entries rejected during validation or normalization. Ignored support files are not counted here, so any non-zero value means a real entry did not load and deserves a log review.
+- **Index Version**: runtime package/index version reported by stats. This helps confirm the running build after deployment.
 - **Schema Version**: instruction schema version in use. This matters when diagnosing migrations or mixed-version instruction files.
 - **Last Updated**: last index update timestamp. Use it to confirm whether reload, restore, import, or mutation operations refreshed the live index.
 
@@ -39,11 +45,11 @@ System Statistics combines server process counters with instruction-index invent
 
 The three index counts are intentionally separate.
 
-- **index Files** is disk discovery: what the loader found before validation.
-- **index Accepted** is runtime truth: what entered the live index and is usable by MCP tools.
-- **index Skipped** is validation or normalization fallout: what did not enter the live index.
+- **Index Files** is what the loader read: entry files (JSON backend) or catalog rows (SQLite), before validation.
+- **Index Accepted** is runtime truth: what entered the live index and is usable by MCP tools.
+- **Index Skipped** is validation or normalization fallout: what did not enter the live index.
 
-A healthy repository often has `Files == Accepted` and `Skipped == 0`. If `Files > Accepted`, check whether the extra files are expected support files, rejected instruction drafts, or migration leftovers.
+A healthy catalog has `Files == Accepted` and `Skipped == 0`. If `Files > Accepted`, the difference is `Skipped`: entries that failed validation. The server log names each one and the reason.
 
 ## System Health
 
@@ -77,7 +83,7 @@ Below the stat rows, the Catalog History chart shows the **composition of the in
 
 **Panel 1 — index composition.** The total height *is* the instruction count, split into three mutually exclusive bands:
 
-- **never used**: never retrieved and never signalled.
+- **never used**: never explicitly retrieved, applied or signalled. Search/query impressions do not count: an entry that has only appeared in search results stays here. Before 1.50.0 those impressions were counted as retrievals, so older points show fewer never-used entries.
 - **retrieved**: retrieved or applied at least once, but carrying no signal.
 - **signalled**: carrying any feedback signal.
 
@@ -164,7 +170,7 @@ Use this card to find instruction content that operators or agents are actually 
 - Start with System Statistics. If stats are unavailable, refresh once and then open Monitoring logs.
 - Check Overall Status. If it is not healthy, read failed checks, issues, recommendations, and resource trends.
 - Check Error Rate. If it is elevated, inspect Individual Tool Call Metrics to identify whether failures are global or tool-specific.
-- Check index Accepted, index Files, and index Skipped. If counts are unexpected, move to Instructions or Maintenance.
+- Check Index Accepted, Index Files, and Index Skipped. If counts are unexpected, move to Instructions or Maintenance.
 - Check Performance for response time, memory pressure, and catalog trends. If the stat rows look abnormal, use Monitoring for deeper timing and log context. If the Catalog History chart shows a sudden drop in index count, check whether a restart, reload, or validation failure occurred.
 - Check Usage Signals last. Use it to prioritize instruction content review after runtime health is understood.
 
@@ -172,8 +178,8 @@ Use this card to find instruction content that operators or agents are actually 
 
 - **`Stats unavailable`** usually means `/api/admin/stats` failed, auth expired, the server is restarting, or the dashboard script loaded before stats were ready. Refresh once, then check Monitoring logs and server stderr if it persists.
 - **`Overall Status` is `UNKNOWN`** means health data exists but stats were unavailable or missing expected fields. Verify `/api/admin/stats` and `/api/system/health` through logs or the browser network view.
-- **`index Skipped` is non-zero** means one or more instruction files failed validation or normalization. Check logs for validation details, then inspect Instructions and Maintenance.
-- **`index Files` is higher than `index Accepted`** means raw file discovery found files that did not become accepted instructions. Confirm whether those files are support files, manifests, invalid drafts, or migration leftovers.
+- **`Index Skipped` is non-zero** means one or more instruction files failed validation or normalization. Check logs for validation details, then inspect Instructions and Maintenance.
+- **`Index Files` is higher than `Index Accepted`** means some entries were read but rejected; `Index Skipped` shows how many. Support files such as `_manifest.json` are not counted, so the difference is always real entries. Check the log for the validation errors, then fix or remove those entries.
 - **Tool success rate is below 95 percent** usually points to tool-specific failures, bad input shape, disabled mutation, or a backend dependency issue. Open Monitoring logs and reproduce the affected call with a focused request.
 - **Memory sparkline climbs steadily** can indicate a long-running operation, cache growth, import/restore pressure, or a possible leak. Compare with Monitoring, then capture logs before restarting.
 - **Many `outdated` Usage Signals** means instruction content may no longer match current repo or runtime behavior. Review the signaled instruction IDs and update or deprecate stale guidance.
@@ -186,7 +192,7 @@ Use this card to find instruction content that operators or agents are actually 
 - **Maintenance**: use for backup, restore, cache clear, reload, repair, and other operational actions.
 - **Instructions**: use to inspect loaded instruction entries, metadata, validation state, and content quality.
 - **Configuration**: use to confirm runtime flags, paths, feature toggles, and environment-derived behavior.
-- **SQLite**: use to inspect experimental SQLite persistence and ingestion state.
+- **SQLite**: use to inspect SQLite persistence and ingestion state when the `sqlite` storage backend is selected.
 
 ## Related MCP Tools
 
@@ -198,7 +204,7 @@ Use this card to find instruction content that operators or agents are actually 
 
 ## Related Environment Variables
 
-- **`INDEX_SERVER_DASHBOARD`** enables the admin dashboard.
+- **`INDEX_SERVER_DASHBOARD`** turns the admin dashboard off when set to `0` (it is on by default).
 - **`INDEX_SERVER_DASHBOARD_PORT`** selects the dashboard listening port.
 - **`INDEX_SERVER_DASHBOARD_TLS`** enables HTTPS for the dashboard when configured.
 - **`INDEX_SERVER_LOG_LEVEL`** controls log verbosity.
@@ -206,7 +212,7 @@ Use this card to find instruction content that operators or agents are actually 
 - **`INDEX_SERVER_LOG_FILE`** enables or selects file logging for operational investigation.
 - **`INDEX_SERVER_HTTP_METRICS`** enables HTTP metrics where supported by the runtime.
 - **`INDEX_SERVER_ACTIVITY_LOG`** records catalog activity and periodic catalog samples for the Overview charts (on by default; set `0` to disable).
-- **`INDEX_SERVER_ACTIVITY_DB`** relocates the activity/sample database (default `<cwd>/metrics/activity.db`). Independent of `INDEX_SERVER_STORAGE_BACKEND`, so chart history exists in both `json` and `sqlite` modes.
+- **`INDEX_SERVER_ACTIVITY_DB`** relocates the activity/sample database (default `<state root>/metrics/activity.db`). Independent of `INDEX_SERVER_STORAGE_BACKEND`, so chart history exists in both `json` and `sqlite` modes.
 - **`INDEX_SERVER_ACTIVITY_RETENTION_DAYS`** sets the age at which activity events and catalog samples are pruned (default `90`).
 
 ## Operator Notes

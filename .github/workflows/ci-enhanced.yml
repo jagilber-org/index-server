@@ -24,13 +24,13 @@ jobs:
           path: |
             ~/.npm
             node_modules
-          key: lint-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
+          key: lint-${{ runner.os }}-node24-${{ hashFiles('package-lock.json') }}
           restore-keys: |
-            lint-${{ runner.os }}-node22-
-      - name: Use Node.js 22
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+            lint-${{ runner.os }}-node24-
+      - name: Use Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
-          node-version: 22
+          node-version: 24
           cache: 'npm'
       - name: Install dependencies
         run: npm ci
@@ -48,7 +48,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        node-version: [22]
+        node-version: [24]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
       - name: Cache node_modules
@@ -61,7 +61,7 @@ jobs:
           restore-keys: |
             build-${{ runner.os }}-node${{ matrix.node-version }}-
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
           node-version: ${{ matrix.node-version }}
           cache: 'npm'
@@ -157,7 +157,7 @@ jobs:
 
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7 # pii-allowlist: pinned action SHA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 # pii-allowlist: pinned action SHA
         with:
           name: coverage-report-${{ matrix.os }}-node${{ matrix.node-version }}
           path: coverage/coverage.xml
@@ -165,7 +165,7 @@ jobs:
 
       - name: Upload to Codecov
         if: always() && matrix.os == 'ubuntu-latest'
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7 # pii-allowlist: pinned action SHA
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7 # pii-allowlist: pinned action SHA
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage/coverage.xml,coverage/lcov.info
@@ -173,7 +173,15 @@ jobs:
           fail_ci_if_error: false
 
       - name: Upload test results to Codecov
-        if: ${{ !cancelled() }} && matrix.os == 'ubuntu-latest'
+        # The whole expression must live INSIDE `${{ }}`. Written as
+        # `${{ !cancelled() }} && matrix.os == 'ubuntu-latest'` the trailing
+        # text sits outside the braces, so GitHub evaluates the line as a
+        # string rather than an expression -- and a non-empty string is truthy,
+        # so the matrix.os clause was dead and this step uploaded from every OS
+        # in the matrix. Caught by actionlint [if-cond] when #654 wired it in.
+        # The leading `!` is why the braces are needed at all: bare `!cancelled()`
+        # is a YAML tag, not a scalar.
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         uses: codecov/test-results-action@0fa95f0e1eeaafde2c782583b36b28ad0d8c77d3 # v1 # pii-allowlist: pinned action SHA
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
@@ -182,7 +190,7 @@ jobs:
 
       - name: Upload flakiness artifacts
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7 # pii-allowlist: pinned action SHA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 # pii-allowlist: pinned action SHA
         with:
           name: flake-analysis-${{ matrix.os }}
           path: |
@@ -198,7 +206,7 @@ jobs:
 
       - name: Upload manifest (PR only)
         if: github.event_name == 'pull_request' && always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7 # pii-allowlist: pinned action SHA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 # pii-allowlist: pinned action SHA
         with:
           name: Index-manifest
           path: snapshots/Index-manifest.json
@@ -209,7 +217,7 @@ jobs:
 
       - name: Upload SBOM (PR only)
         if: github.event_name == 'pull_request' && always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7 # pii-allowlist: pinned action SHA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 # pii-allowlist: pinned action SHA
         with:
           name: sbom
           path: sbom.json
@@ -221,9 +229,9 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
-          node-version: 22
+          node-version: 24
           cache: 'npm'
       - name: Install dependencies
         run: npm ci
@@ -232,7 +240,7 @@ jobs:
       - name: Run performance baseline
         run: npm run perf:baseline
       - name: Upload performance results
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7 # pii-allowlist: pinned action SHA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 # pii-allowlist: pinned action SHA
         with:
           name: performance-baseline
           path: perf-results.json
@@ -244,9 +252,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6 # pii-allowlist: pinned action SHA
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6 # pii-allowlist: pinned action SHA
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6 # pii-allowlist: pinned action SHA
         with:
-          node-version: 22
+          node-version: 24
           cache: 'npm'
       - name: Install dependencies
         run: npm ci
@@ -255,7 +263,7 @@ jobs:
       - name: Generate manifest
         run: npm run manifest:generate
       - name: Upload release artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7 # pii-allowlist: pinned action SHA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 # pii-allowlist: pinned action SHA
         with:
           name: release-artifacts
           path: |

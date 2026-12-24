@@ -455,7 +455,9 @@
     if(window.mermaid?.mcpElkRegistered) return;
     if(mermaidElkLoading) return mermaidElkLoading;
     mermaidElkLoading = new Promise((resolve)=>{
-      const localElk = './mermaid-layout-elk.esm.min.mjs';
+      // Absolute: a relative specifier resolves against this script (/js/) and 404s; the
+      // build copies the ELK loader to the client root (copy-dashboard-assets.mjs).
+      const localElk = '/mermaid-layout-elk.esm.min.mjs';
       const urls = [ localElk ];
       let idx = 0;
       function tryNext(){ if(window.mermaid?.mcpElkRegistered) return resolve(null); if(idx >= urls.length) return resolve(null); const url = urls[idx++]; (async ()=>{ try{ const mod = await import(url); let descriptorArray = (mod && mod.default && Array.isArray(mod.default)) ? mod.default : (Array.isArray(mod) ? mod : null); if(!descriptorArray && typeof mod === 'object'){ const arr = Array.isArray(mod.default)? mod.default : null; descriptorArray = arr || null; } if(descriptorArray && window.mermaid?.registerLayoutLoaders){ try{ window.mermaid.registerLayoutLoaders(descriptorArray); window.mermaid.mcpElkRegistered = true; resolve(null); return; } catch(e){ /* try next */ } } } catch(e){ /* try next */ } tryNext(); })(); }

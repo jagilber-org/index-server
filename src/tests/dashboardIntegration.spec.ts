@@ -61,6 +61,16 @@ describe('Dashboard API Integration', () => {
     expect(data.version || data.serverVersion || data.status).toBeDefined();
   });
 
+  it('GET /api/status reports the storage backend with the same source and reason as the server config (1.50.0)', async () => {
+    if (!server) return;
+    const { getRuntimeConfig } = await import('../config/runtimeConfig.js');
+    const st = getRuntimeConfig().storage;
+    const data = await (await fetch(`${baseUrl}/api/status`)).json() as { paths: Record<string, unknown> };
+    expect(data.paths.storageBackend).toBe(st.backend);
+    expect(data.paths.storageBackendSource).toBe(st.backendSource);
+    expect(data.paths.storageBackendReason).toBe(st.backendReason);
+  });
+
   // ── Tools ─────────────────────────────────────────────────────────────
 
   it('GET /api/tools should return registered tools', async () => {

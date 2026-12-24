@@ -4,7 +4,7 @@
 
 ## Overview
 
-the index supports two operational modes for multi-instance environments where many VS Code windows, Copilot Chat sessions, or Squad agents each spawn their own Index process.
+Index Server supports two operational modes for multi-instance environments where many VS Code windows, Copilot Chat sessions, or Squad agents each spawn their own Index process.
 
 | Mode | Description | Maturity |
 |------|-------------|----------|
@@ -21,7 +21,7 @@ INDEX_SERVER_MODE=follower     →  NOT supported by the main entry point — se
 ```
 
 > **`INDEX_SERVER_MODE=follower` does nothing on the main entry point.**
-> `src/server/multiInstanceStartup.ts:12-18` returns early for any mode that is
+> `src/server/multiInstanceStartup.ts:37-44` returns early for any mode that is
 > not `leader` or `auto`, printing
 > `[startup] Instance mode=follower (follower mode requires thin-client entry point)`
 > to stderr and then running as an ordinary standalone server — it loads the
@@ -32,7 +32,7 @@ INDEX_SERVER_MODE=follower     →  NOT supported by the main entry point — se
 > select. The remaining way to become a follower in-process is to lose an
 > `auto` election.
 >
-> This was documented as a supported forced role until #589.
+> This was documented as a supported forced role before 1.42.0.
 
 ---
 
@@ -399,9 +399,11 @@ The thin client (`src/server/thin-client.ts`) is a separate entry point that ski
 
 ### Leader HTTP transport
 
-Three routes, mounted under `/mcp` on a bare express app of their own
-(`src/server/multiInstanceStartup.ts:38`) — **not** on the dashboard app, so
-they do not inherit dashboard middleware.
+Three routes, mounted under `/mcp` on the leader's own express app
+(`src/server/multiInstanceStartup.ts:27-29`), not on the dashboard app. That app mounts
+the dashboard's request-origin guard ahead of the routes, so the Host check applies to every
+route, and a state-changing request without a same-origin `Origin` or `Referer` needs the
+`X-Index-Server` header (followers send it) or an `Authorization` header.
 
 | Route | Auth | Purpose |
 |---|---|---|
@@ -409,7 +411,7 @@ they do not inherit dashboard middleware.
 | `GET /mcp/health` | No | Liveness for thin clients: status, pid, uptime |
 | `GET /mcp/leader` | No | Leader identity: pid, port, role |
 
-**`POST /mcp/rpc` authentication** (`mcpTransportAuth`, #605). Identical in
+**`POST /mcp/rpc` authentication** (`mcpTransportAuth`). Identical in
 policy to `dashboardAdminAuth`, and applied *before* the JSON body is parsed:
 
 - **No `INDEX_SERVER_ADMIN_API_KEY` set** — loopback callers pass; everyone
@@ -428,15 +430,15 @@ and both pass the same guard:
 | `{"method": "<tool>", "params": {...}}` | the follower handler proxy | the handler's raw result |
 | `{"method": "tools/call", "params": {"name": "<tool>", "arguments": {...}}}` | the thin client, relaying an MCP frame verbatim | the MCP content-array, as stdio produces |
 
-The `tools/call` form **404'd unconditionally before #605**, so the thin-client
+The `tools/call` form **404'd unconditionally in older versions**, so the thin-client
 bridge was broken for every tool call rather than merely unguarded.
 
 **Guards.** `guardToolInvocation` is shared verbatim with the stdio path rather
 than copied, so a third transport cannot quietly miss one:
 
-- the declared-tool gate (#592) — a handler with no registry entry is refused;
+- the declared-tool gate — a handler with no registry entry is refused;
 - handler lookup;
-- `INPUT_SCHEMA` validation (#581).
+- `INPUT_SCHEMA` validation.
 
 Status mapping: `-32602` (bad params for a declared tool) → **400**;
 `-32601` → **404**, byte-identical whether the tool is undeclared or simply
@@ -457,9 +459,8 @@ absent, so the response cannot be used to enumerate hidden handlers.
 > These seven are the complete set. `INDEX_SERVER_LEADER_HOST`,
 > `INDEX_SERVER_FOLLOWER_HEARTBEAT_MS`, `_FOLLOWER_HEARTBEAT_MISSES`,
 > `_FOLLOWER_RETRY_ATTEMPTS`, `_FOLLOWER_RETRY_BACKOFF_MS` and
-> `_LEADER_REQUEST_TIMEOUT_MS` appear in
-> [mcp-index-leader-follower-spec.md](mcp-index-leader-follower-spec.md) and
-> **do not exist in the code** (#589). Setting any of them does nothing.
+> `_LEADER_REQUEST_TIMEOUT_MS` appeared in the pre-implementation design and
+> **do not exist in the code**. Setting any of them does nothing.
 
 ---
 
@@ -600,12 +601,12 @@ graph TD
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `src/dashboard/server/LeaderElection.ts` | ~260 | Lock file + PID election, heartbeat, stale detection |
-| `src/dashboard/server/HttpTransport.ts` | ~200 | Express router: `/mcp/rpc`, `/mcp/health`, `/mcp/leader`, plus transport auth and the shared tool-invocation guard |
-| `src/server/toolInvocationGuard.ts` | ~90 | Declared-tool gate, handler lookup and input-schema validation, shared by the stdio and HTTP paths |
-| `src/dashboard/server/ThinClient.ts` | ~240 | Stdin JSON-RPC → HTTP POST → stdout bridge |
-| `src/server/thin-client.ts` | ~30 | Thin client entry point (CLI) |
-| `src/server/index-server.ts` | ~900 | Election integration in main startup |
+| `src/dashboard/server/LeaderElection.ts` | ~280 | Lock file + PID election, heartbeat, stale detection |
+| `src/dashboard/server/HttpTransport.ts` | ~180 | Express router: `/mcp/rpc`, `/mcp/health`, `/mcp/leader`, plus transport auth and the shared tool-invocation guard |
+| `src/server/toolInvocationGuard.ts` | ~130 | Declared-tool gate, handler lookup and input-schema validation, shared by the stdio and HTTP paths |
+| `src/dashboard/server/ThinClient.ts` | ~280 | Stdin JSON-RPC → HTTP POST → stdout bridge |
+| `src/server/thin-client.ts` | ~120 | Thin client entry point (CLI) |
+| `src/server/index-server.ts` | ~920 | Election integration in main startup |
 | `src/config/runtimeConfig.ts` | ~4 | Config keys: `instanceMode`, `leaderPort`, `heartbeatIntervalMs`, `staleThresholdMs` |
 
 ---
@@ -649,9 +650,9 @@ flowchart TD
 
 1. **No automatic follower-to-leader Index sync** — if a follower promotes, it cold-loads the index from disk (~300ms gap)
 2. **Every instance opens a dashboard, including followers.** This document
-   claimed the opposite ("dashboard only on leader") until #589. The dashboard
-   starts at `src/server/index-server.ts:803`, and leader election does not run
-   until `:840`, so by the time an instance learns it is a follower its
+   claimed the opposite ("dashboard only on leader") before 1.42.0. The dashboard
+   starts at `src/server/index-server.ts:820`, and leader election does not run
+   until `:857`, so by the time an instance learns it is a follower its
    dashboard is already listening. Because the port is taken by the leader, the
    follower **port-hops** (`INDEX_SERVER_DASHBOARD_TRIES`, default 10), so a
    five-instance `auto` deployment opens five dashboards on five ports, four of
@@ -665,6 +666,4 @@ flowchart TD
 ## Related Documents
 
 - [Architecture](architecture.md) — Overall system architecture
-- [Leader/Follower Spec](mcp-index-leader-follower-spec.md) — Detailed specification
-- [Performance Report](leader-follower-perf-report.txt) — Raw benchmark data
 - [Configuration](configuration.md) — All environment variables

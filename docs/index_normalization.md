@@ -1,199 +1,171 @@
-# Index Normalization & Migration Reference
+# Index Loading: Normalization, Salvage and Quality Gates
 
-Version: 1.0.0  
-Applies to: `schemaVersion` v3+ (server version >= 1.5.0)  
-Status: Authoritative specification for always-on ingestion normalization.
+What the loader (`src/services/indexLoader.ts`) does to each instruction file when it reads the
+catalog: which files it skips and why, which harmless authoring drift it repairs, when it rewrites
+a file, and how to see each decision. Checked against 1.50.0 (instruction `schemaVersion` 10).
 
-## Executive Summary
+## Goals
 
-The index loader performs *idempotent*, *always-on* normalization of legacy or inconsistent instruction JSON files **without requiring a grooming tool run**. It rewrites only when a semantic delta is detected, guaranteeing a canonical on-disk shape that is stable across restarts and deployments.
+- Every scanned file is either accepted or skipped with a reason: `scanned == accepted + skipped`.
+- Common drift (legacy enum values, casing, punctuation in categories, slightly oversized bodies)
+  is repaired and counted rather than rejected.
+- The same file always loads to the same in-memory record, so the index hash only moves when
+  content really changes.
 
-Goals:
+The loader never edits titles or bodies, except truncating or splitting an oversized body (below).
+Except for schema migration, everything on this page happens **in memory**: the file on disk is
+left as written.
 
-- Eliminate drift between historical variants and the current schema vocabulary.
-- Reduce ingestion rejections due to harmless casing / punctuation / legacy enum usage.
-- Provide deterministic hashing by making logically equivalent documents byte-stable after the first normalization pass.
-- Offer optional forensic visibility (JSONL audit) *without* expanding the MCP tool surface.
+## Skip reasons
 
-Non-Goals:
+Each skipped file is counted under one reason in the load summary:
 
-- Content editing (no paraphrasing or body/title mutation).
-- Auto-filling governance fields (that is handled by enrichment scripts where desired).
-- Introducing configuration knobs for each rule (simplicity & safety > micro control).
+| Reason | Meaning | Action |
+|--------|---------|--------|
+| `ignored:governance-denylist` | Governance seed or bootstrap file, excluded on purpose | None |
+| `ignored:non-instruction-config` | Operational JSON that is not shaped like an instruction | Move it out of the catalog folder if accidental |
+| `ignored:template` | A `_templates` placeholder | None |
+| `schema: <detail>` | Failed JSON schema validation after salvage | Fix the file |
+| `classification` | Failed classification validation (for example a missing `deprecatedBy`) | Fix the file |
+| `error` | Exception while loading | Investigate |
 
-## Rewrite Triggers
+Skipped files and their reasons are also written to `_skipped.json` in the catalog folder.
 
-A file is rewritten only if at least one of the following conditions is true:
+## Salvage: drift the loader repairs
 
-1. `schemaVersion` missing or differs from current `SCHEMA_VERSION` (migration applied)
-2. Legacy enum value mapped (audience / requirement)
-3. Categories sanitized (token normalization, de-dupe, truncation)
-4. `primaryCategory` sanitized or injected into `categories` for membership guarantee
-5. `id` becomes valid only after sanitization (invalid → valid transformation)
-6. Added / patched fields from migration pipeline (e.g., newly introduced required fields with default derivation)
+Salvage turns an otherwise hard reject into a normalized acceptance and increments a counter in the
+summary's `salvage` object. The repaired value is kept in memory only, so the same counter fires on
+every load until the file itself is fixed.
 
-If *no* rule alters the in-memory representation → no rewrite, no audit record.
+| Counter | Before | After |
+|---------|--------|-------|
+| `audience` | A legacy audience value (table below) | Mapped value |
+| `audienceMissing` / `audienceInvalid` | Missing, or not `individual`/`group`/`all` | `all` |
+| `requirement` | A legacy requirement value (table below) | Mapped value |
+| `requirementFreeform` | A short sentence (under 300 characters, contains whitespace) | `recommended` |
+| `requirementMissing` / `requirementInvalid` | Missing, or not a valid value | `recommended` |
+| `priorityInvalid` | Below 1, above 100, or not a number | `50` |
+| `priorityTierInvalid` | Not `P1`–`P4` | Removed and recomputed |
+| `riskScoreNull` | `riskScore: null` | Field removed (it is optional) |
+| `bodyTruncated` | Body longer than the body limit | Truncated to the limit |
+| `bodySplit` / `bodySplitConflict` | Body longer than the limit, with auto-split on | Split into cross-linked parts (or the split lost a write race) |
 
-## Field Normalization Rules
+### Legacy audience values
 
-### Audience Mapping
+| Input (case-insensitive) | Output |
+|--------------------------|--------|
+| `system` | `all` |
+| `developers`, `devs`, `team`, `teams`, `users`, `testers`, `admins`, `administrators`, `agents`, `powershell script authors` | `group` |
+| `developer`, `dev` | `individual` |
+| any other value containing `author` | `individual` |
 
-| Legacy Input (case-insensitive) | Canonical Output |
-|---------------------------------|------------------|
-| system                          | all              |
-| developers, devs                | group            |
-| developer, dev                  | individual       |
-| team, users, testers, admins, administrators, agents | group |
-| powershell script authors, author*/script author* (pattern) | individual |
+### Legacy requirement values
 
-Fallback: If unmapped and not pattern-matched → value left as-is (validated against schema if required).
+| Input (any case) | Output |
+|------------------|--------|
+| `MUST`, `REQUIRED`, `MANDATORY` | `mandatory` |
+| `SHOULD` | `recommended` |
+| `MAY`, `OPTIONAL` | `optional` |
+| `CRITICAL` | `critical` |
+| `DEPRECATED` | `deprecated` |
 
-### Requirement Mapping
+### Content type
 
-| Legacy Input (any case) | Canonical Output |
-|-------------------------|------------------|
-| MUST, REQUIRED, MANDATORY | mandatory |
-| SHOULD                   | recommended |
-| MAY, OPTIONAL            | optional |
-| CRITICAL                 | critical |
-| DEPRECATED               | deprecated |
-| Free-form short sentence (< 300 chars, contains whitespace) | recommended |
+Valid values: `agent`, `skill`, `instruction`, `prompt`, `workflow`, `knowledge`, `template`,
+`integration`. Anything else fails validation and is skipped; it is not salvaged.
 
-### Content Type Vocabulary
+## Body size
 
-Current valid values: `agent`, `skill`, `instruction`, `prompt`, `workflow`,
-`knowledge`, `template`, `integration`.
+`INDEX_SERVER_BODY_WARN_LENGTH` sets the body limit: default 50,000 characters, clamped to
+1,000–1,000,000. The schema's own ceiling is 1,000,000.
 
-Submitted and persisted records must use one of those values. Values outside the
-canonical taxonomy fail schema/input validation and are reported through the
-existing rejection/quarantine paths.
+| Path | Body over the limit |
+|------|---------------------|
+| `index_add` / `index_import` | Rejected with `body_too_large` and advice to split into linked entries |
+| Loader | Truncated (`bodyTruncated`, soft warning `body:truncated`) |
+| Loader with `INDEX_SERVER_AUTO_SPLIT_OVERSIZED=1` | Split into cross-linked parts (`bodySplit`) |
+| Any path, body at 90–100% of the limit | Accepted, soft warning `body:near-limit` |
 
-### Category & Primary Category Sanitization
+## Normalization
 
-Rules applied to each category token:
+Before validation the loader also maps legacy audience and requirement values (the tables above),
+sanitizes categories, `primaryCategory` and an invalid `id`. Like salvage, these changes are made
+in memory on every load and are not written back.
 
-1. Lowercase
-2. Trim
-3. Replace any char not in `[a-z0-9-_]` with `-`
-4. Collapse consecutive `-` and `_`
-5. Strip leading/trailing `-`
-6. Truncate to 49 chars
-7. Ensure starts & ends with `[a-z0-9]`; if not possible → fallback `uncategorized`
-8. De-duplicate preserving first occurrence
-9. Limit total category list to 25 entries
+**The only load-time rewrite is schema migration.** When `schemaVersion` is missing or older than
+the current one, `migrateInstructionRecord` (`src/versioning/schemaVersion.ts`) runs, and if it
+changed the record the file is rewritten, only over the exact text that was read. A migrated file
+is not rewritten again.
 
-`primaryCategory` undergoes identical sanitization. If present and not already in `categories`, it is appended (after sanitization). If `primaryCategory` becomes empty after sanitization, it is dropped.
+**A read-only server (`INDEX_SERVER_MUTATION=0`) writes nothing while loading**: migration
+rewrites, auto-split part files, `_manifest.json` and `_skipped.json` are all skipped. The
+in-memory result is the same.
 
-### ID Sanitization (Conservative)
+### Category and `primaryCategory` sanitization
 
-Applied only if the existing id fails the validity regex:
+For each category: lowercase; trim; replace any character outside `[a-z0-9-_]` with `-`; collapse
+runs of `-` and of `_`; strip leading and trailing `-`; truncate to 49 characters; if it still does
+not start with a letter or digit, strip the leading characters that are not, and use
+`uncategorized` if nothing is left. Then drop empty values, de-duplicate (first occurrence wins)
+and keep at most 25.
+
+`primaryCategory` gets the same treatment. If it is not in `categories` it is appended; if it
+becomes empty it is dropped.
+
+### `id` sanitization
+
+Only applied when the id fails this pattern:
 
 ```regex
 ^[a-z0-9](?:[a-z0-9-_]{0,118}[a-z0-9])?$
 ```
 
-Steps:
+Then: lowercase, trim,
+replace invalid characters with `-`, collapse runs, strip leading and trailing `-`, truncate to 120
+characters. If the result starts and ends with a letter or digit it replaces the id; otherwise the
+original id is kept (and the file may still be skipped by schema validation).
 
-1. Lowercase
-2. Trim
-3. Replace invalid chars with `-`
-4. Collapse `-` or `_` runs
-5. Strip leading/trailing `-`
-6. Truncate to 120 chars total
-7. Require start & end alphanumeric
+## Seeing what the loader did
 
-If resulting candidate satisfies the regex → accept and rewrite. Otherwise original id is retained (file NOT rewritten for id alone; other rules may still trigger).
+- **Load summary.** Each load logs one `index-summary` event with the scanned, accepted and skipped
+  counts, the skip reasons and the salvage counters.
+- **Skips.** Each skip is logged at WARN as `[index:skip] <file>: <reason>`.
+- **Per-file trace.** `INDEX_SERVER_FILE_TRACE=1` emits `[trace:index:file-end]` with the file,
+  whether it was accepted, and the reason. See [tracing.md](tracing.md).
+- **Normalization audit.** `INDEX_SERVER_NORMALIZATION_LOG=1` appends one JSON line per normalized
+  file and load to `<STATE_ROOT>/logs/index-normalization.log`; set it to a path to write elsewhere.
+  Each record has `ts`, `file`, `originalId`, `finalId` and `changes`, which lists only the changed
+  fields (`id`, `audience`, `requirement`, `categories`, `primaryCategory`) with `before` and
+  `after`. Because normalization is in memory, an unfixed file is logged again on every load: the
+  log is a list of files to fix at the source. Logging never blocks a load.
 
-### Schema Migration
+## The catalog `_manifest.json`
 
-If `schemaVersion` absent or outdated, `migrateInstructionRecord` executes. Migration may add or rename fields; if it changes anything it triggers rewrite. Migration logic is versioned separately; this document governs *post-migration* normalization only.
+After a successful load the loader writes `_manifest.json` into the catalog folder (not in
+read-only mode). It is excluded from later scans and validated against
+`schemas/manifest.schema.json`; a mismatch is logged and never blocks the load.
 
-## Idempotence Guarantee
+| Field | Meaning |
+|-------|---------|
+| `version` | Manifest format version (1) |
+| `generatedAt` | When it was written |
+| `count` | Accepted entries; equals `entries.length` |
+| `hash` | Index hash over `id:sourceHash` in stable order |
+| `summary` | The load summary (acceptance, salvage, reasons) |
+| `entries[]` | `id`, `title`, `priority`, `priorityTier`, `audience`, `requirement`, `sourceHash`, `bodyHash` |
 
-Running loader normalization repeatedly over already-normalized files causes **zero additional rewrites**. This protects against:
+This is separate from the state-root index manifest described in [manifest.md](manifest.md).
 
-- Build pipelines that re-run ingestion many times
-- Concurrent test processes observing the same directory
+## Writing instructions that load cleanly
 
-## Audit Logging (Optional)
+1. `audience`: `individual`, `group` or `all`.
+2. `requirement`: `mandatory`, `critical`, `recommended`, `optional` or `deprecated`.
+3. `priority` 1–100, lower is more important.
+4. Keep `body` under 90% of the limit (45,000 characters by default); split larger content into
+   linked entries.
+5. Keep governance bootstrap and other operational files out of the catalog folder.
 
-Environment variable: `INDEX_SERVER_NORMALIZATION_LOG`
-
-| Value | Behavior |
-|-------|----------|
-| (unset) | Disabled (no overhead except trivial empty array creation) |
-| `1` | Writes to `./logs/normalization-audit.jsonl` (cwd relative) |
-| `<path>` | Writes to explicit file path |
-
-Each JSONL record:
-
-```json
-{
-  "ts": "2025-09-15T01:23:45.678Z",
-  "file": "instruction-name.json",
-  "originalId": "Legacy ID 01",
-  "finalId": "legacy-id-01",
-  "changes": {
-    "id": { "before": "Legacy ID 01", "after": "legacy-id-01" },
-    "audience": { "before": "Developers", "after": "group" },
-    "requirement": { "before": "MUST", "after": "mandatory" },
-    "categories": { "before": ["UI/Flow"], "after": ["ui-flow"] }
-  }
-}
-  ```
-
-  Only mutated keys included. Silent failure (logging never blocks ingestion).
-
-## Safety Considerations
-
-- Rewrites are atomic via single `writeFileSync` (no partial write buffering occurs at this layer; external FS constraints still apply).
-- On Windows transient sharing violations are handled during *read* with retry logic; write failures are ignored to prioritize availability (file stays loadable in its pre-normalized form next cycle).
-- Normalization avoids introducing new required semantic fields to keep backward compatibility with older deployments that may still read data.
-
-## Interaction With Other Processes
-
-| Process / Tool | Interaction |
-|----------------|------------|
-| Groom / Enrich scripts | Still useful for higher-order enrichment (governance metadata population) but no longer required for baseline canonical shape. |
-| Hash-based Index integrity | Normalization ensures stable hash after first load; subsequent loads should keep index hash unchanged unless real content changes. |
-| Graph export | Category sanitization improves deterministic node grouping and prevents orphaned style classes. |
-| Governance hash drift tests | Benefit from reduced spurious drift due to inconsequential token differences. |
-
-## Operational Guidelines
-
-- Enable audit logging only during migrations or after upgrading to a version with expanded normalization rules.
-- Periodically diff new audit lines; unexpected volume indicates upstream content generation issues.
-- If a future rule expansion is planned, bump this document version and list the added rule set in a Change Log section.
-
-## Change Log (Doc)
-
-| Doc Version | Date | Summary |
-|-------------|------|---------|
-| 1.0.0 | 2025-09-14 | Initial publication (audience, requirement, category, primaryCategory, id, migration triggers, audit log). |
-
-## Future Extensions (Planned / Considerations)
-
-- Optional normalization severity stats surfaced through existing diagnostics handler (no new tool method).
-- Safe collapse of near-duplicate category tokens via Levenshtein threshold (opt-in; not implemented; would need explicit gating to avoid false merges).
-- Structured normalization profile hash to detect rule drift across versions.
-
-## Appendix A: Rationale for Always-On Approach
-
-Historically, missing grooming allowed silent drift and test brittleness. Embedding normalization inside ingestion ensures:
-
-- No reliance on external scheduling.
-- Deterministic developer onboarding (clone → run, no prep script).
-- Lower cognitive load for authors contributing instructions.
-
-## Appendix B: Quick Verification Checklist
-
-| Scenario | Expected Outcome |
-|----------|------------------|
-| Add file with audience:"Developers" | Loads; rewritten with audience:"group"; audit line if logging enabled |
-| Add invalid id with spaces | Sanitized to kebab form if regex satisfied; else original retained (may still pass if now valid) |
-| Add category "UI Flow/Graph" | Stored as `ui-flow-graph` (punctuation collapsed) |
-| Add primaryCategory not in categories | Added to categories post-sanitization |
-| Re-run server with no file edits | Zero new audit records |
-
----
-If you need more detail or want to extend rules, update this file first, then implement – documentation is the contract.
+The tests that hold these rules are `src/tests/IndexQuality.spec.ts` (`scanned == accepted +
+skipped`, no enum-drift rejects, salvage counters present, no body over the limit) and
+`src/tests/manifest.spec.ts`. A new salvage rule needs its own counter, a test, and a row in the
+salvage table above.

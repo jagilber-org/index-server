@@ -6,8 +6,12 @@
 // (constitution CQ-2 single responsibility).
 //
 // Counter model:
-//   retrievedCount — instruction surfaced to a caller (search/get/query/export/list).
+//   retrievedCount — instruction explicitly retrieved (get / explicit-id export).
+//                    Legacy: counts recorded before #679 also include the
+//                    search/query top-3 auto-track, which cannot be split out.
 //   appliedCount   — instruction explicitly used / cited by a caller.
+//   impressionCount (#679, kept in indexUsage, not on the entry) — appeared in
+//                    an auto-tracked search/query top-k. Not usage.
 //   usageCount     — DERIVED total = retrievedCount + appliedCount (kept for one
 //                    minor version for backwards compatibility; deprecated).
 

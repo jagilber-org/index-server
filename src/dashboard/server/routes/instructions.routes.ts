@@ -7,11 +7,11 @@
 
 import path from 'node:path';
 import { Router, Request, Response } from 'express';
+import { RE2JS } from 're2js';
 import { getLocalHandler } from '../../../server/registry.js';
 import { ensureLoadedAsync, invalidate, touchIndexVersion, writeEntryAsync, removeEntry, getInstructionsDir, isDuplicateInstructionWriteError, archiveEntry, restoreEntry, purgeEntry, getArchivedEntry, listArchivedEntries, updateArchivedEntry } from '../../../services/indexContext.js';
 import { dashboardAdminAuth } from './adminAuth.js';
-import { handleInstructionsSearch } from '../../../services/handlers.search.js';
-import { ARCHIVE_REASONS, CONTENT_TYPES, InstructionEntry, type ArchiveReason, type ArchiveSource } from '../../../models/instruction.js';
+import { ARCHIVE_REASONS, AUDIENCES, CONTENT_TYPES, InstructionEntry, REQUIREMENTS, STATUSES, type ArchiveReason, type ArchiveSource } from '../../../models/instruction.js';
 import type { RestoreMode } from '../../../services/storage/types.js';
 import { logAudit } from '../../../services/auditLog.js';
 import { AUDIT_ACTIONS } from '../../../services/auditActions.js';
@@ -25,7 +25,24 @@ import {
   validateInstructionInputEnumMembership,
 } from '../../../services/instructionRecordValidation.js';
 import { logError } from '../../../services/logger.js';
+import { revisionOf } from '../../../services/storage/contentRevision.js';
+import { REVISION_SUMMARY_MAX_CHARS } from '../../../services/storage/captureMeta.js';
+import { bumpVersion, createChangeLogEntry } from '../../../services/handlers/instructions.shared.js';
+
+/** changeLog / revision summary for a dashboard body edit that gave none. */
+const DASHBOARD_EDIT_SUMMARY = 'Edited in the dashboard';
+import { parseExpectedRevision, revisionConflictFromError, revisionFailureFromError } from '../../../services/handlers/revisionPrecondition.js';
 import { validatePathContainment } from '../utils/pathContainment.js';
+
+/**
+ * The record as the editor should see it: unset optional fields omitted, as the
+ * JSON backend stores them. SQLite rows carry null for every unset column, and
+ * PUT refuses null ("/rationale: null is not allowed"), so on SQLite the editor
+ * could not save an entry it had just loaded (#867 round 3).
+ */
+function withoutNullFields<T extends object>(entry: T): T {
+  return Object.fromEntries(Object.entries(entry).filter(([, v]) => v !== null)) as T;
+}
 
 /** Validate an instruction name with a defense-in-depth path-containment guard. */
 function safeName(name: string): string {
@@ -46,8 +63,25 @@ function requireInstructionContentObject(content: unknown): Record<string, unkno
   return content as Record<string, unknown>;
 }
 
+/**
+ * Canonical values only for the fields index_add coerces from legacy spellings
+ * (#312). The dashboard used to accept those spellings and then store its own
+ * default instead of the mapped value: requirement "MUST" became "optional",
+ * audience "agents" became "all" (#867 round 4). People editing in the
+ * dashboard are shown the allowed values instead.
+ */
+const DASHBOARD_CANONICAL: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['status', STATUSES], ['audience', AUDIENCES], ['requirement', REQUIREMENTS],
+];
+
 function assertValidDashboardInstructionEnums(content: Record<string, unknown>): void {
   const validationErrors = validateInstructionInputEnumMembership(content);
+  for (const [field, allowed] of DASHBOARD_CANONICAL) {
+    const v = content[field];
+    if (typeof v === 'string' && !allowed.includes(v) && !validationErrors.some((e) => e.startsWith(`/${field}:`))) {
+      validationErrors.push(`/${field}: must be one of ${allowed.join(', ')}`);
+    }
+  }
   if (validationErrors.length) {
     throw new InstructionValidationError(validationErrors);
   }
@@ -140,21 +174,13 @@ function dashboardContentType(value: unknown): InstructionEntry['contentType'] {
 export function createInstructionsRoutes(): Router {
   const router = Router();
 
-  const buildSnippet = (parts: Array<string | undefined>, query: string): string => {
-    const source = parts.filter((part): part is string => typeof part === 'string' && part.trim().length > 0).join('\n');
-    if (!source) return '';
+  const buildSnippet = (source: string, matchStart: number, matchLength: number): string => {
     const snippetWindow = 120;
-    const lowerSource = source.toLowerCase();
-    const lowerQuery = query.toLowerCase();
-    const matchIndex = lowerSource.indexOf(lowerQuery);
-    const start = matchIndex === -1 ? 0 : Math.max(0, matchIndex - snippetWindow);
-    const end = matchIndex === -1 ? Math.min(source.length, 240) : Math.min(source.length, matchIndex + lowerQuery.length + snippetWindow);
-    let snippet = source.slice(start, end).replace(/\s+/g, ' ').trim();
-    if (!snippet) return '';
-    if (matchIndex !== -1) {
-      snippet = snippet.replace(new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), match => `**${match}**`);
-    }
-    return snippet;
+    const start = Math.max(0, matchStart - snippetWindow);
+    const matchEnd = matchStart + Math.min(matchLength, 256);
+    const matched = source.slice(matchStart, matchEnd);
+    return (source.slice(start, matchStart) + (matched ? `**${matched}**` : '') +
+      source.slice(matchEnd, matchEnd + snippetWindow)).replace(/\s+/g, ' ').trim();
   };
 
   /**
@@ -196,44 +222,48 @@ export function createInstructionsRoutes(): Router {
   });
 
   /**
-   * GET /api/instructions_search?q=term&limit=20
+  * GET /api/instructions_search?q=term&limit=20[&mode=regex]
    */
   router.get('/instructions_search', async (req: Request, res: Response) => { // lgtm[js/missing-rate-limiting] — parent router applies rate-limit
     try {
       const qRaw = String(req.query.q || '').trim();
-      const query = qRaw.slice(0, 256);
+      const isRegex = req.query.mode === 'regex';
+      const isQuoted = !isRegex && qRaw.length >= 2 && qRaw.startsWith('"') && qRaw.endsWith('"');
+      const query = isQuoted ? qRaw.slice(1, -1).trim() : qRaw;
       const limitRaw = parseInt(String(req.query.limit || '20'), 10);
       const limit = Math.min(100, Math.max(1, isNaN(limitRaw) ? 20 : limitRaw));
       if (!query || query.length < 2) {
         return res.json({ success: true, query, count: 0, results: [], note: 'query_too_short' });
       }
-      const searchResult = await handleInstructionsSearch({
-        keywords: [query],
-        limit,
-        includeCategories: true,
-      });
+      if (query.length > 256) {
+        return res.status(400).json({ success: false, error: 'Search text must not exceed 256 characters' });
+      }
+      let pattern: RE2JS;
+      try {
+        pattern = RE2JS.compile(isRegex ? query : RE2JS.quote(query), RE2JS.CASE_INSENSITIVE);
+      } catch {
+        return res.status(400).json({ success: false, error: 'Invalid regex: check syntax; lookaround and backreferences are not supported' });
+      }
+      const normalizedId = isRegex || isQuoted ? undefined : query.toLowerCase().replace(/\s+/g, '-');
       const state = (res.locals as IndexLocals).indexState;
       const results: Array<{ name: string; categories: string[]; size: number; mtime: number; snippet: string }> = [];
-      for (const match of searchResult.results) {
-        try {
-          const entry = state.byId.get(match.instructionId);
-          if (!entry) continue;
-          const bodyStr = typeof entry.body === 'string' ? entry.body : '';
-          const snippet = buildSnippet([
-            entry.id,
-            entry.title,
-            entry.semanticSummary,
-            entry.categories.join(' '),
-            entry.body,
-          ], query);
+      for (const entry of state.list) {
+        const body = entry.body ?? '';
+        const fields = [entry.id, entry.title, entry.semanticSummary ?? '', ...entry.categories, body];
+        for (const field of fields) {
+          const matcher = pattern.matcher(field);
+          const matched = matcher.find();
+          if (!matched && !(normalizedId === entry.id.toLowerCase() && field === entry.id)) continue;
           results.push({
             name: entry.id,
             categories: entry.categories.slice(0, 10),
-            size: Buffer.byteLength(bodyStr, 'utf8'),
+            size: Buffer.byteLength(body, 'utf8'),
             mtime: entry.updatedAt ? new Date(entry.updatedAt).getTime() : Date.now(),
-            snippet,
+            snippet: matched ? buildSnippet(field, matcher.start(), matcher.end() - matcher.start()) : `**${entry.id}**`,
           });
-        } catch { /* skip file on error */ }
+          break;
+        }
+        if (results.length === limit) break;
       }
       res.json({ success: true, query, count: results.length, results, timestamp: Date.now() });
     } catch (error) {
@@ -280,7 +310,7 @@ export function createInstructionsRoutes(): Router {
       const st = (res.locals as IndexLocals).indexState;
       const entry = st.byId.get(id);
       if (!entry) return res.status(404).json({ success: false, error: 'Not found' });
-      res.json({ success: true, content: entry, timestamp: Date.now() });
+      res.json({ success: true, content: withoutNullFields(entry), timestamp: Date.now() });
     } catch (error) {
       if (isInstructionValidationError(error)) {
         return validationErrorResponse(res, error);
@@ -323,7 +353,7 @@ export function createInstructionsRoutes(): Router {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
-      await writeEntryAsync(entry, { createOnly: true }); // lgtm[js/http-to-file-access] — writes to config-controlled instructions directory
+      await writeEntryAsync(entry, { createOnly: true, mutation: 'dashboard' }); // lgtm[js/http-to-file-access] — writes to config-controlled instructions directory
       touchIndexVersion();
       invalidate();
       const reloaded = await ensureLoadedAsync();
@@ -360,6 +390,12 @@ export function createInstructionsRoutes(): Router {
       const { content } = req.body || {};
       const id = safeName(req.params.name);
       if (!content) return res.status(400).json({ success: false, error: 'Missing content' });
+      const rawSummary = (req.body || {}).summary;
+      if (rawSummary !== undefined && typeof rawSummary !== 'string') return res.status(400).json({ success: false, error: 'invalid_params', message: 'summary must be a string' });
+      const summary = typeof rawSummary === 'string' ? rawSummary.trim() : '';
+      if (summary.length > REVISION_SUMMARY_MAX_CHARS) return res.status(400).json({ success: false, error: 'invalid_params', message: `summary must be at most ${REVISION_SUMMARY_MAX_CHARS} chars` });
+      const expected = parseExpectedRevision((req.body || {}).expectedRevision);
+      if (expected.invalid) return res.status(400).json({ success: false, error: 'invalid_params', message: expected.invalid });
       const contentObj = requireInstructionContentObject(content);
       assertValidDashboardInstructionEnums(contentObj);
       assertValidDashboardInstructionShape(contentObj);
@@ -373,7 +409,20 @@ export function createInstructionsRoutes(): Router {
         id, // preserve id
         updatedAt: new Date().toISOString(),
       };
-      await writeEntryAsync(updated); // lgtm[js/http-to-file-access] — writes to config-controlled instructions directory
+      // As index_patch does for agents: a body change bumps the patch version and
+      // records why, unless the editor set the version itself. Metadata-only and
+      // no-op saves keep the version, so an unchanged save still writes nothing.
+      const bodyChanged = typeof contentObj.body === 'string' && contentObj.body !== existing.body;
+      const versionSetByCaller = typeof contentObj.version === 'string' && contentObj.version !== existing.version;
+      if (bodyChanged && !versionSetByCaller) {
+        const next = bumpVersion(existing.version, 'patch');
+        if (next !== existing.version) {
+          updated.version = next;
+          updated.changeLog = [...(existing.changeLog || []), createChangeLogEntry(next, summary || DASHBOARD_EDIT_SUMMARY)];
+        }
+      }
+      // design §5.2: a client read-modify-write, conditioned on the caller's revision, else the one read.
+      await writeEntryAsync(updated, { expectedRevision: expected.value ?? revisionOf(existing), mutation: 'dashboard', summary: summary || (bodyChanged ? DASHBOARD_EDIT_SUMMARY : undefined) }); // lgtm[js/http-to-file-access] — writes to config-controlled instructions directory
       touchIndexVersion();
       invalidate();
       const reloaded = await ensureLoadedAsync();
@@ -388,6 +437,8 @@ export function createInstructionsRoutes(): Router {
       if (isInstructionValidationError(error)) {
         return validationErrorResponse(res, error);
       }
+      const conflict = revisionFailureFromError('patch', error) ?? revisionConflictFromError('patch', error);
+      if (conflict) return res.status(409).json({ success: false, ...conflict });
       logError('[API] Failed to update instruction:', error);
       res.status(500).json({ success: false, error: 'Failed to update instruction' });
     }
@@ -401,16 +452,19 @@ export function createInstructionsRoutes(): Router {
       const id = safeName(req.params.name);
       const st = (res.locals as IndexLocals).indexState;
       if (!st.byId.has(id)) return res.status(404).json({ success: false, error: 'Not found' });
-      removeEntry(id);
+      // #668 S11 (§8.1): a dashboard delete is a default-mode remove: it keeps the deleted content as a revision.
+      removeEntry(id, 'retain');
       touchIndexVersion();
       invalidate();
       await ensureLoadedAsync();
-      logAudit('remove', [id], { via: 'dashboard' });
+      logAudit('remove', [id], { via: 'dashboard', mode: 'delete' });
       res.json({ success: true, message: 'Instruction deleted', timestamp: Date.now() });
     } catch (error) {
       if (isInstructionValidationError(error)) {
         return validationErrorResponse(res, error);
       }
+      const historyConflict = revisionConflictFromError('remove', error); // S11 R2
+      if (historyConflict) return res.status(409).json({ success: false, ...historyConflict });
       logError('[API] Failed to delete instruction:', error);
       res.status(500).json({ success: false, error: 'Failed to delete instruction' });
     }
@@ -476,7 +530,7 @@ export function createInstructionsRoutes(): Router {
       const id = safeName(req.params.name);
       const entry = getArchivedEntry(id);
       if (!entry) return res.status(404).json({ success: false, error: 'Not found' });
-      res.json({ success: true, entry, archived: true, timestamp: Date.now() });
+      res.json({ success: true, entry: withoutNullFields(entry), archived: true, timestamp: Date.now() });
     } catch (error) {
       if (isInstructionValidationError(error)) return validationErrorResponse(res, error);
       logError('[API] Failed to load archived instruction:', error);
@@ -499,6 +553,8 @@ export function createInstructionsRoutes(): Router {
       const id = safeName(req.params.name);
       const { content } = req.body || {};
       if (!content) return res.status(400).json({ success: false, error: 'Missing content' });
+      const expected = parseExpectedRevision((req.body || {}).expectedRevision);
+      if (expected.invalid) return res.status(400).json({ success: false, error: 'invalid_params', message: expected.invalid });
       const contentObj = requireInstructionContentObject(content);
       assertValidDashboardInstructionEnums(contentObj);
       assertValidDashboardInstructionShape(contentObj);
@@ -524,7 +580,8 @@ export function createInstructionsRoutes(): Router {
         restoreEligible: existing.restoreEligible,
         updatedAt: new Date().toISOString(),
       };
-      updateArchivedEntry(updated);
+      // design §5.2: a client read-modify-write, conditioned on the caller's revision, else the one read.
+      updateArchivedEntry(updated, { expectedRevision: expected.value ?? revisionOf(existing) });
       logAudit(AUDIT_ACTIONS.ARCHIVE_EDIT, [id], {
         via: 'dashboard',
         archiveReason: existing.archiveReason,
@@ -541,6 +598,8 @@ export function createInstructionsRoutes(): Router {
       });
     } catch (error) {
       if (isInstructionValidationError(error)) return validationErrorResponse(res, error);
+      const conflict = revisionFailureFromError(AUDIT_ACTIONS.ARCHIVE_EDIT, error) ?? revisionConflictFromError(AUDIT_ACTIONS.ARCHIVE_EDIT, error);
+      if (conflict) return res.status(409).json({ success: false, ...conflict });
       logError('[API] Failed to update archived instruction:', error);
       res.status(500).json({ success: false, error: 'Failed to update archived instruction' });
     }

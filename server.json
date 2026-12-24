@@ -1,17 +1,18 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.jagilber-org/index-server",
+  "title": "Index Server",
   "description": "MCP instruction indexing server with search, CRUD, validation, and cross-repo knowledge promotion.",
   "repository": {
     "url": "https://github.com/jagilber-org/index-server",
     "source": "github"
   },
-  "version": "1.42.4",
+  "version": "1.50.0-rc.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@jagilber-org/index-server",
-      "version": "1.42.4",
+      "version": "1.50.0-rc.1",
       "transport": {
         "type": "stdio"
       }

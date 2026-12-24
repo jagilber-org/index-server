@@ -24,7 +24,8 @@ BASE_URL="${INDEX_SERVER_URL:-http://localhost:8787}"
 BASE_URL="${BASE_URL%/}"
 ADMIN_KEY="${INDEX_SERVER_ADMIN_API_KEY:-}"
 
-CURL_OPTS=(-s -S --fail-with-body -H "Content-Type: application/json")
+# X-Index-Server: CSRF proof the dashboard requires on state-changing requests (#672).
+CURL_OPTS=(-s -S --fail-with-body -H "Content-Type: application/json" -H "X-Index-Server: 1")
 if [ -n "$ADMIN_KEY" ]; then
     CURL_OPTS+=(-H "Authorization: Bearer ${ADMIN_KEY}")
 fi

@@ -349,7 +349,7 @@
       <div class="msg-card priority-${priority}${selectedClass}" data-id="${esc(m.id)}">
         <div class="msg-card-header">
           <input type="checkbox" class="msg-card-checkbox" ${checked}
-                 data-action="toggle-select" data-id="${esc(m.id)}" />
+                 data-action="toggle-select" data-id="${esc(m.id)}" aria-label="Select message from ${esc(m.sender)}" />
           <span class="msg-card-sender">${esc(m.sender)}</span>
           <span class="msg-card-route">
             <span class="channel-tag">#${esc(m.channel)}</span>

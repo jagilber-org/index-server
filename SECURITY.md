@@ -51,12 +51,12 @@ If the post-merge audit reveals problems, a follow-up fix must be prioritized im
 ## Security Practices
 
 - **Pre-commit hooks** scan for secrets and PII before code leaves the developer machine
-- **Bootstrap gating** — all mutation operations require explicit bootstrap confirmation
-- **Audit logging** — every Index mutation is logged with timestamp, action, and actor
+- **First-write confirmation (a prompt, not a lock)** — on a new catalog that holds only its starter entries, the first change to the catalog is refused until it is confirmed with `index_dispatch` `bootstrapRequest` and `bootstrapConfirm`. The server returns the one-time token to the calling agent and tells it to ask its user, so it is a prompt for a human decision; it does not stop an agent that confirms on its own. A catalog that already holds your own entries is never asked.
+- **Read-only switches** — `INDEX_SERVER_MUTATION=0` refuses every write; this is the control to use when writes must not happen. `INDEX_SERVER_REFERENCE_MODE=1` refuses the 17 tools that change the catalog, on every route, and still allows usage tracking and feedback.
+- **Audit logging** — every change to the catalog is logged with timestamp, action, and actor
 - **Content scanning** — automated checks before public publishing via dual-repo workflow
-- **Mutation controls** — `INDEX_SERVER_MUTATION=0` forces a read-only runtime when you need to disable write operations explicitly
-- **Auth key support** — `INDEX_SERVER_AUTH_KEY` is documented as an environment variable for dashboard and API access but is **not enforced at runtime** — the server does not check or validate this key on any request path. This is an experimental placeholder. Do not rely on this setting for access control. See [CODE_SECURITY_REVIEW.md](CODE_SECURITY_REVIEW.md) § Security Gaps for implementation status.
+- **Auth key support** — `INDEX_SERVER_AUTH_KEY` is documented as an environment variable for dashboard and API access but is **not enforced at runtime** — the server does not check or validate this key on any request path. This is an experimental placeholder. Do not rely on this setting for access control. To protect the dashboard's write endpoints, set `INDEX_SERVER_ADMIN_API_KEY` (see [configuration.md](docs/configuration.md)).
 
 ## Hardening Notes
 
-This project includes enterprise hardening features (localhost-only dashboard binding, bootstrap gating, audit logging, mutation controls, pre-commit secret scanning). Keep any future auth secrets private. Avoid committing credentials or tokens.
+This project includes enterprise hardening features (localhost-only dashboard binding, read-only and reference modes, first-write confirmation, audit logging, pre-commit secret scanning). Keep any future auth secrets private. Avoid committing credentials or tokens.

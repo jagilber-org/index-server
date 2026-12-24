@@ -99,6 +99,7 @@ describe('Dashboard backup file import', () => {
         headers: {
           'Content-Type': 'application/zip',
           'X-Backup-Filename': path.basename(uploadedBackupPath),
+          'X-Index-Server': '1',
         },
         body: fs.readFileSync(uploadedBackupPath), // lgtm[js/file-access-to-http] — test fixture upload from controlled temp path
       });
@@ -118,7 +119,7 @@ describe('Dashboard backup file import', () => {
 
       const restoreResponse = await fetch(`${baseUrl}/api/admin/maintenance/restore`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Index-Server': '1' },
         body: JSON.stringify({ backupId }),
       });
 
@@ -196,6 +197,7 @@ describe('Dashboard backup file import', () => {
         headers: {
           'Content-Type': 'application/zip',
           'X-Backup-Filename': path.basename(uploadedBackupPath),
+          'X-Index-Server': '1',
         },
         body: fs.readFileSync(uploadedBackupPath),
       });
@@ -269,7 +271,7 @@ describe('Dashboard backup file import', () => {
 
       const response = await fetch(`${baseUrl}/api/admin/maintenance/backup/import?restore=1`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Index-Server': '1' },
         body: JSON.stringify(bundle),
       });
       expect(response.ok).toBe(true);

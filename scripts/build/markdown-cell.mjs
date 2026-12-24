@@ -1,7 +1,7 @@
 /**
  * Markdown table-cell escaping, extracted from `generate-tools-doc.mjs` (#587)
  * so a second generator can use it without executing that script's top-level
- * side effects (it writes `docs/TOOLS-GENERATED.md` on import).
+ * side effects (it writes `docs/tools_generated.md` on import).
  *
  * Contract is unchanged and still pinned by
  * `src/tests/generateToolsDocSanitization.spec.ts`, which imports the symbol
@@ -33,7 +33,8 @@ export function escapeMarkdownTableCell(text) {
   // Collapse any newline sequence to a markdown line-break tag so the
   // table row stays on one physical line.
   s = s.replace(/\r\n|\r|\n/g, '<br>');
-  // Escape the markdown cell separator.
-  s = s.replace(/\|/g, '\\|');
+  // Escape the markdown cell separator, and the backslash that escapes it:
+  // left alone, an input ending in a backslash would un-escape our own `\|`.
+  s = s.replace(/[\\|]/g, '\\$&');
   return s;
 }

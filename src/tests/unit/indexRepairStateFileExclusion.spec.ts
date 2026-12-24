@@ -39,7 +39,7 @@ describe('index_repair excludes bootstrap gating state files', () => {
     fs.mkdirSync(INST_DIR, { recursive: true });
     process.env.INDEX_SERVER_DIR = INST_DIR;
     process.env.INDEX_SERVER_MUTATION = '1';
-    delete process.env.INDEX_SERVER_STORAGE_BACKEND;
+    process.env.INDEX_SERVER_STORAGE_BACKEND = 'json'; // 1.50: unset now means the new-install default
     reloadRuntimeConfig();
     await import('../../services/handlers/instructions.groom.js');
     forceBootstrapConfirmForTests('repair-state-exclusion');

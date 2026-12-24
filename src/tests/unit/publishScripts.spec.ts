@@ -342,9 +342,10 @@ describe('publish script hardening', () => {
       expect(src).not.toContain("Specify -DirectPublish, -CreateReviewRepo, or -CreatePR to choose a delivery mode.");
     });
 
-    it('Invoke-ReleaseWorkflow.ps1 treats missing delivery mode as CreatePR while preserving explicit modes', () => {
+    it('Invoke-ReleaseWorkflow.ps1 prepares only without a delivery switch while preserving explicit modes (#867)', () => {
       const src = fs.readFileSync(RELEASE_WORKFLOW_PATH, 'utf8');
-      expect(src).toContain("return 'CreatePR'");
+      expect(src).toContain("return 'PrepareOnly'");
+      expect(src).toContain("if ($CreatePR) { return 'CreatePR' }");
       expect(src).toContain("$publishArgs['CreatePR'] = $true");
       expect(src).toContain("$publishArgs['DirectPublish'] = $true");
       expect(src).toContain("$publishArgs['CreateReviewRepo'] = $true");
@@ -387,7 +388,10 @@ describe('publish script hardening', () => {
 
     it('deploy-local.ps1 avoids destructive npm ci when runtime node_modules already exists', () => {
       const src = fs.readFileSync(DEPLOY_LOCAL_PATH, 'utf8');
-      expect(src).toContain("Preserving existing node_modules folder");
+      // #867: -Overwrite now removes only deploy-owned items (Clear-DeployDestination.ps1),
+      // so node_modules is kept by construction rather than by a keep-list entry.
+      const helper = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'deploy', 'Clear-DeployDestination.ps1'), 'utf8');
+      expect(helper).not.toMatch(/'node_modules'/);
       expect(src).toContain("if(Test-Path $nodeModulesPath)");
       expect(src).toContain("npm install --omit=dev");
       expect(src).toContain("npm ci --omit=dev");
@@ -400,7 +404,10 @@ describe('publish script hardening', () => {
       const src = fs.readFileSync(PRECOMMIT_WORKFLOW_PATH, 'utf8');
       expect(src).toContain('pre-commit run --from-ref "$BASE_SHA" --to-ref "$HEAD_SHA" --hook-stage pre-push');
       expect(src).toContain('pre-commit run --all-files --hook-stage pre-push');
-      expect(src).toContain('pip install pre-commit detect-secrets ggshield');
+      // #867 F012: the tooling is installed from a pinned, hashed requirements file.
+      expect(src).toContain('pip install --require-hashes -r .github/precommit-tooling/requirements.txt');
+      const req = fs.readFileSync(path.join(path.dirname(PRECOMMIT_WORKFLOW_PATH), '..', 'precommit-tooling', 'requirements.txt'), 'utf8');
+      for (const name of ['pre-commit', 'detect-secrets', 'ggshield']) expect(req).toMatch(new RegExp(`^${name}==`, 'm'));
     });
 
     it('GGShield push report generation remains advisory while pre-push replay stays strict', () => {

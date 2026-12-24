@@ -10,7 +10,26 @@ import { incrementCounter } from '../features';
 import { getRuntimeConfig } from '../../config/runtimeConfig';
 import { emitTrace } from '../tracing';
 import { handleInstructionsSearch } from '../handlers.search';
-import { applyBodyPagination, lightenItems, limitResponseSize, traceEnvSnapshot, traceInstructionVisibility, traceVisibility } from './instructions.shared';
+import { applyBodyPagination, INVALID_ID_REASON, isCallerInstructionId, lightenItems, limitResponseSize, traceEnvSnapshot, traceInstructionVisibility, traceVisibility } from './instructions.shared';
+import { revisionReadActions } from './instructions.revisions';
+import { exportIdsRefusal, exportRevisionHistory } from '../revisionExchange';
+import { getStoreForDir } from '../storage/storeHandles';
+
+/**
+ * Epic #668 S9: export with includeHistory returns the §12 document (revisionExchange.ts).
+ * Every id passes the §6.1 path function before anything is read, and the
+ * document is never cut by limitResponseSize: the 50-id cap is its bound (R9).
+ */
+function exportWithHistory(ids: unknown, includeArchived: boolean): Record<string, unknown> {
+  const refused = exportIdsRefusal(ids);
+  if (refused) return refused;
+  const dir = getInstructionsDir();
+  if (!(ids as string[]).every(id => isCallerInstructionId(id, dir))) return { error: 'invalid_params', action: 'export', reason: INVALID_ID_REASON };
+  const st = ensureLoaded();
+  const store = getStoreForDir(dir);
+  if (!store) return { error: 'catalog_store_unavailable', action: 'export', reason: 'the catalog store could not be opened; see the server log' };
+  return exportRevisionHistory(store, ids as string[], id => st.byId.get(id), includeArchived);
+}
 
 // Legacy individual instruction handlers removed in favor of unified dispatcher (index_dispatch).
 // Internal implementation functions retained below for dispatcher direct invocation.
@@ -101,7 +120,9 @@ export const instructionActions = {
       fields: p.fields,
       mode: p.mode,
       limit: p.limit,
-      includeCategories: p.includeCategories ?? true,
+      // #732: no default of its own. index_search's default (false) applies to both tools,
+      // so the same arguments give the same results through either.
+      includeCategories: p.includeCategories,
       caseSensitive: p.caseSensitive,
       contentType: p.contentType,
     });
@@ -130,7 +151,8 @@ export const instructionActions = {
   diff: (p: { clientHash?: string; known?: { id: string; sourceHash: string }[] }) => {
     const st = ensureLoaded(); const clientHash = p.clientHash; const known = p.known; if (!known && clientHash && clientHash === st.hash) return { upToDate: true, hash: st.hash }; if (known) { const map = new Map<string, string>(); for (const k of known) { if (k && k.id && !map.has(k.id)) map.set(k.id, k.sourceHash); } const added: InstructionEntry[] = []; const updated: InstructionEntry[] = []; const removed: string[] = []; for (const e of st.list) { const prev = map.get(e.id); if (prev === undefined) added.push(e); else if (prev !== e.sourceHash) updated.push(e); } for (const id of map.keys()) { if (!st.byId.has(id)) removed.push(id); } if (!added.length && !updated.length && !removed.length && clientHash === st.hash) return { upToDate: true, hash: st.hash }; return { hash: st.hash, added, updated, removed }; } if (!clientHash || clientHash !== st.hash) return { hash: st.hash, changed: st.list }; return { upToDate: true, hash: st.hash };
   },
-  export: (p: { ids?: string[]; metaOnly?: boolean }) => {
+  export: (p: { ids?: string[]; metaOnly?: boolean; includeHistory?: boolean; includeArchived?: boolean }) => {
+    if (p?.includeHistory === true) return exportWithHistory(p.ids, p.includeArchived === true);
     const st = ensureLoaded(); let items = st.list; if (p?.ids?.length) { const want = new Set(p.ids); items = items.filter(i => want.has(i.id)); } if (p?.metaOnly) { items = items.map(i => ({ ...i, body: '' })); } return limitResponseSize({ hash: st.hash, count: items.length, items });
   },
   query: (p: { categoriesAll?: string[]; categoriesAny?: string[]; excludeCategories?: string[]; contentType?: string; priorityMin?: number; priorityMax?: number; priorityTiers?: PriorityTier[]; requirements?: InstructionEntry['requirement'][]; text?: string; limit?: number; offset?: number }) => {
@@ -194,7 +216,9 @@ export const instructionActions = {
   },
   dir: () => {
     const dir = getInstructionsDir(); const st = ensureLoaded(); const files = st.list.map(e => `${e.id}.json`).sort(); return { dir, filesCount: files.length, files };
-  }
+  },
+  // Epic #668 S6: listRevisions, getRevision, diffRevisions, revisionStatus (design §9).
+  ...revisionReadActions,
 };
 
 // Deep inspection (diagnostics) — reads from store, not disk
@@ -204,6 +228,8 @@ registerHandler('index_inspect', (p: { id: string }) => {
   const st = ensureLoaded();
   const entry = st.byId.get(id);
   if (!entry) {
+    // The disk probe below resolves <dir>/<id>.json: a traversal id would test any file's existence.
+    if (!isCallerInstructionId(id)) return { error: 'invalid_params', reason: INVALID_ID_REASON, action: 'index_inspect' };
     // Check if the file exists on disk but was skipped during load (#208)
     const dir = getInstructionsDir();
     const filePath = path.join(dir, `${id}.json`);

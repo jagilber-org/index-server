@@ -2,7 +2,7 @@ import { test, expect, Page } from '@playwright/test';
 
 /**
  * Dashboard global search e2e tests.
- * Validates: keyword search, regex search, error handling, result display.
+ * Validates: literal search, regex search, error handling, result display.
  * Requires a running dashboard server at baseURL (default http://127.0.0.1:8787).
  * Tests skip gracefully if the server is not reachable.
  * Fixes: https://github.com/jagilber-org/index-server/issues/6
@@ -25,7 +25,7 @@ async function apiRequest(page: Page, method: string, urlPath: string, body?: ob
   const baseURL = page.url().replace(/\/admin.*$/, '');
   const resp = await page.request.fetch(`${baseURL}${urlPath}`, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Index-Server': '1' },
     data: body ? JSON.stringify(body) : undefined,
   });
   let json: unknown = null;
@@ -58,30 +58,26 @@ test.describe('Dashboard Global Search @baseline', () => {
     try { await apiRequest(page, 'DELETE', `/api/instructions/${TEST_ID}`); } catch { /* cleanup */ }
   });
 
-  test('global keyword search returns matching results', async ({ page }) => {
+  test('global literal search finds a body phrase with and without quotes', async ({ page }) => {
     // Create a test instruction with a unique keyword
-    await apiRequest(page, 'POST', '/api/instructions', {
+    const phrase = 'unique search marker xyzzy';
+    const created = await apiRequest(page, 'POST', '/api/instructions', {
       name: TEST_ID,
-      content: { id: TEST_ID, title: 'Playwright Search Validation', body: 'unique-search-marker-xyzzy for global search test', priority: 50, categories: ['test-search'], schemaVersion: '4' },
+      content: { id: TEST_ID, title: 'Playwright Search Validation', body: `${phrase} for global search test`, priority: 50, categories: ['test-search'], schemaVersion: '4' },
     });
+    expect(created.status).toBe(200);
 
     await navigateToInstructions(page);
 
-    // Perform global keyword search
     const searchInput = page.locator('#instruction-global-search');
-    await searchInput.fill('unique-search-marker-xyzzy');
-    await page.click('#instruction-global-search-btn');
-
-    // Wait for results to render
     const resultsEl = page.locator('#instruction-global-results');
-    await page.waitForFunction(() => {
-      const el = document.getElementById('instruction-global-results');
-      return el && el.children.length > 0 && !el.textContent!.includes('Searching');
-    }, { timeout: 10000 });
-
-    // Verify results contain our test instruction
-    const resultsText = await resultsEl.textContent();
-    expect(resultsText).toContain(TEST_ID);
+    for (const query of [phrase, `"${phrase}"`]) {
+      await searchInput.fill(query);
+      await page.click('#instruction-global-search-btn');
+      await expect(resultsEl.locator('.instruction-global-result')).toHaveCount(1);
+      await expect(resultsEl).toContainText(TEST_ID);
+      await expect(resultsEl.locator('mark')).toHaveText(phrase);
+    }
   });
 
   test('global keyword search does not return error', async ({ page }) => {
@@ -106,7 +102,7 @@ test.describe('Dashboard Global Search @baseline', () => {
     expect(text).not.toContain('Search failed');
   });
 
-  test('global regex search filters client-side', async ({ page }) => {
+  test('global regex search finds and highlights body-only matches', async ({ page }) => {
     await apiRequest(page, 'POST', '/api/instructions', {
       name: TEST_ID,
       content: { id: TEST_ID, title: 'Regex Search Target', body: 'regex-marker-abc123', priority: 50, categories: ['test-regex'], schemaVersion: '4' },
@@ -120,7 +116,7 @@ test.describe('Dashboard Global Search @baseline', () => {
 
     // Search with regex pattern
     const searchInput = page.locator('#instruction-global-search');
-    await searchInput.fill('e2e-search-test-\\d+');
+    await searchInput.fill('regex-marker-abc\\d+');
     await page.click('#instruction-global-search-btn');
 
     // Wait for results
@@ -130,9 +126,9 @@ test.describe('Dashboard Global Search @baseline', () => {
     }, { timeout: 10000 });
 
     const resultsEl = page.locator('#instruction-global-results');
-    const text = await resultsEl.textContent();
-    // Regex mode should show [regex] indicator and find our instruction
-    expect(text).toContain('[regex]');
+    await expect(resultsEl).toContainText('[regex]');
+    await expect(resultsEl).toContainText(TEST_ID);
+    await expect(resultsEl.locator('mark')).toHaveText('regex-marker-abc123');
   });
 
   test('global search Enter key triggers search', async ({ page }) => {

@@ -14,15 +14,21 @@ import schema from '../../schemas/instruction.schema.json';
 import { emitTrace, traceEnabled } from './tracing';
 import { getRuntimeConfig } from '../config/runtimeConfig';
 import { splitOversizedEntry } from './autoSplit';
-import { logWarn } from './logger.js';
+import { commitAutoSplit } from './storage/autoSplitStore';
+import { rewriteMigratedRecord } from './storage/migrationRewrite';
+import { recoverRevisionJournalOnce } from './storage/jsonRevisionJournal';
+import { PreconditionFailedError, revisionOf } from './storage/contentRevision';
+import { RevisionConflictError } from './storage/revisionRecord';
+import { log, logWarn } from './logger.js';
 import { GOVERNANCE_DENYLIST_REASON, isGovernanceDeniedBasename } from './governanceDenylist';
-import { looksLikeInstruction } from './handlers/instructions.shared';
+import { computeSourceHash, looksLikeInstruction } from './handlers/instructions.shared';
 
 export interface IndexLoadResult {
   entries: InstructionEntry[];
   errors: { file: string; error: string }[];
   hash: string; // combined index hash
-  debug?: { scanned: number; accepted: number; skipped: number; trace?: { file:string; accepted:boolean; reason?:string }[] };
+  // `id` on an accepted file's trace row is the id the loader accepted it under (after id sanitization).
+  debug?: { scanned: number; accepted: number; skipped: number; trace?: { file:string; accepted:boolean; reason?:string; id?:string }[] };
   summary?: IndexLoadSummary;
 }
 
@@ -51,26 +57,47 @@ function isRetryableLoadError(error: string): boolean {
   return /empty file transient|unexpected end of json input|eprem|ebusy|eacces|enoent/i.test(error);
 }
 
+const rewriteWarned = new Set<string>();
+/** One stackless WARN per file per process (OB-5, OB-6): the next writing load migrates it again. */
+function warnRewriteFailedOnce(file: string, err: unknown): void {
+  if(rewriteWarned.has(file)) return;
+  rewriteWarned.add(file);
+  log('WARN', `[index:migrate] ${file}: migrated record not rewritten (${(err as Error)?.message ?? String(err)}); it is migrated in memory again on the next load`);
+}
+
 export class IndexLoader {
-  constructor(private readonly baseDir: string = getRuntimeConfig().index.baseDir, private readonly classifier = new ClassificationService()){}
+  /**
+   * `noWrites`: load without any load-time write, as a read-only runtime does
+   * (#673). Under the sqlite backend the JSON dir is not the source of truth
+   * (#683), so the read fallback must never rewrite it.
+   * `fileTrace`: record every scanned file's decision in `debug.trace`
+   * whatever INDEX_SERVER_FILE_TRACE says, so a caller can tell which file the
+   * loader accepted (the JSON → SQLite migration, #775).
+   * `ignoreMaxFiles`: scan every file, ignoring INDEX_SERVER_MAX_FILES. The
+   * cap is a JSON-runtime performance limit; SQLite has none (#775).
+   * `onProgress`: files scanned so far and the total, every 100 files and at
+   * the end (catalog preparation reports "upgrading records: N of M", #867).
+   */
+  constructor(private readonly baseDir: string = getRuntimeConfig().index.baseDir, private readonly classifier = new ClassificationService(), private readonly opts: { noWrites?: boolean; fileTrace?: boolean; ignoreMaxFiles?: boolean; onProgress?: (done: number, total: number) => void } = {}){}
 
   /**
    * Robust JSON file reader with retry/backoff for transient Windows / network FS issues (EPERM/EBUSY/EACCES)
    * and partial write races (empty file or truncated JSON). Ensures we rarely skip valid instructions due
    * to momentary locks while another process is atomically renaming/writing.
+   * `text` is the file exactly as read, so a later rewrite can tell whether it changed since.
    */
-  private readJsonWithRetry(file: string): unknown {
+  private readJsonWithRetry(file: string): { value: unknown; text: string } {
     const { attempts } = getRuntimeConfig().index.readRetries;
     const maxAttempts = Math.max(1, attempts);
     let lastErr: unknown = null;
     for(let attempt=1; attempt<=maxAttempts; attempt++){
       try {
-        let raw = fs.readFileSync(file,'utf8');
+        const text = fs.readFileSync(file,'utf8');
         // Strip UTF-8 BOM (U+FEFF) — PowerShell and some editors write BOM by default which breaks JSON.parse
-        if(raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1);
+        const raw = text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
         // Treat empty content as transient (likely race) unless final attempt
-        if(!raw.trim()){ if(attempt===maxAttempts) return {}; throw new Error('empty file transient'); }
-        return JSON.parse(raw) as unknown;
+        if(!raw.trim()){ if(attempt===maxAttempts) return { value: {}, text }; throw new Error('empty file transient'); }
+        return { value: JSON.parse(raw) as unknown, text };
       } catch(err){
         const code = (err as NodeJS.ErrnoException).code;
         const transient = code==='EPERM' || code==='EBUSY' || code==='EACCES' || code==='ENOENT' || (err instanceof Error && /transient|JSON/.test(err.message));
@@ -79,7 +106,7 @@ export class IndexLoader {
       }
     }
     if(lastErr) throw lastErr instanceof Error? lastErr: new Error('readJsonWithRetry failed');
-    return {}; // unreachable but satisfies typing
+    return { value: {}, text: '' }; // unreachable but satisfies typing
   }
 
   async loadAsync(): Promise<IndexLoadResult> {
@@ -123,10 +150,12 @@ export class IndexLoader {
   // Semantics preserved: directory is still scanned each load; changed files (mtime/size) are re-read.
   // Cache key: absolute file path; validation skipped only if size + mtime unchanged.
   // NOTE: This deliberately trusts OS mtime granularity (sufficient for test/runtime reload cadence).
+  // #794: an entry is stored with the stat taken BEFORE its text was read and the hash OF that text, so a
+  // write landing mid-load always misses next time; entries are cloned in and out, since callers mutate them.
   const memoryCacheEnabled = IndexConfig.memoize || (IndexConfig.reloadAlways && !IndexConfig.memoizeDisabledExplicitly);
   const hashMemoEnabled = IndexConfig.memoizeHash;
+  const hashText = (text: string) => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
   type CacheEntry = { mtimeMs: number; size: number; entry: InstructionEntry; contentHash?: string; buildSig: string };
-  const buildSig = `schema:${SCHEMA_VERSION}`; // extend with classifier / normalization version if those become versioned
   // Module-level singleton map (attached to globalThis to survive module reloads in test environments without duplicating state)
   const globalAny = globalThis as unknown as { __MCP_INDEX_SERVER_MEMO?: Map<string, CacheEntry> };
   if(!globalAny.__MCP_INDEX_SERVER_MEMO){ globalAny.__MCP_INDEX_SERVER_MEMO = new Map(); }
@@ -151,7 +180,20 @@ export class IndexLoader {
   } catch { /* ignore meta-schema registration issues */ }
   // Patch schema body maxLength from config before compiling (allows INDEX_SERVER_BODY_WARN_LENGTH override)
   const bodyMaxLen = IndexConfig.bodyWarnLength || 50000;
-  const autoSplit = IndexConfig.autoSplitOversized === true;
+  // #673: a read-only runtime (INDEX_SERVER_MUTATION=0) must not write the
+  // catalog as a side effect of loading it. Every load-time write below —
+  // schema-migration rewrites, auto-split part files, _manifest.json and
+  // _skipped.json — is skipped; the in-memory result is identical. So is the
+  // sqlite backend's JSON fallback (`noWrites`), whatever the mutation setting.
+  const readOnly = this.opts.noWrites === true || getRuntimeConfig().mutation?.enabled === false;
+  const autoSplit = IndexConfig.autoSplitOversized === true && !readOnly;
+  // Memo key for everything normalization reads besides the file (#794): the body limit truncates and
+  // auto-split replaces an oversized entry, so a hit memoized under other settings is a miss.
+  // Extend with classifier / normalization version if those become versioned.
+  const buildSig = `schema:${SCHEMA_VERSION};body:${bodyMaxLen};split:${autoSplit}`;
+  // design_668 §6.2: finish or roll back interrupted revision writes before
+  // anything is read. Recovery writes, so a read-only load skips it.
+  if(!readOnly) recoverRevisionJournalOnce(dir);
   const schemaCopy = JSON.parse(JSON.stringify(schema)) as Record<string, unknown>;
   try {
     const props = (schemaCopy as { properties?: { body?: { maxLength?: number } } }).properties;
@@ -171,7 +213,7 @@ export class IndexLoader {
   files = files.filter(f => !STATE_FILES.has(f));
 
   // Optional index size limit for performance (INDEX_SERVER_MAX_FILES)
-  const maxFiles = IndexConfig.maxFiles;
+  const maxFiles = this.opts.ignoreMaxFiles ? undefined : IndexConfig.maxFiles;
   if(maxFiles && maxFiles > 0 && files.length > maxFiles){
     const line = JSON.stringify({
       level: 'warn',
@@ -189,8 +231,8 @@ export class IndexLoader {
   // File-level trace (opt-in) surfaces every scanned file decision so higher-level diagnostics
   // can correlate missingOnIndex IDs with explicit acceptance / rejection reasons. Enable by
   // setting INDEX_SERVER_FILE_TRACE=1 together with INDEX_SERVER_TRACE_ALL for broader context.
-  const fileTraceEnabled = IndexConfig.fileTrace;
-  const trace: { file:string; accepted:boolean; reason?:string }[] | undefined = fileTraceEnabled ? [] : undefined;
+  const fileTraceEnabled = IndexConfig.fileTrace || this.opts.fileTrace === true;
+  const trace: { file:string; accepted:boolean; reason?:string; id?:string }[] | undefined = fileTraceEnabled ? [] : undefined;
   // New lightweight always-available (level>=1) sequential tracing with cumulative counters.
   let scannedSoFar = 0;
   let acceptedSoFar = 0;
@@ -214,8 +256,11 @@ export class IndexLoader {
     } catch { /* ignore */ }
   };
 
+  const onProgress = this.opts.onProgress;
+  if(onProgress){ try { onProgress(0, files.length); } catch { /* informational */ } }
   for(const f of files){
       scannedSoFar++;
+      if(onProgress && scannedSoFar % 100 === 0){ try { onProgress(scannedSoFar, files.length); } catch { /* informational */ } }
       if(traceEnabled(1)){
         try { emitTrace('[trace:index:file-begin]', { file: f, index: scannedSoFar - 1, total: files.length }); } catch { /* ignore */ }
       }
@@ -258,17 +303,18 @@ export class IndexLoader {
       }
       // Attempt cache reuse before any I/O beyond stat
       let reused = false;
+      let preReadStat: fs.Stats | undefined;
     if(memoryCacheEnabled){
         try {
-          const st = fs.statSync(full);
+          const st = preReadStat = fs.statSync(full);
           const cached = indexMemo.get(full);
       if(cached && cached.size === st.size && Math.abs(cached.mtimeMs - st.mtimeMs) < 1 && cached.buildSig === buildSig){
             // Reuse cached normalized entry
-            entries.push({ ...cached.entry });
+            entries.push(structuredClone(cached.entry));
             acceptedSoFar++;
             cacheHits++;
             reused = true;
-            if(trace) trace.push({ file:f, accepted:true, reason:'cache-hit' });
+            if(trace) trace.push({ file:f, accepted:true, reason:'cache-hit', id: cached.entry.id });
             if(traceEnabled(1)){
               try { emitTrace('[trace:index:file-end]', { file: f, accepted: true, cached: true, scanned: scannedSoFar, acceptedSoFar }); } catch { /* ignore */ }
               try { emitTrace('[trace:index:file-progress]', { scanned: scannedSoFar, total: files.length, acceptedSoFar, rejectedSoFar: scannedSoFar - acceptedSoFar }); } catch { /* ignore */ }
@@ -291,17 +337,18 @@ export class IndexLoader {
       }
       try {
         // Hash-based reuse path (only if metadata changed but content identical). We compute hash before parsing.
-        if(memoryCacheEnabled && hashMemoEnabled){
+        if(memoryCacheEnabled && hashMemoEnabled && preReadStat){
           try {
-            const rawBuf = fs.readFileSync(full);
-            const contentHash = crypto.createHash('sha256').update(rawBuf).digest('hex');
+            // Same decode as readJsonWithRetry, so this is the text the stored hash was taken of.
+            const contentHash = hashText(fs.readFileSync(full, 'utf8'));
             const cached = indexMemo.get(full);
             if(cached && cached.contentHash === contentHash && cached.buildSig === buildSig){
-              // Accept from hash cache without reparsing / revalidation
-              entries.push({ ...cached.entry });
+              // Accept from hash cache without reparsing / revalidation; the next unchanged load is an mtime hit.
+              cached.mtimeMs = preReadStat.mtimeMs; cached.size = preReadStat.size;
+              entries.push(structuredClone(cached.entry));
               acceptedSoFar++;
               hashHits++;
-              if(trace) trace.push({ file:f, accepted:true, reason:'hash-cache-hit' });
+              if(trace) trace.push({ file:f, accepted:true, reason:'hash-cache-hit', id: cached.entry.id });
               if(traceEnabled(1)){
                 try { emitTrace('[trace:index:file-end]', { file: f, accepted: true, cached: true, hash: true, scanned: scannedSoFar, acceptedSoFar }); } catch { /* ignore */ }
                 try { emitTrace('[trace:index:file-progress]', { scanned: scannedSoFar, total: files.length, acceptedSoFar, rejectedSoFar: scannedSoFar - acceptedSoFar }); } catch { /* ignore */ }
@@ -311,7 +358,8 @@ export class IndexLoader {
             }
           } catch { /* fall through to normal parse */ }
         }
-  const rawAny = this.readJsonWithRetry(full) as Record<string, unknown>;
+  const { value: rawValue, text: rawText } = this.readJsonWithRetry(full);
+  const rawAny = rawValue as Record<string, unknown>;
         // Ignore clearly non-instruction config files (no id/title/body/requirement) e.g. gates.json
         const looksInstruction = looksLikeInstruction(rawAny);
         if(!looksInstruction){
@@ -352,14 +400,21 @@ export class IndexLoader {
           }
         }
 
-        if(needsRewrite){
-          try { fs.writeFileSync(full, JSON.stringify(raw, null, 2)); } catch { /* ignore rewrite failure */ }
+        if(needsRewrite && !readOnly){
+          // design §5.1 schema migration: no capture. Written only over the text read above (#682).
+          try { rewriteMigratedRecord(dir, full, rawText, raw); }
+          catch (rewriteErr) { warnRewriteFailedOnce(f, rewriteErr); }
         }
 
   const mutRaw = raw as InstructionEntry;
   // Derive minimal required fields for backward compatibility (new relaxed schema allows missing governance fields)
   const nowIso = new Date().toISOString();
-  if(typeof mutRaw.sourceHash !== 'string' || !mutRaw.sourceHash.length){ try { mutRaw.sourceHash = crypto.createHash('sha256').update(mutRaw.body||'', 'utf8').digest('hex'); } catch { /* ignore */ } }
+  // #643: this backfill feeds straight into integrity_verify, so it must use
+  // the same hash the verifier does. It was a raw sha256, which meant every
+  // entry missing a sourceHash was born already "drifted" for any body with
+  // CRLF or trailing whitespace. Routed through computeSourceHash so there is
+  // exactly one definition of an instruction's integrity hash.
+  if(typeof mutRaw.sourceHash !== 'string' || !mutRaw.sourceHash.length){ try { mutRaw.sourceHash = computeSourceHash(mutRaw.body||''); } catch { /* ignore */ } }
   if(typeof mutRaw.createdAt !== 'string' || !mutRaw.createdAt.length) mutRaw.createdAt = nowIso;
   if(typeof mutRaw.updatedAt !== 'string' || !mutRaw.updatedAt.length) mutRaw.updatedAt = nowIso;
   // Normalize legacy / pre-spec governance variants BEFORE schema validation
@@ -550,19 +605,18 @@ export class IndexLoader {
                 try {
                   const splitParts = splitOversizedEntry(mi as unknown as Parameters<typeof splitOversizedEntry>[0], bodyMaxLen);
                   if(splitParts.length > 1){
-                    // Write each part to disk
-                    for(const part of splitParts){
-                      const partFile = path.join(dir, `${part.id}.json`);
-                      fs.writeFileSync(partFile, JSON.stringify(part, null, 2), 'utf8');
-                    }
-                    // Archive the original file
-                    fs.renameSync(full, full + '.archived');
+                    // Parts are written, and the original retired to <file>.archived, through
+                    // the store under each id's lock (#682, Epic #668 S5, design_668 §5.3):
+                    // the original's revision becomes its high-water mark and, with capture
+                    // on, its pre-image is kept with a `removed` event naming the parts.
+                    const originalId = String((mutRaw as unknown as { id: string }).id);
+                    commitAutoSplit(dir, full, originalId, revisionOf(mutRaw as unknown as InstructionEntry), splitParts as unknown as InstructionEntry[]);
                     salvage('bodySplit');
                     // Validate and push each split part
                     for(const part of splitParts){
                       const partRaw = JSON.parse(JSON.stringify(part));
                       if(validate(partRaw)){
-                        const partNormalized = this.classifier.normalize(partRaw);
+                        const partNormalized = this.classifier.normalize(partRaw, { preserveStoredSourceHash: true });
                         entries.push(partNormalized);
                         acceptedSoFar++;
                       }
@@ -572,7 +626,13 @@ export class IndexLoader {
                     }
                     continue; // skip normal single-entry path for this file
                   }
-                } catch { /* fall through to truncation if split fails */ }
+                } catch (splitErr) {
+                  // Fall through to truncation; the next writing load tries the split again (OB-5).
+                  // design §5.2: an original changed since this load read it is skipped and reported.
+                  // S11 R2: so is one whose history already used its revision with other content (revision_conflict).
+                  if(splitErr instanceof PreconditionFailedError || splitErr instanceof RevisionConflictError) salvage('bodySplitConflict');
+                  log('WARN', `[index:auto-split] ${f}: split not committed (${(splitErr as Error).message}); loading the truncated original`);
+                }
               }
               mi.body = mi.body.slice(0, bodyMaxLen);
               salvage('bodyTruncated');
@@ -628,21 +688,18 @@ export class IndexLoader {
           else { emitIndexEvent({ phase: 'end', file: f, accepted: false, reason, scanned: scannedSoFar, acceptedSoFar }); }
           continue;
         }
-        const normalized = this.classifier.normalize(mutRaw);
+        // #684: load keeps the stored sourceHash so integrity_verify still sees on-disk edits.
+        const normalized = this.classifier.normalize(mutRaw, { preserveStoredSourceHash: true });
         entries.push(normalized);
         acceptedSoFar++;
         // Populate / refresh cache after successful normalization
-        if(memoryCacheEnabled){
+        if(memoryCacheEnabled && preReadStat){
           try {
-            const st = fs.statSync(full);
-            let contentHash: string | undefined;
-            if(hashMemoEnabled){
-              try { contentHash = crypto.createHash('sha256').update(JSON.stringify(normalized)).digest('hex'); } catch { /* ignore */ }
-            }
-            indexMemo.set(full, { mtimeMs: st.mtimeMs, size: st.size, entry: { ...normalized }, contentHash, buildSig });
+            const contentHash = hashMemoEnabled ? hashText(rawText) : undefined;
+            indexMemo.set(full, { mtimeMs: preReadStat.mtimeMs, size: preReadStat.size, entry: structuredClone(normalized), contentHash, buildSig });
           } catch { /* ignore */ }
         }
-        if(trace) trace.push({ file:f, accepted:true });
+        if(trace) trace.push({ file:f, accepted:true, id: normalized.id });
         if(traceEnabled(1)){
           try { emitTrace('[trace:index:file-end]', { file: f, accepted: true, scanned: scannedSoFar, acceptedSoFar }); } catch { /* ignore */ }
           try { emitTrace('[trace:index:file-progress]', { scanned: scannedSoFar, total: files.length, acceptedSoFar, rejectedSoFar: scannedSoFar - acceptedSoFar }); } catch { /* ignore */ }
@@ -719,10 +776,12 @@ export class IndexLoader {
           } catch { /* ignore schema validation errors */ }
         }
       } catch { /* ignore validation wrapper errors */ }
-      const manifestPath = path.join(dir, MANIFEST_NAME);
-      const tmpPath = manifestPath + '.tmp';
-      fs.writeFileSync(tmpPath, JSON.stringify(manifest, null, 2));
-      fs.renameSync(tmpPath, manifestPath); // atomic replace
+      if(!readOnly){
+        const manifestPath = path.join(dir, MANIFEST_NAME);
+        const tmpPath = manifestPath + '.tmp';
+        fs.writeFileSync(tmpPath, JSON.stringify(manifest, null, 2));
+        fs.renameSync(tmpPath, manifestPath); // atomic replace
+      }
     } catch { /* ignore manifest failure */ }
 
     // Emit skipped details artifact (_skipped.json) for transparency.
@@ -733,8 +792,10 @@ export class IndexLoader {
       const skippedPath = path.join(dir, '_skipped.json');
       const tmpSkipped = skippedPath + '.tmp';
       const payload = { generatedAt: new Date().toISOString(), count: skipped.length, items: skipped };
-      fs.writeFileSync(tmpSkipped, JSON.stringify(payload, null, 2));
-      fs.renameSync(tmpSkipped, skippedPath);
+      if(!readOnly){
+        fs.writeFileSync(tmpSkipped, JSON.stringify(payload, null, 2));
+        fs.renameSync(tmpSkipped, skippedPath);
+      }
     } catch { /* ignore skipped artifact failure */ }
     // Emit normalization audit log if enabled and we have records
     if(normLogTarget && normLogRecords.length){
@@ -775,6 +836,7 @@ export class IndexLoader {
       (process.stderr.write as (chunk: string) => boolean)(line + '\n');
     }
 
+    if(onProgress){ try { onProgress(files.length, files.length); } catch { /* informational */ } }
     return { entries, errors, hash, debug: { scanned: files.length, accepted: entries.length, skipped: files.length - entries.length, trace }, summary };
   }
 

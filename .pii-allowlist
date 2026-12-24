@@ -51,3 +51,15 @@
 ^1348b145fa1a555461c1b790a2f66614781091e9$
 ^627f95de526310e9cfa0979aa86a4d166574dca4$
 ^a673a80e984f992e8d8bd4fe319e9661de36cdb4$
+
+## Upstream copyright-notice emails in THIRD-PARTY-LICENSES.md (#744)
+# Generated from the LICENSE files (or README License sections) of packages
+# bundled into the dashboard; the notices must be reproduced unaltered, so the
+# emails cannot be redacted.
+
+^chalkerx@gmail\.com$
+^daniel@roe\.dev$
+^pooya@pi0\.io$
+^sindresorhus@gmail\.com$
+^tj@vision-media\.ca$
+^wilsonpage@me\.com$

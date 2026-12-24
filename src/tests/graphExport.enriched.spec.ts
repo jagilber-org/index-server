@@ -33,7 +33,7 @@ describe('graph_export enriched mode', () => {
   });
   beforeEach(async () => {
     if(fs.existsSync(dir)){
-      for(const f of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir,f));
+      for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f), { recursive: true, force: true }); // the catalog holds .revisions/ (#682)
     } else { fs.mkdirSync(dir,{recursive:true}); }
     delete process.env.INDEX_SERVER_GRAPH_INCLUDE_PRIMARY_EDGES;
     delete process.env.INDEX_SERVER_GRAPH_LARGE_CATEGORY_CAP;

@@ -415,15 +415,24 @@ function Find-SelfValidatingTests {
     return $findings
 }
 
-$stagedFiles = Get-StagedFiles -CandidateFiles $Files
+$stagedFiles = @(Get-StagedFiles -CandidateFiles $Files)
+# Fail closed when there is nothing to scan (#867 F003): with pass_filenames:false
+# in CI the staged diff is empty, and the hook used to report Passed.
+if ($stagedFiles.Count -eq 0) {
+    Write-Host 'ERROR: [HALLUCINATION SCAN] no files were passed and nothing is staged, so nothing would be scanned. Configure the hook with pass_filenames: true, or pass file paths.' -ForegroundColor Red
+    exit 1
+}
 $findings = @()
+$scannedCount = 0
 foreach ($file in $stagedFiles) {
     if (Test-IsBinaryFile -Path $file) { continue }
+    $scannedCount++
     $findings += Find-FabricatedDependencies -FilePath $file
     $findings += Find-PhantomImports -FilePath $file
     $findings += Find-SelfValidatingTests -FilePath $file
 }
 
+Write-Host "[HALLUCINATION SCAN] Scanned $scannedCount file(s) of $($stagedFiles.Count) candidate(s)."
 if ($findings.Count -gt 0) {
     Write-Host 'ERROR: Possible agent hallucination patterns detected in staged files.' -ForegroundColor Red
     $findings | ForEach-Object {

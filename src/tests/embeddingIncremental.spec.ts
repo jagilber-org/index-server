@@ -6,8 +6,10 @@
  * each independently computing the full set, a 3-request burst takes 120s+
  * instead of the expected ~12s for a single pass.
  *
- * Fix: track per-entry sourceHash in the cache; on index hash change,
- * only recompute embeddings for entries whose sourceHash changed or is new.
+ * Fix: track a per-entry key in the cache and only recompute embeddings for
+ * entries whose key changed or is new. Since #675 the key is
+ * sha256(derivationVersion + embedded text), not the body sourceHash -- see
+ * embeddingTextHashKey.seam.spec.ts for the end-to-end coverage.
  * Add a module-level concurrency lock so concurrent misses share one computation.
  *
  * Tests use the optional embedFn parameter (dependency injection) to avoid
@@ -46,6 +48,8 @@ describe('getInstructionEmbeddings: incremental cache', () => {
   let getInstructionEmbeddings: typeof import('../services/embeddingService').getInstructionEmbeddings;
   let saveCachedEmbeddings: typeof import('../services/embeddingService').saveCachedEmbeddings;
   let DERIVATION_VERSION: number;
+  /** The cache key the service computes for an entry (#675). */
+  let keyOf: (inst: { title: string; semanticSummary?: string }) => string;
 
   beforeEach(async () => {
     vi.resetModules();
@@ -60,6 +64,7 @@ describe('getInstructionEmbeddings: incremental cache', () => {
     getInstructionEmbeddings = mod.getInstructionEmbeddings;
     saveCachedEmbeddings = mod.saveCachedEmbeddings;
     DERIVATION_VERSION = mod.DERIVATION_VERSION;
+    keyOf = inst => mod.embeddingKeyFor(mod.embeddingTextFor(inst));
   });
 
   afterEach(() => {
@@ -67,17 +72,18 @@ describe('getInstructionEmbeddings: incremental cache', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('reuses cached embeddings when indexHash is unchanged (full hit)', async () => {
+  it('reuses cached embeddings when every entry key matches (full hit)', async () => {
     const instructions = [
       makeInstruction('a', 'sha-a'),
       makeInstruction('b', 'sha-b'),
     ];
     const mockEmbedFn = vi.fn().mockResolvedValue(new Float32Array([0.1, 0.2, 0.3]));
 
-    // Seed valid cache (hash-v1 matches the call below)
+    // Seed valid cache: keys match the current embedded text of a and b
     saveCachedEmbeddings(cachePath, {
       indexHash: 'hash-v1',
       modelName: 'test-model',
+      entryHashes: { a: keyOf(instructions[0]), b: keyOf(instructions[1]) },
       embeddings: { a: [0.1, 0.2, 0.3], b: [0.4, 0.5, 0.6] },
       derivationVersion: DERIVATION_VERSION,
     });
@@ -121,19 +127,20 @@ describe('getInstructionEmbeddings: incremental cache', () => {
     expect(saved.derivationVersion).toBe(DERIVATION_VERSION);
   });
 
-  it('only embeds new/changed entries when indexHash changes (incremental miss)', async () => {
+  it('only embeds new/changed entries (incremental miss)', async () => {
+    const oldB = makeInstruction('b', 'sha-b');
     const instructions = [
-      makeInstruction('a', 'sha-a'),          // sourceHash unchanged -> reuse
-      makeInstruction('b', 'sha-b-CHANGED'),  // sourceHash changed   -> recompute
-      makeInstruction('c', 'sha-c'),          // new entry            -> compute
+      makeInstruction('a', 'sha-a-BODY-EDIT'),                       // embedded text unchanged -> reuse
+      { ...makeInstruction('b', 'sha-b'), semanticSummary: 'new' },  // embedded text changed   -> recompute
+      makeInstruction('c', 'sha-c'),                                 // new entry               -> compute
     ];
     const mockEmbedFn = vi.fn().mockResolvedValue(new Float32Array([0.1, 0.2, 0.3]));
 
-    // Seed stale cache (old indexHash, entries a+b with old sourceHashes)
+    // Seed cache keyed on the text a and b had when they were embedded
     fs.writeFileSync(cachePath, JSON.stringify({
       indexHash: 'hash-v1',
       modelName: 'test-model',
-      entryHashes: { a: 'sha-a', b: 'sha-b' },
+      entryHashes: { a: keyOf(instructions[0]), b: keyOf(oldB) },
       embeddings: { a: [0.11, 0.22, 0.33], b: [0.44, 0.55, 0.66] },
       derivationVersion: DERIVATION_VERSION,
     }), 'utf-8');
@@ -142,7 +149,7 @@ describe('getInstructionEmbeddings: incremental cache', () => {
       instructions, 'hash-v2', cachePath, 'test-model', tmpDir, 'cpu', false, mockEmbedFn, new JsonEmbeddingStore(cachePath)
     );
 
-    // Only b (changed sourceHash) and c (new) need embedding -- NOT a
+    // Only b (changed text) and c (new) need embedding -- NOT a (body-only change)
     expect(mockEmbedFn).toHaveBeenCalledTimes(2);
 
     // All 3 IDs present in result
@@ -206,25 +213,30 @@ describe('getInstructionEmbeddings: incremental cache', () => {
   it('saves updated entryHashes and indexHash after incremental recompute', async () => {
     const instructions = [
       makeInstruction('a', 'sha-a'),
-      makeInstruction('b', 'sha-b-NEW'),
+      { ...makeInstruction('b', 'sha-b'), title: 'Renamed b' },
     ];
     const mockEmbedFn = vi.fn().mockResolvedValue(new Float32Array([0.1, 0.2, 0.3]));
 
     fs.writeFileSync(cachePath, JSON.stringify({
       indexHash: 'hash-v1',
       modelName: 'test-model',
-      entryHashes: { a: 'sha-a', b: 'sha-b-OLD' },
+      entryHashes: { a: keyOf(instructions[0]), b: keyOf(makeInstruction('b', 'sha-b')) },
       embeddings: { a: [0.1, 0.2, 0.3], b: [0.4, 0.5, 0.6] },
+      derivationVersion: DERIVATION_VERSION,
     }), 'utf-8');
 
     await getInstructionEmbeddings(
       instructions, 'hash-v2', cachePath, 'test-model', tmpDir, 'cpu', false, mockEmbedFn, new JsonEmbeddingStore(cachePath)
     );
 
+    expect(mockEmbedFn).toHaveBeenCalledTimes(1);
     const saved = JSON.parse(fs.readFileSync(cachePath, 'utf-8'));
     expect(saved.indexHash).toBe('hash-v2');
-    expect(saved.entryHashes['a']).toBe('sha-a');
-    expect(saved.entryHashes['b']).toBe('sha-b-NEW');
+    expect(saved.entryHashes['a']).toBe(keyOf(instructions[0]));
+    expect(saved.entryHashes['b']).toBe(keyOf(instructions[1]));
+    // Keys are sha256 hex of the embedded text, never the body sourceHash.
+    expect(saved.entryHashes['b']).toMatch(/^[0-9a-f]{64}$/);
+    expect(saved.entryHashes['b']).not.toBe('sha-b');
   });
 });
 

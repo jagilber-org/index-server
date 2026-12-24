@@ -49,7 +49,7 @@ Real-time log viewer with streaming support.
 
 ### Log Configuration
 
-Set `INDEX_SERVER_LOG_FILE=1` to enable file logging (auto-creates `logs/mcp-server.log`), or set it to a specific file path.
+File logging is on by default (`INDEX_SERVER_LOG_FILE=1` on every profile), writing `<state root>/logs/mcp-server.log`. Set it to a file path to log elsewhere, or to an empty value to turn file logging off.
 
 | Variable | Description |
 | -------- | ----------- |

@@ -39,10 +39,12 @@ describe('resolveDevice', () => {
   });
 
   it('returns requested device when ONNX Runtime reports it available', async () => {
+    // bundled: true -- a bundled:false cuda additionally needs its provider
+    // library on disk; that path is covered in embeddingDeviceCudaFallback.spec.ts
     const mockOrt = {
       listSupportedBackends: () => [
         { name: 'cpu', bundled: true },
-        { name: 'cuda', bundled: false },
+        { name: 'cuda', bundled: true },
       ],
     };
     const result = await resolveDevice('cuda', mockOrt);

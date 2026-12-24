@@ -53,13 +53,13 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 if (-not $ClientScript) {
-    $ClientScript = Join-Path $PSScriptRoot 'dist' 'index-server-client.ps1'
+    $ClientScript = Join-Path $PSScriptRoot '..' 'client' 'index-server-client.ps1'
 }
 if (-not (Test-Path $ClientScript)) {
     Write-Error "Client script not found: $ClientScript"
     return
 }
-$ValidationScript = Join-Path $PSScriptRoot 'crud-response-validation.ps1'
+$ValidationScript = Join-Path $PSScriptRoot '..' 'testing' 'crud-response-validation.ps1'
 if (-not (Test-Path $ValidationScript)) {
     Write-Error "Validation helper not found: $ValidationScript"
     return
@@ -107,7 +107,8 @@ function Measure-Phase {
 }
 
 # ── Dashboard helper for embedding HTTP endpoints ────────────────────────
-$dashboardArgs = @{}
+# X-Index-Server: CSRF proof the dashboard requires on state-changing requests (#672).
+$dashboardArgs = @{ Headers = @{ 'X-Index-Server' = '1' } }
 if ($SkipCertCheck) { $dashboardArgs['SkipCertificateCheck'] = $true }
 
 function Invoke-Dashboard {

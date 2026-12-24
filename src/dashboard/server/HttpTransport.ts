@@ -27,6 +27,7 @@ import { getLocalHandler } from '../../server/registry';
 import { log } from '../../services/logger';
 import { logAudit } from '../../services/auditLog';
 import { guardToolInvocation } from '../../server/toolInvocationGuard';
+import { toToolCallResult } from '../../server/toolCallResult.js';
 import { constantTimeKeyMatch, isLoopbackHost } from './routes/adminAuth.js';
 import { getRuntimeConfig } from '../../config/runtimeConfig.js';
 
@@ -41,9 +42,10 @@ export interface HttpTransportOptions {
  * Deliberately identical in policy to `dashboardAdminAuth`: no key set means
  * loopback callers pass and everyone else gets 403; a key set means a
  * constant-time `Authorization: Bearer` match is required, 401 otherwise. It
- * is a separate function only because this router is mounted on its own bare
- * express app (`multiInstanceStartup.ts:38,90`), never on the dashboard app,
- * so it cannot inherit the dashboard's middleware.
+ * is a separate function only because the leader mounts this router on its
+ * own express app (`createLeaderMcpApp` in `multiInstanceStartup.ts`), so it
+ * cannot inherit the dashboard's auth middleware. That app does carry the
+ * #672 Host/Origin guard (#713).
  *
  * Fails CLOSED: any caller that is neither loopback nor key-bearing is refused
  * before the JSON body is parsed.
@@ -155,12 +157,18 @@ export function createMcpTransportRoutes(options: HttpTransportOptions = {}): Ro
       const result = await guard.handler(args);
       res.json({
         jsonrpc: '2.0',
-        result: isToolsCall
-          ? { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] }
-          : result,
+        // Same MCP result shape as stdio, isError included (#867).
+        result: isToolsCall ? toToolCallResult(result) : result,
         id: id ?? null,
       });
     } catch (error: unknown) {
+      // #867 round 3: "the catalog is still being prepared" is a retryable refusal, not a server
+      // fault: it keeps its code, message and progress, as on stdio, with 503 and Retry-After.
+      const e = error as { code?: unknown; message?: unknown; data?: { reason?: unknown; retryAfterMs?: unknown } };
+      if (e?.data?.reason === 'catalog_preparing' && Number.isSafeInteger(e.code) && typeof e.message === 'string') {
+        res.status(503).set('Retry-After', String(Math.ceil(Number(e.data.retryAfterMs ?? 2000) / 1000))).json({ jsonrpc: '2.0', error: { code: e.code, message: e.message, data: e.data }, id: id ?? null });
+        return;
+      }
       const message = error instanceof Error ? error.message : 'Internal error';
       const stack = error instanceof Error ? error.stack : undefined;
       const errorType = error instanceof Error ? error.constructor.name : typeof error;

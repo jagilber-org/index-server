@@ -1,0 +1,9 @@
+{
+    "playwright": {"type": "local", "command": "npx", "args": ["@playwright/mcp@latest"], "tools": ["*"]},
+    "x-note":   "invalid sibling: a string the Copilot CLI skips",
+    "remote-docs": {
+        "type": "http",
+        "url": "https://example.com/mcp"
+    },
+    "meta": { "owner": "me",  "tags": [ "a" ] }
+}

@@ -35,7 +35,7 @@ async function apiRequest(page: Page, method: string, urlPath: string, body?: ob
   const baseURL = page.url().replace(/\/admin.*$/, '');
   const resp = await page.request.fetch(`${baseURL}${urlPath}`, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Index-Server': '1' },
     data: body ? JSON.stringify(body) : undefined,
   });
   return { status: resp.status() };

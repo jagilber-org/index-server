@@ -12,6 +12,8 @@
  * Constitution alignment:
  *   - TS-9: every bug fix begins with a failing regression test.
  *   - TS-12: ≥5 scenarios for bug-prone paths (this file covers 5).
+ *   - #683: the per-process latch is no longer the only guard; a migrated_at
+ *     marker in the DB stops a re-import across restarts (row 5).
  *   - maxTestDurationMs: 5000 (these tests are pure unit, ~ms each).
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -100,7 +102,7 @@ describe('ensureLoaded auto-migration loop guard', () => {
     expect(migrateSpy.mock.calls.length).toBeLessThanOrEqual(1);
   });
 
-  it('3) does not retry migration after a thrown error inside migrateJsonToSqlite', async () => {
+  it('3) a thrown error inside migrateJsonToSqlite is retried, but not in a storm (#867 round 3: at most every RETRY_AFTER_MS)', async () => {
     const migrateSpy = vi.fn(() => { throw new Error('simulated migration failure'); });
     vi.doMock('../../services/storage/migrationEngine.js', async (orig) => {
       const real = (await orig()) as Record<string, unknown>;
@@ -115,6 +117,13 @@ describe('ensureLoaded auto-migration loop guard', () => {
       try { ctx.ensureLoaded(); } catch { /* ignore */ }
     }
     expect(migrateSpy.mock.calls.length).toBeLessThanOrEqual(1);
+    // #867 round 3 (review N3): the failed import KEEPS its pending: claim, so the retry resumes it
+    // instead of adopting a half-filled DB; writes are refused until it succeeds.
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const marker = db.prepare("SELECT value FROM metadata WHERE key = 'migrated_at'").get();
+    db.close();
+    expect((marker as { value?: string } | undefined)?.value, 'a failed import was marked done, or its claim dropped').toMatch(/^pending:/);
   });
 
   it('4) honours sqliteMigrateOnStart=false: migrate is never called', async () => {
@@ -136,7 +145,7 @@ describe('ensureLoaded auto-migration loop guard', () => {
     expect(migrateSpy.mock.calls.length).toBe(0);
   });
 
-  it('5) _resetIndexContextProcessLatches re-arms migration (test isolation hook)', async () => {
+  it('5) a latch reset (a restart) does not import again: the migrated_at marker in the DB stops it (#683)', async () => {
     const migrateSpy = vi.fn(() => ({ migrated: 0, errors: [] as { file: string; error: string }[] }));
     vi.doMock('../../services/storage/migrationEngine.js', async (orig) => {
       const real = (await orig()) as Record<string, unknown>;
@@ -148,15 +157,12 @@ describe('ensureLoaded auto-migration loop guard', () => {
     internal._resetIndexContextProcessLatches?.();
     ctx.invalidate();
     try { ctx.ensureLoaded(); } catch { /* ignore */ }
-    const before = migrateSpy.mock.calls.length;
+    expect(migrateSpy.mock.calls.length, 'precondition: the empty, unmarked DB was imported into once').toBe(1);
 
-    // Reset latch — next ensureLoaded should be allowed to migrate again.
+    // Reset the per-process latch, as a restart would: the marker must still hold.
     internal._resetIndexContextProcessLatches?.();
     ctx.invalidate();
     try { ctx.ensureLoaded(); } catch { /* ignore */ }
-    const after = migrateSpy.mock.calls.length;
-
-    expect(after).toBeGreaterThan(before);
-    expect(after).toBeLessThanOrEqual(2);
+    expect(migrateSpy.mock.calls.length, 'a restart imported the JSON dir again despite migrated_at').toBe(1);
   });
 });

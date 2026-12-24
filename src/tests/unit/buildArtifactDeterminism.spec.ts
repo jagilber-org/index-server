@@ -119,4 +119,27 @@ describe('#558 code schema carries no declaration line numbers', () => {
     expect(model.files.length, 'code model has files to walk').toBeGreaterThan(100);
     expect(offenders.slice(0, 5)).toEqual([]);
   });
+
+  it('normalizes embedded string line endings to LF on every host', () => {
+    const model = JSON.parse(fs.readFileSync(CODE_SCHEMA, 'utf8'));
+    const offenders: string[] = [];
+
+    const walk = (node: unknown, trail: string): void => {
+      if (typeof node === 'string') {
+        if (node.includes('\r')) offenders.push(trail);
+        return;
+      }
+      if (Array.isArray(node)) {
+        node.forEach((child, index) => walk(child, `${trail}[${index}]`));
+        return;
+      }
+      if (node === null || typeof node !== 'object') return;
+      for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+        walk(value, `${trail}.${key}`);
+      }
+    };
+    walk(model, '$');
+
+    expect(offenders.slice(0, 5)).toEqual([]);
+  });
 });

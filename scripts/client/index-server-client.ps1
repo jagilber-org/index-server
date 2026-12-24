@@ -64,7 +64,7 @@
 param(
     [string]$BaseUrl = $env:INDEX_SERVER_URL,
     [Parameter(Mandatory)]
-    [ValidateSet('search','get','list','add','remove','groom','health','track','hotset')]
+    [ValidateSet('search','get','list','add','remove','groom','health','track','hotset','governanceHash')]
     [string]$Action,
     [string]$Id,
     [string[]]$Keywords,
@@ -122,9 +122,11 @@ function Invoke-Tool {
         Method      = 'POST'
         ContentType = 'application/json'
         Body        = $jsonBody
+        # CSRF proof the dashboard requires on state-changing requests (#672).
+        Headers     = @{ 'X-Index-Server' = '1' }
     }
     if ($AdminKey) {
-        $splat.Headers = @{ Authorization = "Bearer $AdminKey" }
+        $splat.Headers['Authorization'] = "Bearer $AdminKey"
     }
     if ($SkipCertCheck) {
         if ($PSVersionTable.PSVersion.Major -ge 7) {
@@ -168,6 +170,9 @@ public class TrustAll {
 $output = switch ($Action) {
     'health' {
         Invoke-Tool 'health_check' @{}
+    }
+    'governanceHash' {
+        Invoke-Tool 'index_governanceHash' @{}
     }
     'search' {
         # #385: merge convenience predicates into a working fields hashtable.

@@ -1,0 +1,17 @@
+Starting Nmap 7.991 ( https://nmap.org ) at 2026-10-09 17:50 -0400
+Nmap scan report for localhost (127.0.0.1)
+Host is up (0.0010s latency).
+
+PORT     STATE SERVICE
+4782/tcp open  unknown
+| ssl-enum-ciphers: 
+|   TLSv1.2: 
+|     ciphers: 
+|       TLS_ECDHE_RSA_WITH_NULL_SHA (secp256r1) - F
+|       TLS_RSA_WITH_NULL_SHA256 (rsa 2048) - F
+|     compressors: 
+|       NULL
+|     cipher preference: client
+|_  least strength: F
+
+Nmap done: 1 IP address (1 host up) scanned in 1.54 seconds

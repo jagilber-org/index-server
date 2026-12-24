@@ -11,12 +11,35 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import type { AgentMessage } from './messagingTypes';
+import { withFileLock } from '../fileLock';
+
+// The lock itself lives in ../fileLock.ts (moved there for #682); these test
+// seams are re-exported so the #723 specs keep importing them from here.
+export { _setLockTestHooks, _lockSeamForTests, type LockTestHooks } from '../fileLock';
 
 const FILENAME = 'messages.jsonl';
 const VERSION_FILENAME = '.messages-version';
 
+const LOCK_FILENAME = '.messages.lock';
+
 /** Track appended IDs per directory to prevent cross-process duplicates within a session. */
 const appendedIds = new Map<string, Set<string>>();
+
+/**
+ * Run `fn` while holding this directory's messaging lock (#708).
+ *
+ * Every index-server process on a machine shares one messages.jsonl. Each
+ * mailbox mutation is a read-modify-write of the whole file, so two processes
+ * interleaving those steps lose one another's changes. The lock is the
+ * `.messages.lock` file next to the JSONL; see withFileLock (#723) for how it
+ * is taken, broken when stale, and released.
+ *
+ * @throws When the lock cannot be taken in time (message names no path).
+ */
+export function withMessagesLock<T>(dir: string, fn: () => T): T {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  return withFileLock(path.join(dir, LOCK_FILENAME), fn, 'Messaging store');
+}
 
 /** Returns the path to messages.jsonl in the given directory. */
 export function getMessagingFilePath(dir: string): string {

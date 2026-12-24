@@ -11,14 +11,18 @@
  * Dedup via SHA-256 content hashing against existing sourceHash in index.
  */
 import { createHash } from 'node:crypto';
+import { computeBodyIntegrityHash } from './bodyHash';
 import fs from 'node:fs';
 import path from 'node:path';
 import { registerHandler } from '../server/registry';
 import { ensureLoaded, writeEntry } from './indexContext';
-import { ClassificationService } from './classificationService';
+import { ClassificationService, deriveSemanticSummary } from './classificationService';
 import { logAudit } from './auditLog';
 import { SCHEMA_VERSION } from '../versioning/schemaVersion';
-import type { InstructionEntry, RequirementLevel, ContentType, InstructionLink } from '../models/instruction';
+import type { InstructionEntry, RequirementLevel, ContentType } from '../models/instruction';
+import { isUnchangedByPromote, mergePromotedEntry, suppliedFromInstructionFile, suppliedFromMapSource, type SuppliedFields } from './promoteMerge';
+import { revisionOf } from './storage/contentRevision';
+import { conflictFromError, type RevisionConflict } from './handlers/revisionPrecondition';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -66,6 +70,8 @@ interface PromoteFromRepoResult {
   promoted: string[];
   skipped: string[];
   failed: FailedEntry[];
+  /** Ids another writer changed after this run read them: skipped, not retried (Epic #668 S5). */
+  conflicts?: RevisionConflict[];
   dryRunEntries?: DryRunEntry[];
   total: number;
   promotedAt: string;
@@ -126,7 +132,8 @@ function buildEntryFromSource(
   const sourceId = source.instructionId || source.id || 'unknown';
   const sourceCategory = source.category || source.scope || (Array.isArray(source.categories) ? source.categories[0] : undefined) || 'instruction';
   const extraCategories = Array.isArray(source.categories) ? source.categories : [];
-  const allCategories = Array.from(new Set([sourceCategory, ...extraCategories, repoId]));
+  // #701: no repoId category; provenance is sourceWorkspace.
+  const allCategories = Array.from(new Set([sourceCategory, ...extraCategories]));
   return {
     id: sourceId,
     title: source.title,
@@ -137,13 +144,18 @@ function buildEntryFromSource(
     categories: allCategories,
     primaryCategory: sourceCategory,
     contentType: (source.contentType || 'instruction') as ContentType,
-    sourceHash: sha256(content),
+    // #643: `body` is `content` here, so this was the right VALUE hashed the
+    // wrong WAY -- a raw sha256 where integrity_verify expects the canonical
+    // body hash. Promoted entries were born failing integrity_verify.
+    sourceHash: computeBodyIntegrityHash(content),
     schemaVersion: SCHEMA_VERSION,
     version: '1.0.0',
     status: 'approved',
     owner: 'promote_from_repo',
     classification: (source.classification || 'internal') as InstructionEntry['classification'],
-    semanticSummary: `${source.title} — promoted from ${repoId} repository`,
+    // #701: derived from the body (what the embedder sees), not a placeholder
+    // that restated the title.
+    semanticSummary: deriveSemanticSummary(content, source.title),
     sourceWorkspace: repoId,
     createdByAgent: 'promote_from_repo',
     createdAt: now,
@@ -152,15 +164,22 @@ function buildEntryFromSource(
   };
 }
 
+/**
+ * One promotable source: `entry` is the full record used when the id is new;
+ * `supplied` is only what the source provided, merged onto an existing entry
+ * (#685, #701; see promoteMerge.ts).
+ */
+interface Candidate { entry: InstructionEntry; supplied: SuppliedFields; hash: string; source: 'map' | 'file' }
+
 // Scans .specify/config/promotion-map.json sources
 function scanMappedSources(
   repoPath: string,
   map: PromotionMap,
   scope: string,
   failed: FailedEntry[],
-): Array<{ entry: InstructionEntry; hash: string; source: 'map' }> {
-  const results: Array<{ entry: InstructionEntry; hash: string; source: 'map' }> = [];
-  const repoId = path.basename(repoPath);
+  repoId: string,
+): Candidate[] {
+  const results: Candidate[] = [];
 
   for (const source of map.sources) {
     try {
@@ -193,7 +212,7 @@ function scanMappedSources(
       const content = fs.readFileSync(filePath, 'utf8');
       const hash = sha256(content);
       const entry = buildEntryFromSource(source, content, repoId);
-      results.push({ entry, hash, source: 'map' });
+      results.push({ entry, supplied: suppliedFromMapSource(source, content), hash, source: 'map' });
     } catch (error) {
       failed.push({
         id: typeof (source.instructionId ?? source.id) === 'string' ? (source.instructionId ?? source.id) as string : '*',
@@ -207,8 +226,9 @@ function scanMappedSources(
 // Scans instructions/*.json in the repo
 function scanInstructionFiles(
   repoPath: string,
-): Array<{ entry: InstructionEntry; hash: string; source: 'file' }> {
-  const results: Array<{ entry: InstructionEntry; hash: string; source: 'file' }> = [];
+  repoId: string,
+): Candidate[] {
+  const results: Candidate[] = [];
   const instrDir = path.join(repoPath, 'instructions');
   if (!fs.existsSync(instrDir) || !fs.statSync(instrDir).isDirectory()) return results;
 
@@ -226,37 +246,42 @@ function scanInstructionFiles(
       if (!parsed.id || !parsed.title || !parsed.body) continue;
       if (typeof parsed.id !== 'string' || typeof parsed.title !== 'string' || typeof parsed.body !== 'string') continue;
 
+      // `hash` digests the WHOLE source file and is kept for provenance/audit.
+      // It must not be used as sourceHash: #643 -- sourceHash is defined as the
+      // canonical hash of the BODY, so storing a file digest here meant every
+      // scan-promoted entry was permanently flagged by integrity_verify.
       const hash = sha256(raw);
-      const repoId = path.basename(repoPath);
       const now = new Date().toISOString();
+      const supplied = suppliedFromInstructionFile(parsed);
 
-      // Build entry from the file's own fields, filling gaps
+      // A new id: the file's own fields over promote defaults. #701: every field
+      // the file supplies is kept, extensions / riskScore / priorityTier /
+      // reviewIntervalDays / changeLog included, which used to be dropped.
       const entry: InstructionEntry = {
+        priority: 50,
+        audience: 'all',
+        requirement: 'recommended',
+        categories: ['instruction'],
+        contentType: 'instruction',
+        version: '1.0.0',
+        status: 'approved',
+        owner: 'promote_from_repo',
+        classification: 'internal',
+        semanticSummary: deriveSemanticSummary(parsed.body as string, parsed.title as string),
+        sourceWorkspace: repoId,
+        createdByAgent: 'promote_from_repo',
+        createdAt: now,
+        ...supplied,
         id: parsed.id as string,
         title: parsed.title as string,
         body: parsed.body as string,
-        rationale: (parsed.rationale as string) || undefined,
-        priority: typeof parsed.priority === 'number' ? parsed.priority : 50,
-        audience: (parsed.audience as InstructionEntry['audience']) || 'all',
-        requirement: (parsed.requirement as RequirementLevel) || 'recommended',
-        categories: Array.isArray(parsed.categories) ? parsed.categories as string[] : ['instruction'],
         primaryCategory: (parsed.primaryCategory as string) || (Array.isArray(parsed.categories) && parsed.categories.length ? parsed.categories[0] as string : 'instruction'),
-        contentType: (parsed.contentType as ContentType) || 'instruction',
-        sourceHash: hash,
+        sourceHash: computeBodyIntegrityHash(parsed.body as string),
         schemaVersion: SCHEMA_VERSION,
-        version: (parsed.version as string) || '1.0.0',
-        status: (parsed.status as InstructionEntry['status']) || 'approved',
-        owner: (parsed.owner as string) || 'promote_from_repo',
-        classification: (parsed.classification as InstructionEntry['classification']) || 'internal',
-        semanticSummary: (parsed.semanticSummary as string) || `${parsed.title} — promoted from ${repoId}`,
-        sourceWorkspace: repoId,
-        createdByAgent: (parsed.createdByAgent as string) || 'promote_from_repo',
-        createdAt: (parsed.createdAt as string) || now,
         updatedAt: now,
-        links: Array.isArray(parsed.links) ? parsed.links as InstructionLink[] : undefined,
-      };
+      } as InstructionEntry;
 
-      results.push({ entry, hash, source: 'file' });
+      results.push({ entry, supplied, hash, source: 'file' });
     } catch {
       // skip malformed JSON
     }
@@ -286,10 +311,11 @@ registerHandler('promote_from_repo', (params: PromoteParams) => {
   const promoted: string[] = [];
   const skipped: string[] = [];
   const failed: FailedEntry[] = [];
+  const conflicts: RevisionConflict[] = [];
   const dryRunEntries: DryRunEntry[] = [];
 
   // Collect candidates from promotion map + instruction files
-  const candidates: Array<{ entry: InstructionEntry; hash: string; source: 'map' | 'file' }> = [];
+  const candidates: Candidate[] = [];
 
   // 1. Promotion map
   const mapLoad = loadPromotionMap(repoPath);
@@ -297,12 +323,12 @@ registerHandler('promote_from_repo', (params: PromoteParams) => {
     failed.push({ id: 'promotion-map.json', error: mapLoad.error });
   }
   if (mapLoad.map) {
-    candidates.push(...scanMappedSources(repoPath, mapLoad.map, scope, failed));
+    candidates.push(...scanMappedSources(repoPath, mapLoad.map, scope, failed, repoId));
   }
 
   // 2. Instruction files (when scope is 'all' or 'instructions')
   if (scope === 'all' || scope === 'instructions') {
-    candidates.push(...scanInstructionFiles(repoPath));
+    candidates.push(...scanInstructionFiles(repoPath, repoId));
   }
 
   // Dedup: if same ID appears from both map and file, prefer map
@@ -334,13 +360,21 @@ registerHandler('promote_from_repo', (params: PromoteParams) => {
 
   // Process each candidate
   for (const candidate of deduped) {
-    const { entry, hash } = candidate;
+    const { hash } = candidate;
+    const id = candidate.entry.id;
 
     // Validate instruction ID format
-    if (!isValidInstructionId(entry.id)) {
-      failed.push({ id: entry.id, error: `Invalid instruction ID format: ${entry.id}` });
+    if (!isValidInstructionId(id)) {
+      failed.push({ id, error: `Invalid instruction ID format: ${id}` });
       continue;
     }
+
+    // #685/#701: an id the index already holds is MERGED, not rebuilt: the
+    // source's fields overlay the existing entry, everything else is kept.
+    const existing = IndexState.byId.get(id);
+    const entry = existing
+      ? mergePromotedEntry(existing, candidate.supplied, { repoId, now: new Date().toISOString() })
+      : candidate.entry;
 
     // Validate entry has minimum required fields
     try {
@@ -353,17 +387,11 @@ registerHandler('promote_from_repo', (params: PromoteParams) => {
       continue;
     }
 
-    // Ensure repoId is in categories
-    if (!entry.categories.includes(repoId)) {
-      entry.categories.push(repoId);
-    }
-    entry.sourceWorkspace = repoId;
-
-    // Check existing entry for dedup
-    const existing = IndexState.byId.get(entry.id);
-
-    if (existing && existing.sourceHash === hash && !force) {
-      // Hash unchanged — skip
+    // #643 made both sides derive sourceHash the same way, but sourceHash is a
+    // BODY hash: comparing it alone skipped a source that changed only its
+    // supplied metadata (#685). Skip only when the merge persists nothing new.
+    if (existing && !force && isUnchangedByPromote(existing, entry)) {
+      // Nothing would change — skip
       if (dryRun) {
         dryRunEntries.push({ id: entry.id, title: entry.title, action: 'skip' });
       }
@@ -378,9 +406,11 @@ registerHandler('promote_from_repo', (params: PromoteParams) => {
       continue;
     }
 
-    // Write entry to index
+    // Write entry to index. A server-driven transform (design §5.2): conditioned
+    // on the revision read above (0 = absent); a conflict is skipped and
+    // reported, never retried (Epic #668 S5).
     try {
-      writeEntry(entry);
+      writeEntry(entry, { expectedRevision: existing ? revisionOf(existing) : 0, mutation: 'promote' });
       promoted.push(entry.id);
 
       logAudit('promote_from_repo', entry.id, {
@@ -390,6 +420,8 @@ registerHandler('promote_from_repo', (params: PromoteParams) => {
         sourceHash: hash,
       });
     } catch (e) {
+      const conflict = conflictFromError('promote_from_repo', e);
+      if (conflict) { conflicts.push(conflict); continue; }
       failed.push({
         id: entry.id,
         error: `Write failed: ${e instanceof Error ? e.message : String(e)}`,
@@ -410,6 +442,7 @@ registerHandler('promote_from_repo', (params: PromoteParams) => {
     promotedAt: new Date().toISOString(),
   };
 
+  if (conflicts.length) result.conflicts = conflicts;
   if (dryRun) {
     result.dryRunEntries = dryRunEntries;
   }

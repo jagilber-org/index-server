@@ -9,7 +9,6 @@ import os from 'os';
 import { AgentMailbox } from '../../../services/messaging/agentMailbox';
 import { _resetDedupState } from '../../../services/messaging/messagingPersistence';
 import * as messagingPersistence from '../../../services/messaging/messagingPersistence';
-import type { AgentMessage } from '../../../services/messaging/messagingTypes';
 
 function makeTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'mailbox-test-'));
@@ -297,11 +296,15 @@ describe('AgentMailbox', () => {
         ttlSeconds: 1,
       });
 
-      // Manually set createdAt to the past
-      const msg = mailbox.getMessage(id)!;
-      (msg as AgentMessage).createdAt = new Date(Date.now() - 2000).toISOString();
-
-      mailbox.sweepExpired();
+      expect(mailbox.getMessage(id)).toBeDefined();
+      // Let the TTL elapse. The sweep re-reads the stored record under the
+      // lock (#708), so aging a returned object in memory no longer counts.
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);
+      try {
+        mailbox.sweepExpired();
+      } finally {
+        nowSpy.mockRestore();
+      }
       expect(mailbox.getMessage(id)).toBeUndefined();
     });
 
@@ -398,41 +401,46 @@ describe('AgentMailbox', () => {
 
       const expiring = reloaded.find(msg => msg.body === 'expires');
       expect(expiring).toBeDefined();
-      (expiring as AgentMessage).createdAt = new Date(Date.now() - 2_000).toISOString();
 
-      expect(mailbox2.sweepExpired()).toBe(1);
+      // Let the 1s TTL elapse; the sweep reads the stored records (#708).
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2_000);
+      try {
+        expect(mailbox2.sweepExpired()).toBe(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
       expect(mailbox2.read({ channel: 'shared', reader: '*' }).map(msg => msg.body)).toEqual(['persists']);
 
       mailbox2.destroy();
     });
 
-    it('does not clobber local state while another instance reloads after an out-of-band stale disk rewrite', async () => {
-      const mailbox2 = new AgentMailbox({ dir: tmpDir, maxMessages: 1000, sweepIntervalMs: 0 });
-      mailbox.ensureLoaded();
-      mailbox2.ensureLoaded();
-      const staleSnapshot = fs.existsSync(path.join(tmpDir, 'messages.jsonl'))
-        ? fs.readFileSync(path.join(tmpDir, 'messages.jsonl'), 'utf8')
-        : '';
+    // #708 replaced the "in-memory messages always win" reload merge, and the
+    // test that pinned it (an out-of-band stale rewrite of the JSONL must not
+    // drop a message from memory). That merge guarded against a stale rewrite;
+    // the only writer that produced one was a mailbox rewriting from its own
+    // stale memory, which every mutation now avoids by re-reading disk under
+    // the lock. This pins that guarantee directly, for every mutation kind.
+    it('a message sent by one instance survives every kind of write by another instance that loaded before it', async () => {
+      const writes: Array<[string, (mb: AgentMailbox, seedId: string) => void]> = [
+        ['ack', (mb, seed) => { mb.ack([seed], 'b'); }],
+        ['markRead', mb => { mb.read({ reader: 'b', markRead: true }); }],
+        ['update', (mb, seed) => { mb.updateMessage(seed, { body: 'edited' }); }],
+        ['delete', (mb, seed) => { mb.deleteMessages([seed]); }],
+        ['purgeChannel', mb => { mb.purgeChannel('other-channel'); }],
+      ];
+      for (const [kind, write] of writes) {
+        const mailbox2 = new AgentMailbox({ dir: tmpDir, maxMessages: 1000, sweepIntervalMs: 0 });
+        const seed = await mailbox2.send({ channel: 'other-channel', sender: 'b', recipients: ['*'], body: 'seed' });
+        mailbox2.ensureLoaded();
 
-      const messageId = await mailbox.send({
-        channel: 'shared',
-        sender: 'writer-a',
-        recipients: ['*'],
-        body: 'must survive',
-      });
-      const goodSnapshot = fs.readFileSync(path.join(tmpDir, 'messages.jsonl'), 'utf8');
+        const messageId = await mailbox.send({ channel: 'shared', sender: 'writer-a', recipients: ['*'], body: `must survive ${kind}` });
+        write(mailbox2, seed);
 
-      fs.writeFileSync(path.join(tmpDir, 'messages.jsonl'), staleSnapshot, 'utf8');
-      fs.writeFileSync(path.join(tmpDir, '.messages-version'), `stale-${Date.now()}`, 'utf8');
-      expect(mailbox.read({ channel: 'shared', reader: '*' }).map(msg => msg.id)).toContain(messageId);
-
-      fs.writeFileSync(path.join(tmpDir, 'messages.jsonl'), goodSnapshot, 'utf8');
-      fs.writeFileSync(path.join(tmpDir, '.messages-version'), `good-${Date.now()}`, 'utf8');
-
-      expect(mailbox2.read({ channel: 'shared', reader: '*' }).map(msg => msg.id)).toContain(messageId);
-      expect(mailbox.getMessage(messageId)?.body).toBe('must survive');
-
-      mailbox2.destroy();
+        const fresh = new AgentMailbox({ dir: tmpDir, maxMessages: 1000, sweepIntervalMs: 0 });
+        expect(fresh.getMessage(messageId)?.body, `${kind} by a stale instance dropped another instance's message`).toBe(`must survive ${kind}`);
+        fresh.destroy();
+        mailbox2.destroy();
+      }
     });
 
     it('does not reload from disk repeatedly when the version token is unchanged, but does reload after a real write', async () => {
@@ -448,6 +456,12 @@ describe('AgentMailbox', () => {
       expect(loadSpy).toHaveBeenCalledTimes(0);
 
       await mailbox.send({ channel: 'shared', sender: 'writer', recipients: ['*'], body: 'new message' });
+      // The writer re-reads disk once inside its own read-modify-write (#708);
+      // what this test pins is that the OTHER instance reloads exactly once.
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+      loadSpy.mockClear();
+      mailbox2.read({ channel: 'shared', reader: '*' });
+      expect(loadSpy).toHaveBeenCalledTimes(1);
       mailbox2.read({ channel: 'shared', reader: '*' });
       expect(loadSpy).toHaveBeenCalledTimes(1);
 

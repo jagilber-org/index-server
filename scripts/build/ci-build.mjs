@@ -41,7 +41,7 @@ function checkNodeVersion() {
   const version = process.version;
   const major = parseInt(version.slice(1).split('.')[0]);
   if (major < 22) {
-    throw new Error(`Node.js ${version} detected. This project requires Node.js 22+`);
+    throw new Error(`Node.js ${version} detected. This project requires Node.js 22.22.2+, 24.15.0+ or 26+ (package.json engines)`);
   } else {
     log(`Using Node.js ${version}`, 'info');
   }

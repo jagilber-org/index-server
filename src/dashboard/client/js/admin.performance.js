@@ -11,6 +11,13 @@
             { label: 'All', days: 0 }
         ];
         var selectedDays = 30;
+        // Point budget each catalog window is downsampled to server-side. It is
+        // NOT the resource `limit`: a shared limit kept only the newest rows, so
+        // every window from 7d to All showed the same range (#771).
+        var CATALOG_MAX_POINTS = 1000;
+        // Monotonic request id. A slow 90d response arriving after a quick 1d
+        // click (or after the 10s poll) must not overwrite the newer selection.
+        var requestSeq = 0;
 
         window.__catalogTimeWindow = {
             get days() { return selectedDays; },
@@ -18,20 +25,28 @@
         };
 
         async function fetchResourceTrends(){
+            var seq = ++requestSeq;
+            var days = selectedDays;
+            var until = Date.now();
+            var since = days > 0 ? until - days * 86400000 : null;
             try {
-                var url = '/api/system/resources?limit=2000';
-                if(selectedDays > 0){
-                    var since = Date.now() - selectedDays * 86400000;
-                    url += '&since=' + since;
-                }
+                var url = '/api/system/resources?limit=2000&catalogMaxPoints=' + CATALOG_MAX_POINTS;
+                if(since !== null) url += '&since=' + since;
                 const res = await adminAuth.adminFetch(url);
                 if(!res.ok) throw new Error('http '+res.status);
                 const json = await res.json();
+                if(seq !== requestSeq) return; // superseded by a newer request
                 const samples = json?.data?.samples || [];
                 const trend = json?.data?.trend || { cpuSlope:0, memSlope:0 };
-                updateCatalogChart(json?.catalogHistory);
+                var win = json?.catalogWindow || null;
+                updateCatalogChart(json?.catalogHistory, {
+                    days: days,
+                    since: since,
+                    until: (win && typeof win.until === 'number') ? win.until : until,
+                    window: win
+                });
                 if(samples.length === 0){
-                    window.__resourceTrendCache = { windowSec:0, sampleCount:0, latestCpu:0, latestHeap:0, cpuSlope:0, memSlope:0, samples:[] };
+                    window.__resourceTrendCache = { windowSec:0, sampleCount:0, latestCpu:0, latestHeap:0, minCpu:0, maxCpu:0, minHeap:0, maxHeap:0, cpuSlope:0, memSlope:0, samples:[] };
                     return;
                 }
                 const latest = samples[samples.length-1];
@@ -63,14 +78,14 @@
                 // ignore failures
             }
         }
-        function updateCatalogChart(catalogHistory){
+        function updateCatalogChart(catalogHistory, range){
             const host = document.getElementById('catalog-history');
             const canvas = document.getElementById('catalog-history-chart');
             if(!host || !canvas) return;
             if(!Array.isArray(catalogHistory)){ host.hidden = true; return; }
             host.hidden = false;
             if(typeof window.renderCatalogChart === 'function'){
-                window.renderCatalogChart(canvas, catalogHistory);
+                window.renderCatalogChart(canvas, catalogHistory, range);
             }
         }
 

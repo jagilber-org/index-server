@@ -28,7 +28,7 @@ function makeTempDir() {
   const dir = path.join(process.cwd(), 'tmp', 'round-trip-reload-survival');
   if (fs.existsSync(dir)) {
     for (const f of fs.readdirSync(dir)) {
-      try { fs.unlinkSync(path.join(dir, f)); } catch { /* ignore */ }
+      fs.rmSync(path.join(dir, f), { recursive: true, force: true }); // the catalog holds .revisions/_locks/ (#682)
     }
   } else {
     fs.mkdirSync(dir, { recursive: true });

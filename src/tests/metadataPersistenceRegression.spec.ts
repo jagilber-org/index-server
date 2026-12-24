@@ -32,7 +32,7 @@ function configureBackend(backend: 'json' | 'sqlite') {
     process.env.INDEX_SERVER_STORAGE_BACKEND = 'sqlite';
     process.env.INDEX_SERVER_SQLITE_PATH = sqlitePath;
   } else {
-    delete process.env.INDEX_SERVER_STORAGE_BACKEND;
+    process.env.INDEX_SERVER_STORAGE_BACKEND = 'json'; // 1.50: unset now means the new-install default
     delete process.env.INDEX_SERVER_SQLITE_PATH;
   }
 
@@ -54,7 +54,7 @@ describe('instruction metadata persistence regression', () => {
     try { fs.rmSync(TMP_ROOT, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
     delete process.env.INDEX_SERVER_DIR;
     delete process.env.INDEX_SERVER_MUTATION;
-    delete process.env.INDEX_SERVER_STORAGE_BACKEND;
+    process.env.INDEX_SERVER_STORAGE_BACKEND = 'json'; // 1.50: unset now means the new-install default
     delete process.env.INDEX_SERVER_SQLITE_PATH;
     delete process.env.INDEX_SERVER_WORKSPACE;
   });

@@ -693,6 +693,97 @@ describe('CatalogSampler persistence (DI-1)', () => {
     expect(sampler.getHistory()).toHaveLength(2);
     expect(sampler.getDurableHistory()).toHaveLength(5);
   });
+
+  it('honours since in the ring fallback, so an empty range stays empty (#771)', () => {
+    const state = makeIndexState(1);
+    const snapshot = makeUsageSnapshot([{ id: 'entry-0', retrievedCount: 1, appliedCount: 0 }]);
+    const sampler = new CatalogSampler({
+      getRawIndexState: () => state,
+      loadUsageSnapshot: () => snapshot,
+      recordSample: () => { /* drop */ },
+      readSamples: () => [],
+    });
+    sampleAt(sampler);
+    // The fallback used to return the ring unfiltered: a future since got one
+    // older in-memory sample back instead of an empty series.
+    expect(sampler.getDurableHistory(undefined, now + 60_000)).toEqual([]);
+    expect(sampler.getDurableHistory(undefined, now - 60_000)).toHaveLength(1);
+  });
+
+  describe('getDurableWindow (#771)', () => {
+    const MIN5 = 300_000;
+
+    function wireStore(store: any, state: any, snapshot: any) {
+      return {
+        getRawIndexState: () => state,
+        loadUsageSnapshot: () => snapshot,
+        recordSample: (s: any) => store.recordSample(s),
+        readSamples: (o: any) => store.getSamples(o),
+        readSampleWindow: (o: any) => store.getSampleWindow(o),
+      };
+    }
+
+    it('covers a whole window holding more than 2000 samples from two processes, across a restart', () => {
+      const state = makeIndexState(4);
+      const snapshot = makeUsageSnapshot([]);
+      const store = openStore();
+      const wiring = wireStore(store, state, snapshot);
+
+      // Two sampling processes interleaved on one database: each samples every
+      // 5 min, offset by 2.5 min, over 7 days — 4,032 rows, double the cadence
+      // the old 2000-row tail assumed.
+      const start = now;
+      const a = new CatalogSampler(wiring);
+      const b = new CatalogSampler(wiring);
+      for (let i = 0; i < 2016; i++) {
+        now = start + i * MIN5; a.sample();
+        now = start + i * MIN5 + MIN5 / 2; b.sample();
+      }
+      a.stop(); b.stop();
+      expect(store.countSamples()).toBe(4032);
+
+      // Restart: a fresh instance with an empty ring.
+      const fresh = new CatalogSampler(wiring);
+      expect(fresh.getHistory()).toHaveLength(0);
+      const since = start;
+      const win = fresh.getDurableWindow({ since, until: now, maxPoints: 1000 });
+      expect(win.source).toBe('durable');
+      expect(win.observedCount).toBe(4032);
+      expect(win.samples.length).toBeLessThanOrEqual(1000);
+      // First plotted point is from the start of the window, not day 3.
+      expect(win.samples[0].timestamp).toBeLessThan(since + win.bucketMs);
+      expect(win.samples[win.samples.length - 1].timestamp).toBe(now);
+      expect(win.oldestRetained).toBe(start);
+    });
+
+    it('returns an empty window when nothing was observed in it', () => {
+      const state = makeIndexState(2);
+      const store = openStore();
+      const sampler = new CatalogSampler(wireStore(store, state, makeUsageSnapshot([])));
+      sampleAt(sampler);
+      const win = sampler.getDurableWindow({ since: now + 60_000, until: now + 120_000, maxPoints: 1000 });
+      expect(win.samples).toEqual([]);
+      expect(win.observedCount).toBe(0);
+      expect(win.source).toBe('durable');
+    });
+
+    it('falls back to the bounded ring only when the store is unavailable', () => {
+      const state = makeIndexState(2);
+      const sampler = new CatalogSampler({
+        getRawIndexState: () => state,
+        loadUsageSnapshot: () => makeUsageSnapshot([]),
+        recordSample: () => { /* drop */ },
+        readSampleWindow: () => null,
+      });
+      sampleAt(sampler);
+      const t = now - 1;
+      const hit = sampler.getDurableWindow({ since: t - 1, until: t + 1, maxPoints: 1000 });
+      expect(hit.source).toBe('memory');
+      expect(hit.samples).toHaveLength(1);
+      const miss = sampler.getDurableWindow({ since: t + 60_000, maxPoints: 1000 });
+      expect(miss.samples).toEqual([]);
+    });
+  });
 });
 
 // -- Playwright E2E flag (TS-11) --

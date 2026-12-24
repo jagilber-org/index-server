@@ -20,7 +20,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { promises as fs } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
 import path from 'node:path';
 import canonicalSchema from '../../schemas/instruction.schema.json';
 
@@ -72,10 +72,10 @@ const ALLOWLIST = new Set<string>([
   'src/tests/instructionSchema.spec.ts',
   'src/tests/unit/enumValidation.spec.ts',
   // Documentation describing the taxonomy
-  'docs/project_prd.md',
+  'specs/internal/project_prd.md',
   'docs/architecture.md',
   'docs/tools.md',
-  'docs/TOOLS-GENERATED.md',
+  'docs/tools_generated.md',
   'docs/content_guidance.md',
   // Generated schemas (regenerated each build from the canonical sources)
   'schemas/json-schema/instruction-audience-scope.schema.json',
@@ -356,6 +356,11 @@ const PROTOCOL_ALLOWLIST = new Set<string>([
   // against USAGE_SIGNALS, which is the drift guard the literals would need.
   'src/tests/performanceChart.spec.ts',
   'src/tests/catalogSampler.spec.ts',
+  // Seed instruction prose (#867): the 000-bootstrapper body shows an example
+  // usage_track call and tells the reader when to use each signal. That text
+  // is written for a reader, not derived data. The "seed prose names only real
+  // usage signals" row below is its drift guard.
+  'src/services/seedBootstrap.ts',
   // Activity-store fixtures use concrete signal values as opaque payload
   // strings; the store persists whatever it is given and never branches on
   // the vocabulary, so there is nothing here to drift from.
@@ -379,7 +384,6 @@ const PROTOCOL_ALLOWLIST = new Set<string>([
   'src/dashboard/server/metricsAggregation.ts',
   'src/dashboard/server/WebSocketManager.ts',
   'src/dashboard/server/AdminPanel.ts',
-  'src/services/hotScore.ts',
   // BusinessIntelligence uses a distinct 'up'|'down'|'stable' taxonomy and
   // translates from TrendDirection via a switch on 'increasing'/'decreasing'
   // case labels — incidental co-location of canonical tokens, not a hand-typed copy.
@@ -448,8 +452,8 @@ const PROTOCOL_ALLOWLIST = new Set<string>([
   'src/tests/unit/feedbackManage.spec.ts',
   // Documentation
   'docs/tools.md',
-  'docs/TOOLS-GENERATED.md',
-  'docs/project_prd.md',
+  'docs/tools_generated.md',
+  'specs/internal/project_prd.md',
 ]);
 
 describe('protocol enum source of truth — no rogue enum copies', () => {
@@ -499,5 +503,39 @@ describe('protocol enum source of truth — no rogue enum copies', () => {
     for (const e of PROTOCOL_ENUMS) {
       expect(e.values.length).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('seed prose names only real usage signals (#867)', () => {
+  // seedBootstrap.ts is on PROTOCOL_ALLOWLIST because its signal names are
+  // reader-facing prose. This keeps that prose honest: every signal it names
+  // must be a member of USAGE_SIGNALS.
+  it('every "signal": "<value>" in the seed bodies is in USAGE_SIGNALS', async () => {
+    const { USAGE_SIGNALS } = await import('../services/protocolEnums.js');
+    const text = await fs.readFile(path.join(REPO_ROOT, 'src/services/seedBootstrap.ts'), 'utf8');
+    const named = [...text.matchAll(/"signal":\s*"([a-z-]+)"/g)].map(m => m[1]);
+    expect(named.length).toBeGreaterThan(0);
+    expect(named.filter(v => !(USAGE_SIGNALS as readonly string[]).includes(v))).toEqual([]);
+  });
+});
+
+describe('allowlists name files that exist (#691)', () => {
+  // An entry for a deleted file exempts nothing today, but it silently
+  // exempts any later file that reuses the path, and it hides the fact that
+  // the allowlist no longer matches the tree. Every entry must be a real path.
+  it('every ALLOWLIST and PROTOCOL_ALLOWLIST entry exists on disk', async () => {
+    // The published mirror carries .publish-manifest.json and no specs/ tree
+    // (.publish-exclude strips it), so entries under specs/ cannot exist there.
+    const HAS_PUBLISH_MANIFEST = existsSync(path.join(REPO_ROOT, '.publish-manifest.json'));
+    const missing: string[] = [];
+    for (const rel of [...ALLOWLIST, ...PROTOCOL_ALLOWLIST]) {
+      if (HAS_PUBLISH_MANIFEST && rel.startsWith('specs/')) continue;
+      try {
+        await fs.access(path.join(REPO_ROOT, rel));
+      } catch {
+        missing.push(rel);
+      }
+    }
+    expect(missing, 'remove these allowlist entries: the files no longer exist').toEqual([]);
   });
 });

@@ -2,16 +2,16 @@
 // INDEX_SERVER_FEATURES=usage,window,hotness,drift,risk
 
 import { getRuntimeConfig } from '../config/runtimeConfig';
+import { getCounters, incrementCounter } from './processCounters';
+
+export { getCounters, incrementCounter };
 
 const BASE_FEATURES = Array.from(getRuntimeConfig().featureFlags.indexFeatures);
 const SET = new Set(BASE_FEATURES);
 
 export function hasFeature(name: string){ return SET.has(name); }
 
-// Simple in-memory counters (could be exposed via metrics_snapshot already existing)
-const counters: Record<string, number> = {};
-export function incrementCounter(name: string, by=1){ counters[name] = (counters[name]||0)+by; }
-export function getCounters(){ return { ...counters }; }
+// In-memory counters live in processCounters.ts, which reads no config when it loads.
 
 // Record activation counts once at module load
 for(const f of SET){ incrementCounter(`featureActivated:${f}`); }

@@ -69,7 +69,7 @@ describe.skipIf(!hasSqlite)('Storage Interface Compliance - SQLite', () => { // 
 
   afterAll(() => {
     try { fs.rmSync(TMP_ROOT, { recursive: true, force: true }); } catch { /* cleanup */ }
-    delete process.env.INDEX_SERVER_STORAGE_BACKEND;
+    process.env.INDEX_SERVER_STORAGE_BACKEND = 'json'; // 1.50: unset now means the new-install default
     delete process.env.INDEX_SERVER_SQLITE_PATH;
     delete process.env.INDEX_SERVER_DIR;
     delete process.env.INDEX_SERVER_MUTATION;
@@ -148,7 +148,12 @@ describe.skipIf(!hasSqlite)('Storage Interface Compliance - SQLite', () => { // 
 
   it('index_repair persists to SQLite store', async () => {
     const id = `compliance-repair-${Date.now()}`;
-    seedEntry(id, { sourceHash: 'a'.repeat(64), body: 'Repair test body content' });
+    // Seed the mismatch straight into the store: writeEntry recomputes the
+    // hash (#684), so it can no longer be used to create one.
+    seedEntry(id, { body: 'Repair test body content' });
+    const seedStore = getStore();
+    seedStore.write({ ...seedStore.get(id)!, sourceHash: 'a'.repeat(64) });
+    seedStore.close();
     invalidate(); ensureLoaded();
     const result = await call('index_repair', {});
     expect(result).toBeDefined();

@@ -14,7 +14,7 @@ Maintainers may use additional private development and publishing workflows inte
 
 ## Development Setup
 
-1. Node 22+
+1. Node 22.22.2+, 24.15.0+ or 26+ (`engines` in `package.json`)
 2. `npm install`
 3. `npm run build`
 4. `npm run setup` — interactive configuration wizard (generates `.env` and MCP client config). Equivalent to `node dist/server/index-server.js --setup`.
@@ -30,7 +30,7 @@ Fill out the PR template completely before requesting review.
 
 ### Agent PR Preflight
 
-Agents MUST complete the mandatory pre-PR checklist in [`.instructions/local/agent-pr-preflight.md`](.instructions/local/agent-pr-preflight.md) before opening a pull request, handing a branch to a coordinator, or reporting a change as PR-ready. The checklist covers `npm test`, `npm run typecheck`, `npm run lint`, `pre-commit run --all-files`, `git diff --check`, and staged-diff review for unintended changes.
+Agents MUST complete a pre-PR check before opening a pull request, handing a branch to a coordinator, or reporting a change as PR-ready. The check covers `npm test`, `npm run typecheck`, `npm run lint`, `pre-commit run --all-files`, `git diff --check`, and staged-diff review for unintended changes.
 
 ### Mandatory AI-Generated Code/Test Review
 
@@ -101,7 +101,7 @@ PRs adding raw `process.env.X` reads outside the config module will be requested
 An automated guard (`npm run guard:env`) executes during `build:verify` and CI to block newly introduced direct `process.env.*` reads. If your change legitimately needs a bootstrap-time read (rare), either:
 
 1. Route through `runtimeConfig.ts` (preferred), or
-2. Add a narrowly scoped allowlist pattern with justification in `scripts/enforce-config-usage.ts` (include a comment referencing the follow-up issue to migrate/remove it).
+2. Add a narrowly scoped allowlist pattern with justification in `scripts/governance/enforce-config-usage.ts` (include a comment referencing the follow-up issue to migrate/remove it).
 
 Do not silence the guard by broadening allowlists—refactor instead. Enforcement failures list file:line with a remediation suggestion.
 
@@ -123,12 +123,7 @@ If the post-merge audit reveals problems, a follow-up fix must be prioritized im
 
 ## Shared Instructions
 
-This project maintains shared instruction files in `.instructions/shared/` that define reusable patterns for security hooks, git workflow, observability, agent attestation, and more. Review these when contributing changes to the areas they cover:
-
-- **Security**: `repository-security-hooks.md`, `adopter-hook-patterns.md`, `public-mirror-guard.md`
-- **Workflow**: `git-workflow.md`, `template-adoption-workflow.md`, `mirrored-release-workflow.md`
-- **Analysis**: `language-ecosystem-patterns.md`, `codeql-configuration-patterns.md`, `iac-patterns.md`
-- **Operations**: `observability-logging.md`, `agent-attestation.md`, `index-server-bootstrap.md`
+The maintainers keep shared agent instruction files (security hooks, git workflow, observability, agent attestation) in the private development repository. They are not part of this public repository; the rules that bind contributions are in the constitution below.
 
 ## Code Style
 
@@ -136,7 +131,7 @@ Respect existing formatting. Run any lint scripts if present.
 
 ## Constitution
 
-This project is governed by a machine-readable constitution (`constitution.json` / `.specify/memory/constitution.md`). All contributions must align with its principles — review it before submitting significant changes.
+This project is governed by a machine-readable constitution (`constitution.json`, rendered as [`constitution.md`](constitution.md)). All contributions must align with its principles — review it before submitting significant changes.
 
 ## Questions
 

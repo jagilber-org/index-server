@@ -1,6 +1,6 @@
 # Index Manifest & Materialization Architecture
 
-Version: 1.0 (Introduced 1.4.x)
+Manifest file format `version: 1`, checked against 1.50.0.
 
 This document specifies the index manifest subsystem, its lifecycle, invariants, fast‑load shortcut, and the opportunistic in‑memory materialization semantics that eliminate historical add→get race windows.
 
@@ -15,23 +15,25 @@ The manifest provides a lightweight persisted snapshot of Index structural state
 
 ## File Format
 
-`snapshots/index-manifest.json` (canonical latest copy – path may be overridden in future; presently fixed):
+`<STATE_ROOT>/snapshots/index-manifest.json` by default; `INDEX_SERVER_MANIFEST_PATH` overrides
+it (`src/config/serviceEnv.ts`). Example written by a 1.50.0 server (hashes shortened):
 
 ```jsonc
 {
-  "generatedAt": "2025-09-14T12:30:59.123Z",
-  "count": 2085,
+  "$schema": "../schemas/manifest.schema.json",
+  "version": 1,
+  "generatedAt": "2026-12-17T19:07:41.354Z",
+  "count": 4,
   "entries": [
-    { "id": "alpha-policy-guideline", "sourceHash": "<sha256>" },
-    { "id": "beta-governance-checklist", "sourceHash": "<sha256>" }
+    { "id": "002-content-model", "sourceHash": "59c82dfb…", "bodyHash": "59c82dfb…" },
+    { "id": "003-content-types", "sourceHash": "93d4c9ac…", "bodyHash": "93d4c9ac…" }
     // ... stable lexicographical ordering by id
-  ],
-  "signature": {
-    "idSourceHashHash": "<sha256 of sorted id:sourceHash lines>",
-    "schemaVersion": 1
-  }
+  ]
 }
 ```
+
+The schema is `schemas/manifest.schema.json`.
+
 
 ### Invariants
 
@@ -39,7 +41,6 @@ The manifest provides a lightweight persisted snapshot of Index structural state
 |-----------|-----------|
 | `entries` sorted by `id` | Deterministic diff & binary search potential |
 | `count === entries.length` | Sanity check for partial writes |
-| `idSourceHashHash` recomputable from entries | Tamper detection & integrity assist |
 | Write is atomic (temp + rename) | Crash safety |
 
 ## Generation Lifecycle
@@ -55,7 +56,7 @@ The manifest provides a lightweight persisted snapshot of Index structural state
 | Flag | Effect | Use Case |
 |------|--------|----------|
 | `INDEX_SERVER_MANIFEST_WRITE=0` | Skips all writes silently (helper returns early). | Read‑only diagnostics, perf profiling |
-| `INDEX_SERVER_MANIFEST_FASTLOAD=1` | (Planned) Trust manifest count+hash to bypass full file scan if signature still matches directory signature. | Faster large Index startups |
+| `INDEX_SERVER_MANIFEST_FASTLOAD=1` | Reserved preview: drift checks trust the manifest when its count equals the index count, and report the result as `verified: false` (nothing was compared). | Faster drift checks on large catalogs |
 
 When `INDEX_SERVER_MANIFEST_WRITE=0`, internal memory state & normal operations continue unaffected; only persisted manifest is suppressed.
 
@@ -110,7 +111,7 @@ Benefits:
 * Reduced disk churn (no reload necessary for each single add).
 * Predictable behavior for test harnesses expecting immediate visibility.
 
-## Fastload Shortcut (Planned Design)
+## Fastload Shortcut (Design; only the count shortcut exists)
 
 When enabled via `INDEX_SERVER_MANIFEST_FASTLOAD=1` and a valid manifest exists:
 
@@ -120,7 +121,7 @@ When enabled via `INDEX_SERVER_MANIFEST_FASTLOAD=1` and a valid manifest exists:
    * Mark state as provisional; lazily hydrate full entries on first access (list/get/search) OR run background hydration.
 3. If any validation fails (hash mismatch, manifest parse error) fallback to full load.
 
-This mode is intentionally not yet active to preserve deterministic coverage until benchmark harness validates benefit vs complexity.
+Of this design, only the count shortcut in drift checks exists (`computeManifestDrift` in `src/services/manifestManager.ts`); loading still reads every entry.
 
 ## Failure Modes & Handling
 
@@ -141,19 +142,12 @@ This mode is intentionally not yet active to preserve deterministic coverage unt
 | Hash Stability | Re-adding identical files does not change hash |
 | Opportunistic Add | writeEntry path surfaces new id without reload |
 
-## Future Extensions
-
-* Debounced batch manifest writes under high mutation throughput.
-* Compression (gz) for very large Indexs.
-* Partial manifest projections (governance-only) for faster governance hash prechecks.
-* Background hydration workers for fastload skeleton path.
-
 ## Related Documents
 
-* `ARCHITECTURE.md` – High level component & data lifecycle
-* `CONFIGURATION.md` – Environment flag descriptions
-* `TOOLS.md` – Interface surface (instructions/* actions)
-* `MIGRATION.md` – Schema migration impacts (none for manifest introduction)
+* [architecture.md](architecture.md) – High level component & data lifecycle
+* [configuration.md](configuration.md) – Environment flag descriptions
+* [tools.md](tools.md) – `manifest_status`, `manifest_refresh`, `manifest_repair` and the dispatch `manifest*` actions
+* [migration.md](migration.md) – Schema migration impacts (none for the manifest)
 
 ---
 Maintainer Note: Keep this document updated when enabling fastload or altering manifest schema fields.

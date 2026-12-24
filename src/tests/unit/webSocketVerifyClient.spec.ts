@@ -69,6 +69,9 @@ function mockInfo(overrides: {
   });
   const req = new IncomingMessage(socket);
   req.url = overrides.url || '/ws';
+  // A real upgrade always carries Host; verifyClient refuses one without it
+  // (#672 DNS-rebinding guard), so model the loopback dashboard address.
+  req.headers.host = '127.0.0.1:8787';
   if (overrides.headers) {
     for (const [k, v] of Object.entries(overrides.headers)) {
       req.headers[k.toLowerCase()] = v;

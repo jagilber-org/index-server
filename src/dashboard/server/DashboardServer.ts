@@ -18,9 +18,9 @@ import { getWebSocketManager } from './WebSocketManager.js';
 import { buildHttpServer, bindToPort, closeHttpServer, TlsOptions } from './httpLifecycle.js';
 import { initWebSocket, startMetricsBroadcast } from './wsInit.js';
 import { mountDashboardRoutes } from './routes/index.js';
+import { createRequestOriginGuard } from './middleware/requestOriginGuard.js';
 import { logInfo, logWarn } from '../../services/logger.js';
-import { CatalogSampler, setCatalogSampler } from './CatalogSampler.js';
-import { getRawIndexState } from '../../services/indexContext.js';
+import { CatalogSampler, productionSamplerOptions, setCatalogSampler } from './CatalogSampler.js';
 import { loadUsageSnapshot } from '../../services/indexUsage.js';
 import { applyOverlay } from '../../config/runtimeOverrides.js';
 import { reloadRuntimeConfig } from '../../config/runtimeConfig.js';
@@ -119,13 +119,13 @@ export class DashboardServer {
         }
 
         // Sample history persists to SQLite (metrics/activity.db) via the
-        // activity log — no JSONL persistPath.
-        this.catalogSampler = new CatalogSampler({
-          getRawIndexState,
+        // activity log — no JSONL persistPath. Samples read the persisted
+        // catalog, not this process's last load (#774).
+        this.catalogSampler = new CatalogSampler(productionSamplerOptions({
           loadUsageSnapshot,
           onLogWarn: (msg) => logWarn(msg),
           onTrace: (msg) => logInfo(msg),
-        });
+        }));
         setCatalogSampler(this.catalogSampler);
         this.catalogSampler.start();
 
@@ -184,6 +184,12 @@ export class DashboardServer {
   }
 
   private setupMiddleware(): void {
+    // #672: first in the chain, ahead of CORS, body parsing, static files and
+    // every route. Refuses DNS-rebound Host headers on all methods and
+    // cross-site / header-less state-changing requests. Loopback socket
+    // address alone cannot distinguish a hostile browser page from the UI.
+    this.app.use(createRequestOriginGuard({ bindHost: this.options.host }));
+
     if (this.options.enableCors) {
       // Security: only allow loopback origins (localhost, 127.0.0.1, [::1]).
       // No wildcard (*) origins; credentials are not exposed cross-origin.

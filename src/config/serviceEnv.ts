@@ -39,7 +39,7 @@
  *     run before `applyOverlay()`.
  */
 import path from 'path';
-import { STATE_ROOT, toStateAbsolute } from './configUtils';
+import { STATE_ROOT, refuseProductionPathDuringTestRun, toStateAbsolute } from './configUtils';
 import { DIR } from './dirConstants';
 
 // ---------------------------------------------------------------------------
@@ -73,15 +73,19 @@ export function activityDbConfigured(): boolean {
  * Resolve the activity database path.
  *
  * Precedence: explicit DB override, then the metrics directory override, then
- * `<STATE_ROOT>/metrics/activity.db`.
+ * `<STATE_ROOT>/metrics/activity.db`. Under the test-run marker, an override
+ * inside a production state root throws (#846); the STATE_ROOT default is
+ * already refused at module load (#689).
  */
 export function resolveActivityDbPath(): string {
   const configured = process.env.INDEX_SERVER_ACTIVITY_DB;
-  if (configured && configured.trim()) return path.resolve(configured.trim());
+  if (configured && configured.trim()) {
+    return refuseProductionPathDuringTestRun(path.resolve(configured.trim()), 'INDEX_SERVER_ACTIVITY_DB');
+  }
 
   const metricsDir = process.env.INDEX_SERVER_METRICS_DIR;
   if (metricsDir && metricsDir.trim()) {
-    return path.join(path.resolve(metricsDir.trim()), 'activity.db');
+    return path.join(refuseProductionPathDuringTestRun(path.resolve(metricsDir.trim()), 'INDEX_SERVER_METRICS_DIR'), 'activity.db');
   }
 
   return path.join(STATE_ROOT, DIR.METRICS, 'activity.db');
@@ -159,6 +163,11 @@ export function resolveManifestPath(): string {
 export function resolveUsageSnapshotPath(): string {
   const override = process.env.INDEX_SERVER_USAGE_SNAPSHOT_PATH;
   return override ? path.resolve(override) : path.join(process.cwd(), DIR.DATA, 'usage-snapshot.json');
+}
+
+/** Whether INDEX_SERVER_USAGE_SNAPSHOT_PATH names the usage snapshot explicitly (#867: the JSON import then looks nowhere else). */
+export function usageSnapshotPathOverridden(): boolean {
+  return !!process.env.INDEX_SERVER_USAGE_SNAPSHOT_PATH;
 }
 
 /**

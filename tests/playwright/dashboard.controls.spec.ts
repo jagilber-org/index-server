@@ -1,79 +1,85 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import { test, expect, Page } from '@playwright/test';
+import { startSandbox, Sandbox } from './sandbox';
 
 /**
- * Comprehensive dashboard controls baseline covering navigation buttons, refresh actions,
- * toggle switches, log tail controls, graph feature toggles, and performance/monitor sections.
- * All tests tagged @baseline so they participate in drift runs.
+ * Dashboard controls in a real browser (TS-11), rewritten for the current page
+ * (#867 round 4): navigation, the Instructions tree and its detail pane, the
+ * Monitoring log tail, the Graph options, and the Overview cards. Runs against
+ * its own seeded SQLite sandbox (graph tab on).
  */
 
+if (process.env.PW_CHANNEL) test.use({ channel: process.env.PW_CHANNEL });
+
 test.describe('Dashboard Control Functionality @baseline', () => {
+  test.describe.configure({ mode: 'serial' });
+  let sb: Sandbox;
+
+  test.beforeAll(async () => { test.setTimeout(120_000); sb = await startSandbox('sqlite', 4222); });
+  test.afterAll(async () => { if (sb) await sb.stop(); });
+
   async function goto(page: Page) {
-    await page.goto('/admin');
-    await page.waitForSelector('.admin-root, body');
+    await page.goto(`${sb.base}/admin`, { waitUntil: 'networkidle' });
   }
 
-  test('navigation buttons render and switch sections', async ({ page }) => {
+  test('navigation buttons switch sections and mark the active one', async ({ page }) => {
     await goto(page);
-    // Use data-section attributes for stability (emojis / text may vary)
-    const sections = ['overview','instructions','graph','monitoring','config'];
-    for (const sec of sections) {
-      await expect(page.locator(`.nav-btn[data-section="${sec}"]`)).toBeVisible();
-    }
-    for (const sec of ['instructions','graph','overview']) {
-      await page.click(`.nav-btn[data-section="${sec}"]`);
-      await page.waitForTimeout(120);
+    for (const sec of ['instructions', 'graph', 'monitoring', 'config', 'overview']) {
+      const btn = page.locator(`.nav-btn[data-section="${sec}"]`);
+      await btn.click();
+      await expect(page.locator(`#${sec}-section`)).toBeVisible();
+      await expect(btn).toHaveClass(/\bactive\b/);
     }
   });
 
-  test('instructions section refresh & editor open', async ({ page }) => {
+  test('Instructions: Refresh reloads the tree, a leaf opens its detail pane, Edit opens the editor', async ({ page }) => {
     await goto(page);
     await page.click('.nav-btn[data-section="instructions"]');
-    await page.waitForSelector('#instructions-list');
-    // Optional refresh button
-    const refresh = page.locator('#instructions-section button:has-text("Refresh")');
-    if (await refresh.count()) {
-      await refresh.click();
-      await page.waitForTimeout(200);
-    }
-    const first = page.locator('#instructions-list .instruction-item').first();
-    await first.waitFor({ timeout: 5000 });
-    await first.click();
-    await expect(page.locator('#instruction-editor')).toBeVisible({ timeout: 5000 });
+    await page.evaluate(() => (window as any).setInstructionViewMode('tree'));
+    const reload = page.waitForResponse((r) => /\/api\/instructions(\?|$)/.test(r.url()) && r.request().method() === 'GET');
+    await page.locator('#instructions-section button', { hasText: 'Refresh' }).first().click();
+    await reload;
+    const leaf = page.locator('[data-tree-leaf]').first();
+    const id = await leaf.getAttribute('data-tree-leaf');
+    await leaf.click();
+    await expect(page.locator('#instruction-detail-title')).toHaveText(id!);
+    await page.click('#instruction-detail-edit-btn');
+    await expect(page.locator('#instruction-editor')).toBeVisible();
   });
 
-  test('log tail start/stop cycle', async ({ page }) => {
+  test('Monitoring: the log tail starts and stops', async ({ page }) => {
     await goto(page);
+    await page.click('.nav-btn[data-section="monitoring"]');
     const btn = page.locator('#log-tail-btn');
-    await expect(btn).toBeVisible({ timeout: 4000 });
+    await expect(btn).toHaveText(/Start Tail/);
+    const urls: string[] = [];
+    page.on('request', (r) => urls.push(r.url()));
     await btn.click();
-    await page.waitForTimeout(300);
-    if (await btn.isVisible()) await btn.click();
+    await expect(btn).toHaveText(/Stop Tail/);
+    await expect.poll(() => urls.some((u) => u.includes('/api/logs/stream'))).toBe(true);
+    await btn.click();
+    await expect(btn).toHaveText(/Start Tail/);
   });
 
-  test('graph toggles enrichment/categories/usage', async ({ page }) => {
+  test('Graph: the diagram renders and the Enrich / Categories / Usage options toggle', async ({ page }) => {
     await goto(page);
-  await page.click('.nav-btn[data-section="graph"]');
-    await page.waitForSelector('#graph-mermaid');
-    const toggles = ['#graph-enrich', '#graph-categories', '#graph-usage'];
-    for (const sel of toggles) {
-      const el = page.locator(sel);
-      if (await el.count()) {
-        const initChecked = await el.isChecked().catch(()=>false);
-        await el.click();
-        await page.waitForTimeout(100);
-        // revert to original state for baseline determinism
-        if (initChecked !== undefined) {
-          await el.click();
-        }
-      }
+    await page.click('.nav-btn[data-section="graph"]');
+    await expect(page.locator('#graph-mermaid-svg svg')).toBeVisible({ timeout: 30_000 });
+    await page.locator('#graph-section summary', { hasText: 'Advanced Options' }).click(); // the options are collapsed by default
+    for (const sel of ['#graph-enrich', '#graph-categories', '#graph-usage']) {
+      const box = page.locator(sel);
+      const before = await box.isChecked();
+      await box.click();
+      await expect(box).toBeChecked({ checked: !before });
+      await box.click();
+      await expect(box).toBeChecked({ checked: before });
     }
   });
 
-  test('performance and monitor cards visible', async ({ page }) => {
+  test('Overview: System Health and Performance cards are shown', async ({ page }) => {
     await goto(page);
     await expect(page.locator('#system-health')).toBeVisible();
-    const perfCard = page.locator('.admin-card .card-title:has-text("Performance")');
-    await perfCard.first().waitFor({ timeout: 4000 });
-    await expect(perfCard.first()).toBeVisible();
+    await expect(page.locator('#system-health')).not.toHaveText(/Loading system health/);
+    await expect(page.locator('.admin-card .card-title', { hasText: 'Performance' }).first()).toBeVisible();
   });
 });

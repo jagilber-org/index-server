@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "index-server": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@jagilber-org/index-server@latest"],
+      "tools": ["*"]
+    }
+  }
+}

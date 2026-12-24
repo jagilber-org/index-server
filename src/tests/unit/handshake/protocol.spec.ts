@@ -21,7 +21,10 @@ describe('handshake/protocol negotiateProtocolVersion', () => {
   });
 
   it('exposes the supported set in preferred-first order', () => {
-    expect(SUPPORTED_PROTOCOL_VERSIONS[0]).toBe('2025-06-18');
+    // Latest first, as the MCP lifecycle rule answers an unsupported request with the latest version.
+    expect(SUPPORTED_PROTOCOL_VERSIONS[0]).toBe('2025-11-25');
+    expect(SUPPORTED_PROTOCOL_VERSIONS).toContain('2025-06-18');
+    expect(SUPPORTED_PROTOCOL_VERSIONS).toContain('2025-03-26');
     expect(SUPPORTED_PROTOCOL_VERSIONS).toContain('2024-11-05');
     expect(SUPPORTED_PROTOCOL_VERSIONS).toContain('2024-10-07');
   });

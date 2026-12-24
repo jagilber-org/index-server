@@ -5,7 +5,7 @@ import path from 'node:path';
 import { getToolRegistry } from '../../services/toolRegistry';
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
-const DOC_PATH = path.join(ROOT, 'docs', 'TOOLS-GENERATED.md');
+const DOC_PATH = path.join(ROOT, 'docs', 'tools_generated.md');
 const MAPPING_PATH = path.join(ROOT, 'scripts', 'mappings', 'server-env-tools.json');
 const TOOLS_MD_PATH = path.join(ROOT, 'docs', 'tools.md');
 const DIAGRAM_PATH = path.join(ROOT, 'docs', 'diagrams', 'tool-tier-architecture.mmd');
@@ -81,7 +81,7 @@ describe.skipIf(HAS_PUBLISH_MANIFEST)('generated tool artifacts', () => { // SKI
     const documented = (originalDoc.match(/^### (.+)$/gm) ?? []).map(line => line.slice(4));
     const mapped = (JSON.parse(originalMapping) as { toolNames: string[] }).toolNames;
 
-    // #587: TOOLS-GENERATED.md was emitted at the `extended` tier, so all 31
+    // #587: tools_generated.md was emitted at the `extended` tier, so all 31
     // admin tools were silently absent from the one file titled "Generated
     // Tool Registry". It now covers the full declared surface.
     expect(documented).toEqual(getToolRegistry({ tier: 'admin' }).map(entry => entry.name));
@@ -94,7 +94,7 @@ describe.skipIf(HAS_PUBLISH_MANIFEST)('generated tool artifacts', () => { // SKI
     const registry = getToolRegistry({ tier: 'admin' });
     const expected = registry.map(entry => `### ${entry.name}`);
 
-    expect(expected).toHaveLength(65);
+    expect(expected).toHaveLength(67); // + index_restoreRevision, index_pruneRevisions (Epic #668 S7)
     for (const heading of expected) expect(generated).toContain(heading);
     expect(generated.match(/^### /gm) ?? []).toHaveLength(expected.length);
     // The tier note is the reason a reader can tell this is the whole surface.

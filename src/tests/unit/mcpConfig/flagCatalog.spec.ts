@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import fs from 'fs';
 import path from 'path';
-import { DOCUMENTED_INDEX_SERVER_FLAGS, buildEnvCatalog, resolveDataPaths } from '../../../services/mcpConfig/flagCatalog';
+import { DEPRECATED_INDEX_SERVER_FLAGS, DOCUMENTED_INDEX_SERVER_FLAGS, buildEnvCatalog, resolveDataPaths } from '../../../services/mcpConfig/flagCatalog';
 
 const ROOT = path.resolve(__dirname, '..', '..', '..', '..');
 
@@ -11,7 +11,7 @@ function extractFlags(text: string): string[] {
 
 describe('mcpConfig flag catalog drift guard', () => {
   it('contains every INDEX_SERVER_* key documented in configuration docs', () => {
-    const docs = ['configuration.md', 'runtime_config_mapping.md']
+    const docs = ['configuration.md']
       .map(file => fs.readFileSync(path.join(ROOT, 'docs', file), 'utf8'))
       .join('\n');
     const documented = extractFlags(docs);
@@ -54,7 +54,10 @@ describe('mcpConfig flag catalog drift guard', () => {
       logLevel: 'debug',
     }, paths);
     const catalogKeys = catalog.flatMap(entry => 'key' in entry ? [entry.key] : []);
-    const missing = DOCUMENTED_INDEX_SERVER_FLAGS.filter(flag => !catalogKeys.includes(flag));
+    // Deprecated keys stay documented (an existing config keeps them and still
+    // validates) but are no longer offered.
+    const missing = DOCUMENTED_INDEX_SERVER_FLAGS.filter(flag => !DEPRECATED_INDEX_SERVER_FLAGS.includes(flag) && !catalogKeys.includes(flag));
+    for (const flag of DEPRECATED_INDEX_SERVER_FLAGS) expect(catalogKeys).not.toContain(flag);
     expect(missing).toEqual([]);
   });
 
@@ -120,11 +123,15 @@ describe('mcpConfig flag catalog drift guard', () => {
     const byKey = Object.fromEntries(
       catalog.flatMap(e => 'key' in e ? [[e.key, e]] : [])
     ) as Record<string, { value: string; active: boolean }>;
+    // #872: both explicit choices are written. Left out, the enhanced runtime
+    // profile turned semantic search back on, and a json install would follow
+    // any change of the runtime's default backend.
     expect(byKey.INDEX_SERVER_SEMANTIC_ENABLED.value).toBe('0');
-    expect(byKey.INDEX_SERVER_SEMANTIC_ENABLED.active).toBe(false);
+    expect(byKey.INDEX_SERVER_SEMANTIC_ENABLED.active).toBe(true);
     expect(byKey.INDEX_SERVER_SEMANTIC_LOCAL_ONLY.value).toBe('1');
+    expect(byKey.INDEX_SERVER_SEMANTIC_LOCAL_ONLY.active).toBe(false);
     expect(byKey.INDEX_SERVER_STORAGE_BACKEND.value).toBe('json');
-    expect(byKey.INDEX_SERVER_STORAGE_BACKEND.active).toBe(false);
+    expect(byKey.INDEX_SERVER_STORAGE_BACKEND.active).toBe(true);
   });
 
   it('falls back to profile-derived defaults when overrides are absent', () => {

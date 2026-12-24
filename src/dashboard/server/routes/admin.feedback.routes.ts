@@ -6,6 +6,7 @@
  *   POST   /admin/feedback       — create a new entry
  *   GET    /admin/feedback/:id   — get a single entry
  *   PATCH  /admin/feedback/:id   — update entry fields (e.g., status)
+ *   DELETE /admin/feedback        — bulk-delete entries by ids array
  *   DELETE /admin/feedback/:id   — remove an entry
  *
  * Storage: shared via src/services/feedbackStorage.ts (no I/O duplication with MCP layer).
@@ -14,9 +15,11 @@
 
 import { Router, Request, Response } from 'express';
 import { dashboardAdminAuth } from './adminAuth.js';
+import { getRuntimeConfig } from '../../../config/runtimeConfig.js';
 import {
   loadFeedbackStorage,
   saveFeedbackStorage,
+  backupFeedbackFile,
   generateFeedbackId,
   FeedbackEntry,
   FEEDBACK_TYPES,
@@ -175,6 +178,111 @@ export function createAdminFeedbackRoutes(): Router {
       res.json(entry);
     } catch (error) {
       res.status(500).json({ error: 'Failed to update feedback entry', message: String(error) });
+    }
+  });
+
+  /**
+   * DELETE /admin/feedback — bulk-delete entries by ids array.
+   *
+   * Honours the same bulk-delete safety contract as the instruction handlers
+   * (`instructions.remove`, `instructions.archive`, `instructions.groom`):
+   * deletes above `INDEX_SERVER_MAX_BULK_DELETE` are blocked unless `force=true`,
+   * a pre-mutation backup is taken when the cap is exceeded, `dryRun=true`
+   * previews without mutating, and every outcome — including a block and a
+   * zero-match delete — is audited.
+   *
+   * Body: { ids: string[], force?: boolean, dryRun?: boolean }
+   */
+  router.delete('/admin/feedback', dashboardAdminAuth, (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawIds = body.ids;
+      if (!Array.isArray(rawIds) || rawIds.length === 0) {
+        res.status(400).json({ error: 'Missing or empty ids array' });
+        return;
+      }
+      // Validate rather than coerce. A blanket `ids.map(String)` turns the
+      // structurally invalid `[["a"]]` into the valid, destructive `"a"`.
+      if (!rawIds.every(id => typeof id === 'string' && id.trim().length > 0)) {
+        res.status(400).json({ error: 'ids must be an array of non-empty strings' });
+        return;
+      }
+
+      const ids = [...new Set((rawIds as string[]).map(id => id.trim()))];
+      const force = body.force === true;
+      const dryRun = body.dryRun === true;
+      const mutationCfg = getRuntimeConfig().mutation;
+      const maxBulk = mutationCfg.maxBulkDelete;
+
+      const storage = loadFeedbackStorage();
+      const liveIds = new Set(storage.entries.map(e => e.id));
+      const matched = ids.filter(id => liveIds.has(id));
+      const missing = ids.filter(id => !liveIds.has(id));
+
+      if (dryRun) {
+        logAudit('admin/feedback/bulk-delete-dryrun', ids, {
+          requestedCount: ids.length, wouldDelete: matched.length, missing: missing.length,
+        });
+        res.status(200).json({
+          dryRun: true, deleted: 0, requestedCount: ids.length,
+          wouldDelete: matched.length, wouldDeleteIds: matched, wouldMiss: missing,
+          maxBulkDelete: maxBulk,
+        });
+        return;
+      }
+
+      if (ids.length > maxBulk && !force) {
+        logAudit('admin/feedback/bulk-delete-blocked', ids, {
+          requestedCount: ids.length, maxBulkDelete: maxBulk, reason: 'bulk_limit_exceeded',
+        });
+        res.status(409).json({
+          error: `Bulk delete blocked: ${ids.length} ids exceeds INDEX_SERVER_MAX_BULK_DELETE=${maxBulk}. Pass force=true to proceed (a backup is created first).`,
+          bulkBlocked: true, maxBulkDelete: maxBulk, requestedCount: ids.length, deleted: 0,
+        });
+        return;
+      }
+
+      let backupFile: string | null = null;
+      if (ids.length > maxBulk && mutationCfg.backupBeforeBulkDelete) {
+        try {
+          backupFile = backupFeedbackFile();
+          logAudit('admin/feedback/bulk-delete-backup', ids, { backupFile, requestedCount: ids.length });
+        } catch (error) {
+          logAudit('admin/feedback/bulk-delete-backup-failed', ids, {
+            error: String(error), requestedCount: ids.length,
+          });
+          res.status(500).json({
+            error: 'Bulk delete aborted: pre-mutation backup failed',
+            backupFailed: true, deleted: 0, requestedCount: ids.length,
+          });
+          return;
+        }
+      }
+
+      const matchedSet = new Set(matched);
+      const before = storage.entries.length;
+      storage.entries = storage.entries.filter(e => !matchedSet.has(e.id));
+      const deleted = before - storage.entries.length;
+
+      // The `deleted > 0` guard on the WRITE is load-bearing: loadFeedbackStorage
+      // returns `{entries: []}` on any read error, so persisting a no-op delete
+      // would turn a transient read failure into permanent data loss.
+      if (deleted > 0) saveFeedbackStorage(storage);
+
+      // The AUDIT is unconditional (constitution A-5): a bulk delete matching
+      // nothing is still a mutation attempt, and leaving it unlogged would let an
+      // actor probe which ids exist while only the hits leave a trail.
+      logAudit('admin/feedback/bulk-delete', ids, {
+        requestedCount: ids.length, deleted, missing: missing.length,
+        forced: force, ...(backupFile ? { backupFile } : {}),
+      });
+
+      res.status(200).json({
+        deleted, deletedIds: matched, missing, requestedCount: ids.length,
+        ...(backupFile ? { backupFile } : {}),
+      });
+    } catch (error) {
+      res.status(500).json({ error: 'Failed to bulk-delete feedback entries', message: String(error) });
     }
   });
 

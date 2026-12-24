@@ -22,6 +22,7 @@ import os from 'os';
 import { JsonFileStore } from '../../../services/storage/jsonFileStore.js';
 import { SqliteStore } from '../../../services/storage/sqliteStore.js';
 import { migrateJsonToSqlite, migrateSqliteToJson } from '../../../services/storage/migrationEngine.js';
+import { SqliteUsageStore } from '../../../services/storage/sqliteUsageStore.js';
 import type { InstructionEntry } from '../../../models/instruction.js';
 
 function makeEntry(overrides: Partial<InstructionEntry> & { id: string }): InstructionEntry {
@@ -34,7 +35,7 @@ function makeEntry(overrides: Partial<InstructionEntry> & { id: string }): Instr
     requirement: 'recommended',
     categories: ['test'],
     contentType: 'instruction',
-    sourceHash: 'abc123',
+    sourceHash: 'a'.repeat(64),
     schemaVersion: '4',
     createdAt: now,
     updatedAt: now,
@@ -162,6 +163,32 @@ describe('Migration Engine — usage preservation', () => {
       expect(snap['round-trip'].retrievedCount).toBe(6);
       expect(snap['round-trip'].appliedCount).toBe(4);
       expect(snap['round-trip'].lastAppliedAt).toBe('2026-03-03T00:00:00.000Z');
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it('#679: impressionCount survives JSON -> SQLite -> JSON in the usage records, and never lands on the entry', () => {
+    const jsonStore = new JsonFileStore(jsonDir);
+    jsonStore.write(makeEntry({ id: 'seen-often' }));
+    jsonStore.close();
+    fs.writeFileSync(snapPath, JSON.stringify({ 'seen-often': { usageCount: 2, retrievedCount: 1, appliedCount: 1, impressionCount: 40 } }));
+
+    migrateJsonToSqlite(jsonDir, dbPath, { usageSnapshotPath: snapPath });
+    const usage = new SqliteUsageStore(dbPath);
+    try { expect(usage.readAll()['seen-often']).toMatchObject({ impressionCount: 40, retrievedCount: 1, appliedCount: 1, usageCount: 2 }); } finally { usage.close(); }
+    const store = new SqliteStore(dbPath);
+    try { expect(store.get('seen-often')).not.toHaveProperty('impressionCount'); } finally { store.close(); }
+
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-out-'));
+    const outSnap = path.join(outDir, 'usage-snapshot.json');
+    try {
+      migrateSqliteToJson(dbPath, outDir, { usageSnapshotPath: outSnap });
+      const snap = JSON.parse(fs.readFileSync(outSnap, 'utf8')) as Record<string, Record<string, unknown>>;
+      expect(snap['seen-often']).toMatchObject({ impressionCount: 40, retrievedCount: 1, appliedCount: 1 });
+      const back = new JsonFileStore(outDir);
+      expect(back.load().entries.find(e => e.id === 'seen-often')).not.toHaveProperty('impressionCount');
+      back.close();
     } finally {
       fs.rmSync(outDir, { recursive: true, force: true });
     }

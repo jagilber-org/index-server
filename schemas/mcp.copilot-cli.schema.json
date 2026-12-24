@@ -2,7 +2,9 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "mcp.copilot-cli.schema.json",
   "type": "object",
-  "additionalProperties": false,
+  "$comment": "Unknown top-level keys are allowed and preserved on edit (#704). The other client's root key is rejected: Copilot CLI ignores `servers`, VS Code mcp.json uses `servers`.",
+  "additionalProperties": true,
+  "not": { "required": ["servers"] },
   "required": ["mcpServers"],
   "properties": {
     "mcpServers": {

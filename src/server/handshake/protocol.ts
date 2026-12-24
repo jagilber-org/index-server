@@ -4,9 +4,19 @@
  */
 import { getRuntimeConfig } from '../../config/runtimeConfig';
 
-/** Supported protocol versions, ordered most-preferred-first. */
+/**
+ * Supported protocol versions, ordered most-preferred-first.
+ *
+ * Must equal the installed MCP SDK's `SUPPORTED_PROTOCOL_VERSIONS`
+ * (`protocolVersionNegotiation.spec.ts` pins this): the initialize handler
+ * overrides the SDK's own negotiation with this list. It used to stop at
+ * 2025-06-18 and skip 2025-03-26, so clients asking for 2025-03-26 or
+ * 2025-11-25 were answered with a version they had not asked for.
+ */
 export const SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = [
+  '2025-11-25',
   '2025-06-18',
+  '2025-03-26',
   '2024-11-05',
   '2024-10-07',
 ];

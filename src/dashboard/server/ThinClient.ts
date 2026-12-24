@@ -20,6 +20,7 @@ import fs from 'fs';
 import path from 'path';
 import http from 'http';
 import { getRuntimeConfig } from '../../config/runtimeConfig.js';
+import { CSRF_HEADER } from './middleware/requestOriginGuard.js';
 
 export interface ThinClientOptions {
   /** URL of the leader's MCP transport (e.g., http://127.0.0.1:9090/mcp) */
@@ -214,6 +215,11 @@ export class ThinClient {
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(bodyStr),
+          // #713: the leader's /mcp app runs the #672 origin guard, which
+          // refuses a state-changing request carrying no Origin unless it
+          // has this header (a browser cannot set it cross-origin without a
+          // preflight). Without it every follower RPC would get 403.
+          [CSRF_HEADER]: '1',
           ...this.authHeaders(),
         },
         timeout: 10000,

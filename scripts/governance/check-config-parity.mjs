@@ -186,8 +186,14 @@ const unexpectedDead = dead.filter((n) => !(n in (allow.dead ?? {})));
 // A stale allowlist entry is a failure, not a courtesy. An exclusion that
 // outlives the violation it excused is a waiver with extra steps (the rule
 // guard:env's baseline already follows).
+//
+// On the published mirror (.publish-manifest.json present) .publish-exclude
+// strips some scripts, so a variable whose only reader was stripped is not
+// read there. That entry is not stale -- its reader is just not in the copy --
+// so only an entry that became documented counts as stale on the mirror.
+const isPublishedMirror = fs.existsSync(path.join(repoRoot, '.publish-manifest.json'));
 const staleUndocumented = Object.keys(allow.undocumented ?? {}).filter(
-  (n) => !undocumented.includes(n)
+  (n) => !undocumented.includes(n) && !(isPublishedMirror && !prodRead.has(n))
 );
 const staleDead = Object.keys(allow.dead ?? {}).filter((n) => !dead.includes(n));
 
@@ -219,7 +225,7 @@ if (unexpectedDead.length) {
 if (staleUndocumented.length || staleDead.length) {
   failed = true;
   console.error(`\n[config-parity] FAIL ${ALLOWLIST} has entries that no longer apply:\n`);
-  for (const n of staleUndocumented) console.error(`  undocumented.${n} — now documented`);
+  for (const n of staleUndocumented) console.error(`  undocumented.${n} — ${documented.has(n) ? 'now documented' : 'no longer read by any non-test code'}`);
   for (const n of staleDead) console.error(`  dead.${n} — now read by code`);
   console.error('\nDelete them. An allowlist that outlives its violations is a waiver.');
 }

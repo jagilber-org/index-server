@@ -22,6 +22,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { snapshot, diff, formatDiff } from './adhoc-disk-state-monitor.mjs';
+import { isolatedServerEnv } from '../testing/isolated-state-env.mjs';
 
 const VERBOSE = process.argv.includes('--verbose');
 const filterIdx = process.argv.indexOf('--filter');
@@ -36,11 +37,18 @@ function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'adhoc-integrity-'));
 }
 
+// #846: a temp state root for every server this probe starts, kept outside the
+// per-test instructions dir so the disk snapshots only see catalog writes.
+// Without it the servers wrote their activity rows into the per-user
+// metrics DB the production dashboard reads (this probe runs outside vitest).
+const SERVER_STATE = isolatedServerEnv(process.env, { prefix: 'adhoc-integrity-state-' });
+process.on('exit', SERVER_STATE.cleanup);
+
 function startServer(instructionsDir) {
   const proc = spawn('node', [DIST_SERVER], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
-      ...process.env,
+      ...SERVER_STATE.env,
       INDEX_SERVER_MUTATION: '1',
       INDEX_SERVER_DIR: instructionsDir,
       INDEX_SERVER_AUTO_SEED: '0',

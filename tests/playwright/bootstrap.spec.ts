@@ -23,7 +23,7 @@ async function apiRequest(page: Page, method: string, path: string, body?: objec
   const baseURL = page.url().replace(/\/admin.*$/, '');
   const resp = await page.request.fetch(`${baseURL}${path}`, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Index-Server': '1' },
     data: body ? JSON.stringify(body) : undefined,
   });
   let json: unknown = null;
@@ -50,10 +50,10 @@ test.describe('Bootstrap Flow @baseline', () => {
     // After bootstrap, the Index should have instructions seeded
     const resp = await apiRequest(page, 'GET', '/api/instructions');
     expect(resp.status).toBe(200);
-    const data = resp.json as unknown[];
-    // A bootstrapped server should have at least one instruction in the Index
-    expect(Array.isArray(data)).toBe(true);
-    expect(data.length).toBeGreaterThanOrEqual(0);
+    // The route answers { success, instructions: [...] } (#867 round 4: the spec still expected a bare array).
+    const data = resp.json as { instructions?: unknown[] };
+    expect(Array.isArray(data.instructions)).toBe(true);
+    expect(data.instructions!.length).toBeGreaterThanOrEqual(0);
   });
 
   test('categories endpoint returns valid categories', async ({ page }) => {
@@ -101,7 +101,7 @@ test.describe('Bootstrap Flow @baseline', () => {
     // Step 1: Check if the server has a Index loaded
     const listResp = await apiRequest(page, 'GET', '/api/instructions');
     expect(listResp.status).toBe(200);
-    const instructions = listResp.json as Array<Record<string, unknown>>;
+    const instructions = (listResp.json as { instructions: Array<Record<string, unknown>> }).instructions;
 
     if (instructions.length === 0) {
       // If empty, this is a fresh server — skip since bootstrap needs MCP protocol
@@ -117,13 +117,9 @@ test.describe('Bootstrap Flow @baseline', () => {
     await page.goto('/admin');
     await page.waitForSelector('.admin-root, body', { timeout: 8000 });
     await page.click('.nav-btn[data-section="instructions"]');
-    await page.waitForSelector('#instructions-list', { timeout: 10000 });
-
-    await page.waitForFunction(() => {
-      const list = document.getElementById('instructions-list');
-      if (!list) return false;
-      return list.querySelector('.instruction-item') !== null;
-    }, { timeout: 12000 });
+    // The panel opens in tree view; the flat view lists .instruction-item rows.
+    await page.evaluate(() => (window as unknown as { setInstructionViewMode: (m: string) => void }).setInstructionViewMode('flat'));
+    await page.waitForSelector('#instructions-list .instruction-item', { timeout: 12000 });
 
     const items = page.locator('#instructions-list .instruction-item');
     const uiCount = await items.count();

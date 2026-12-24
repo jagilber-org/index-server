@@ -1,5 +1,7 @@
 import { test, expect, Page } from '@playwright/test';
 import { spawn, ChildProcess } from 'child_process';
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import net from 'net';
 
@@ -18,8 +20,10 @@ import http from 'http';
  * These tests start a dedicated server with INDEX_SERVER_ADMIN_API_KEY set
  * on a free port so they don't conflict with other test suites.
  *
- * @see https://github.com/jagilber-dev/index-server/issues/42
+ * (dashboard sign-in, issue 42)
  */
+
+if (process.env.PW_CHANNEL) test.use({ channel: process.env.PW_CHANNEL }); // an installed chrome/msedge
 
 const TEST_API_KEY = 'e2e-test-admin-key-42'; // pragma: allowlist secret
 const STORAGE_KEY = 'indexserver_admin_token';
@@ -28,21 +32,23 @@ const SERVER_STARTUP_TIMEOUT = 30_000;
 let serverProcess: ChildProcess | null = null;
 let serverPort: number;
 let baseURL: string;
+// Created in beforeAll, not at import: Playwright imports spec files while listing tests too.
+let sandboxRoot = '';
 
+/** A free dashboard port in 4000-4999, the range kept for sandbox servers (not an ephemeral port). */
 async function findFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
+  const tryPort = (port: number) => new Promise<boolean>((resolve) => {
     const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (addr && typeof addr === 'object') {
-        const port = addr.port;
-        srv.close(() => resolve(port));
-      } else {
-        srv.close(() => reject(new Error('Could not get port')));
-      }
-    });
-    srv.on('error', reject);
+    srv.once('error', () => resolve(false));
+    srv.listen(port, '127.0.0.1', () => srv.close(() => resolve(true)));
   });
+  const start = 4000 + Math.floor(Math.random() * 1000);
+  for (let i = 0; i < 1000; i++) {
+    const port = 4000 + ((start - 4000 + i) % 1000);
+    if (port === 4045 || port === 4190) continue; // WHATWG bad ports: fetch() refuses them
+    if (await tryPort(port)) return port;
+  }
+  throw new Error('no free port in 4000-4999');
 }
 
 async function waitForServer(port: number, timeoutMs: number): Promise<boolean> {
@@ -74,7 +80,10 @@ function startServer(port: number): ChildProcess {
       INDEX_SERVER_DASHBOARD: '1',
       INDEX_SERVER_DASHBOARD_PORT: String(port),
       INDEX_SERVER_ADMIN_API_KEY: TEST_API_KEY,
-      INDEX_SERVER_DIR: path.join(root, 'devinstructions'),
+      // Every data path in a temp sandbox, never the repo or the user's state root.
+      INDEX_SERVER_DIR: path.join(sandboxRoot, 'instructions'),
+      INDEX_SERVER_STATE_ROOT: path.join(sandboxRoot, 'state'),
+      INDEX_SERVER_BACKUPS_DIR: path.join(sandboxRoot, 'backups'),
       NODE_ENV: 'test',
     },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -122,6 +131,7 @@ test.describe('Dashboard Auth @auth', () => {
   test.describe.configure({ mode: 'serial' });
 
   test.beforeAll(async () => {
+    sandboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pw-auth-'));
     serverPort = await findFreePort();
     baseURL = `http://127.0.0.1:${serverPort}`;
     serverProcess = startServer(serverPort);
@@ -136,38 +146,37 @@ test.describe('Dashboard Auth @auth', () => {
   test.afterAll(async () => {
     killServer(serverProcess);
     serverProcess = null;
+    await new Promise((r) => setTimeout(r, 500));
+    try { if (sandboxRoot) fs.rmSync(sandboxRoot, { recursive: true, force: true }); } catch { /* Windows may hold a handle briefly */ }
   });
 
   test.beforeEach(async () => {
     test.skip(!serverProcess, 'Auth test server failed to start');
   });
 
-  /** Navigate to dashboard with a clean auth state (no stored token). */
+  // admin.auth.js keeps the key in memory only (never sessionStorage or
+  // localStorage, so script injected by XSS cannot read it back), so a reload
+  // always starts signed out (#867 round 4: this spec still expected the key
+  // in sessionStorage).
+
+  /** Navigate to the dashboard signed out. */
   async function gotoClean(page: Page): Promise<void> {
     await page.goto(`${baseURL}/admin`, { timeout: 10_000 });
-    // Clear any token left by a previous test, then reload so page starts fresh
-    const hadToken = await page.evaluate((key) => {
-      try {
-        const had = !!sessionStorage.getItem(key);
-        sessionStorage.removeItem(key);
-        return had;
-      } catch {
-        return false;
-      }
-    }, STORAGE_KEY);
-    if (hadToken) {
-      await page.reload({ timeout: 10_000 });
-    }
   }
 
-  /** Pre-seed a valid token so the page loads authenticated. */
+  /** Sign in through the modal the first 401 opens. */
   async function gotoAuthenticated(page: Page): Promise<void> {
-    await page.goto(`${baseURL}/admin`, { timeout: 10_000 });
-    await page.evaluate(
-      ([key, token]) => sessionStorage.setItem(key, token),
-      [STORAGE_KEY, TEST_API_KEY] as const,
-    );
-    await page.reload({ timeout: 10_000 });
+    await gotoClean(page);
+    const input = page.locator('.auth-key-input');
+    await expect(input).toBeVisible({ timeout: 15_000 });
+    await input.fill(TEST_API_KEY);
+    await input.press('Enter');
+    await expect(page.locator('.auth-overlay')).toBeHidden({ timeout: 5_000 });
+  }
+
+  /** Every value in both web storages, to prove the key is in none of them. */
+  async function storedValues(page: Page): Promise<string[]> {
+    return page.evaluate(() => [sessionStorage, localStorage].flatMap((st) => Array.from({ length: st.length }, (_, i) => st.getItem(st.key(i) as string) || '')));
   }
 
   // ── 1. Login flow ──────────────────────────────────────────────────────
@@ -202,12 +211,9 @@ test.describe('Dashboard Auth @auth', () => {
     await expect(badge).toContainText('Authenticated', { timeout: 5_000 });
     await expect(badge).toHaveClass(/auth-ok/);
 
-    // Verify sessionStorage has the token
-    const storedToken = await page.evaluate(
-      (key) => sessionStorage.getItem(key),
-      STORAGE_KEY,
-    );
-    expect(storedToken).toBe(TEST_API_KEY);
+    // The key is held in memory only: no web storage holds it.
+    expect((await storedValues(page)).filter((v) => v.includes(TEST_API_KEY))).toEqual([]);
+    expect(await page.evaluate((key) => sessionStorage.getItem(key), STORAGE_KEY)).toBeNull();
   });
 
   test('login via Enter key in input field', async ({ page }) => {
@@ -228,7 +234,7 @@ test.describe('Dashboard Auth @auth', () => {
 
   // ── 2. Logout flow ────────────────────────────────────────────────────
 
-  test('logout clears auth badge and sessionStorage token', async ({ page }) => {
+  test('logout reloads signed out, and the next request asks for the key again', async ({ page }) => {
     await gotoAuthenticated(page);
 
     const badge = page.locator('#auth-indicator');
@@ -242,11 +248,7 @@ test.describe('Dashboard Auth @auth', () => {
       timeout: 5_000,
     });
 
-    const tokenAfter = await page.evaluate(
-      (key) => sessionStorage.getItem(key),
-      STORAGE_KEY,
-    );
-    expect(tokenAfter).toBeNull();
+    await expect(page.locator('.auth-overlay')).toBeVisible({ timeout: 15_000 });
   });
 
   // ── 3. Invalid key ────────────────────────────────────────────────────
@@ -294,7 +296,7 @@ test.describe('Dashboard Auth @auth', () => {
     await expect(page.locator('#auth-indicator')).not.toContainText('Authenticated');
   });
 
-  test('invalid key still stores token but retry fails with 401', async ({
+  test('an invalid key is refused: the retried request still gets 401 and the modal asks again', async ({
     page,
   }) => {
     await gotoClean(page);
@@ -304,25 +306,14 @@ test.describe('Dashboard Auth @auth', () => {
 
     const input = page.locator('.auth-key-input');
     await input.fill('wrong-key-value');
+
+    // The retry with the wrong key is refused again, so the client drops the
+    // key and asks again with an error, and never shows "Authenticated".
+    const retried = page.waitForResponse((r) => r.status() === 401 && (r.request().headers()['authorization'] || '') === 'Bearer wrong-key-value');
     await page.locator('.auth-submit-btn').click();
-
-    // Modal dismisses (the client stores whatever key was entered)
-    await expect(overlay).toBeHidden({ timeout: 5_000 });
-
-    // The badge shows authenticated (client-side only — it stored the token)
-    const badge = page.locator('#auth-indicator');
-    await expect(badge).toContainText('Authenticated', { timeout: 5_000 });
-
-    // But the token is the wrong one — a direct API call should fail
-    const resp = await page.evaluate(async () => {
-      const r = await fetch('/api/admin/config', {
-        headers: {
-          Authorization: `Bearer ${sessionStorage.getItem('indexserver_admin_token')}`,
-        },
-      });
-      return r.status;
-    });
-    expect(resp).toBe(401);
+    await retried;
+    await expect(page.locator('#auth-indicator')).not.toContainText('Authenticated');
+    expect((await storedValues(page)).filter((v) => v.includes('wrong-key-value'))).toEqual([]);
   });
 
   // ── 4. Token persistence across navigation ─────────────────────────────
@@ -347,12 +338,12 @@ test.describe('Dashboard Auth @auth', () => {
     // Badge should still be there
     await expect(page.locator('#auth-indicator')).toContainText('Authenticated');
 
-    // Token should still be in sessionStorage
-    const token = await page.evaluate(
-      (key) => sessionStorage.getItem(key),
-      STORAGE_KEY,
-    );
-    expect(token).toBe(TEST_API_KEY);
+    // Still signed in (the key is kept in memory for the page), and an admin
+    // request made by the page carries it.
+    const authed = page.waitForRequest((r) => r.url().includes('/api/') && (r.headers()['authorization'] || '') === `Bearer ${TEST_API_KEY}`);
+    await page.locator('.nav-btn[data-section="config"]').click();
+    await authed;
+    expect((await storedValues(page)).filter((v) => v.includes(TEST_API_KEY))).toEqual([]);
   });
 
   // ── 5. API-level auth verification ─────────────────────────────────────

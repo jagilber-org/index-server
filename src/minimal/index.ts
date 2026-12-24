@@ -3,7 +3,7 @@
 // No SDK, no fallbacks, no extra watchdogs. Deterministic ordering and tiny surface.
 import { createInterface } from 'readline';
 import fs from 'fs';
-import path from 'path';
+import { findPackageVersion } from '../utils/version';
 // Apply runtime overrides overlay BEFORE any getRuntimeConfig() call.
 // Overlay > process.env > defaults (plan §2.3, issue #359).
 import { applyOverlay } from '../config/runtimeOverrides';
@@ -19,7 +19,8 @@ function ts(){
 
 interface JsonRpcReq { jsonrpc:'2.0'; id?: number|string|null; method:string; params?: Record<string,unknown> }
 
-const VERSION = (()=>{ try { const p = path.join(process.cwd(),'package.json'); return JSON.parse(fs.readFileSync(p,'utf8')).version || '0.0.0'; } catch { return '0.0.0'; } })();
+// Install-relative, never cwd (the launching client's package.json would win).
+const VERSION = findPackageVersion(__dirname);
 
 const rl = createInterface({ input: process.stdin });
 const DEBUG_ORDER = getRuntimeConfig().minimal.debugOrdering;

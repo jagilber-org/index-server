@@ -4,9 +4,12 @@ import draft7MetaSchema from 'ajv/dist/refs/json-schema-draft-07.json';
 import { getRuntimeConfig } from '../config/runtimeConfig';
 import { getZodEnhancedRegistry } from './toolRegistry.zod';
 import { ZodError, ZodTypeAny } from 'zod';
+import { FIELDS_NOT_OBJECT_MESSAGE } from './instructionFieldFilters';
 
 interface ValidatorEntry { validate: (data: unknown)=>boolean; errors: ErrorObject[] | null | undefined }
-const ajv = new Ajv({ allErrors: true, strict: false });
+// Stop at the first error. Collecting every error makes validation cost grow
+// with the size of a hostile request (CodeQL js/resource-exhaustion-from-deep-object-traversal).
+const ajv = new Ajv({ allErrors: false, strict: false });
 addFormats(ajv);
 try {
   if(!ajv.getSchema('https://json-schema.org/draft-07/schema')) ajv.addMetaSchema(draft7MetaSchema, 'https://json-schema.org/draft-07/schema');
@@ -14,6 +17,24 @@ try {
   // ignore meta-schema registration errors (non-fatal)
 }
 const cache = new Map<string, ValidatorEntry | null>();
+
+// Wrong-type refusals that replace the validator's generic text ("Expected
+// object, received string" / "must be object"), keyed by tool then instance
+// path. index_search's `fields` uses the sentence index_dispatch's search
+// handler returns, so both tools give the same fix (#733).
+const TYPE_ERROR_MESSAGES: Record<string, Record<string, string>> = {
+  index_search: { '/fields': FIELDS_NOT_OBJECT_MESSAGE },
+};
+
+function withTypeErrorMessages(method: string, errors: ErrorObject[]): ErrorObject[] {
+  const overrides = TYPE_ERROR_MESSAGES[method];
+  if (!overrides) return errors;
+  return errors.map(e => {
+    const message = overrides[e.instancePath];
+    // 'type' is Ajv's keyword; the Zod arm maps issue.code ('invalid_type') onto keyword.
+    return message && (e.keyword === 'type' || e.keyword === 'invalid_type') ? { ...e, message } : e;
+  });
+}
 
 // Validation mode feature flag is centrally defined via runtime config.
 // Modes: 'ajv' => force Ajv only, 'zod' (default) => prefer Zod with Ajv fallback, 'auto' reserved for future heuristics.
@@ -108,7 +129,7 @@ export function validateParams(method: string, params: unknown): { ok: true } | 
   if(hasZod){ validationCounters.zodFailure++; } else { validationCounters.ajvFailure++; }
   const cv = entry as CompositeValidator;
   const errors = cv.ajvFn?.errors || (entry.validate as unknown as { errors?: ErrorObject[] }).errors || [];
-  return { ok: false, errors };
+  return { ok: false, errors: withTypeErrorMessages(method, errors) };
 }
 
 /** Evict all cached validators, forcing re-compilation on the next call to {@link validateParams}. */

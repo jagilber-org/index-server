@@ -144,4 +144,28 @@ describe('crawl-logs.mjs', () => {
     expect(report.violations).toEqual([]);
     expect(report.uniqueWarnSignatures).toBe(0);
   });
+
+  it('8) scopes audit timestamp/message records to the current run', () => {
+    writeLog('audit.log', [
+      ...Array.from({ length: 30 }, () => ({ timestamp: '2026-05-01T00:00:00Z', level: 'WARN', message: 'historical audit warning' })),
+      { timestamp: '2026-05-02T00:00:00Z', level: 'WARN', message: 'current audit warning' },
+    ]);
+    const result = run(['--dir', tmpDir, '--json', '--strict', '--max-repeat', '5', '--since', '2026-05-02T00:00:00Z']);
+    expect(result.status).toBe(0);
+    const report = JSON.parse(result.stdout);
+    expect(report.uniqueWarnSignatures).toBe(1);
+    expect(report.topWarns[0].signature).toBe('current audit warning');
+    expect(report.topWarns[0].count).toBe(1);
+  });
+
+  it('9) still rejects repeated current audit warnings', () => {
+    writeLog('audit.log', Array.from({ length: 15 }, () => ({
+      timestamp: Date.parse('2026-05-02T00:00:00Z'), level: 'WARN', message: 'current repeated audit warning',
+    })));
+    const result = run(['--dir', tmpDir, '--json', '--strict', '--max-repeat', '5', '--since', '2026-05-02T00:00:00Z']);
+    expect(result.status).toBe(1);
+    const report = JSON.parse(result.stdout);
+    expect(report.topWarns[0].signature).toBe('current repeated audit warning');
+    expect(report.violations.find((violation: { rule: string }) => violation.rule === 'max-repeat').offenders[0].count).toBe(15);
+  });
 });

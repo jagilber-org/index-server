@@ -47,7 +47,6 @@ interface ActivationGuide {
     fix: string;
   }[];
   relatedResources: {
-    instruction: string;
     documentation: string;
   };
 }
@@ -172,8 +171,9 @@ registerHandler('meta_activation_guide', (): ActivationGuide => {
       }
     ],
     relatedResources: {
-      instruction: 'mcp-tool-activation-critical-p0 (P0 instruction in Index Server index)',
-      documentation: 'See INDEX_SERVER_TOOL_ACTIVATION_IMPROVEMENT_PLAN.md in repository for detailed analysis'
+      // #867: these named a plan document and an instruction id that exist in
+      // neither the repository nor any shipped catalog.
+      documentation: 'docs/tools.md (section "Tier Visibility": which tools are listed by default and how to list the rest) and docs/mcp_configuration.md (section "How to Invoke Tools") in the index-server repository'
     }
   };
 });

@@ -13,6 +13,7 @@ import v8 from 'v8';
 import { getFileMetricsStorage, FileMetricsStorage } from './FileMetricsStorage.js';
 import { BufferRing, OverflowStrategy, BufferRingStats } from '../../utils/BufferRing.js';
 import { getRuntimeConfig } from '../../config/runtimeConfig';
+import { findPackageVersion } from '../../utils/version';
 import { logInfo, logError, logWarn } from '../../services/logger.js';
 
 /** Persistence operation taxonomy for metrics buffer writes. */
@@ -769,23 +770,10 @@ export class MetricsCollector {
     }
   }
 
+  // Install-relative, never cwd: a stdio launch inherits the client's cwd, whose
+  // package.json would otherwise be shown as this server's version.
   private getVersion(): string {
-    try {
-      const candidates = [
-        path.join(process.cwd(), 'package.json'),
-        path.join(__dirname, '..', '..', '..', 'package.json')
-      ];
-
-      for (const candidate of candidates) {
-        if (fs.existsSync(candidate)) {
-          const pkg = JSON.parse(fs.readFileSync(candidate, 'utf8'));
-          if (pkg?.version) return pkg.version;
-        }
-      }
-    } catch {
-      // Ignore errors
-    }
-    return '0.0.0';
+    return findPackageVersion(__dirname);
   }
 
   // ====== Phase 3: Real-time Chart Data Methods ======

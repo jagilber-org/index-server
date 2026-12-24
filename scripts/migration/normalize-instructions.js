@@ -18,6 +18,30 @@ const DIRS = ['instructions','devinstructions']
   .filter(d => fs.existsSync(d));
 
 function sha256(s){return crypto.createHash('sha256').update(s,'utf8').digest('hex');}
+
+// ── Canonical body hashing ────────────────────────────────────────────────
+// MUST MIRROR src/services/canonical.ts. This script is plain CJS and cannot
+// import the TypeScript module, so the rules are duplicated here and pinned by
+// src/tests/unit/normalizeScriptCanonicalParity.spec.ts -- if the two ever
+// diverge, that test fails.
+//
+// #642/#643: this script previously wrote a RAW, untrimmed sha256 of the body.
+// Since index_add and integrity_verify both use the canonical hash, running it
+// would mark the entire catalog as drifted -- it would have silently undone the
+// canonicalization fix. Prefer the `index_normalize` tool, which does strictly
+// more (covers both dirs, the in-memory store, and supports dryRun).
+function canonicalizeBody(body){
+  if (typeof body !== 'string') body = String(body || '');
+  const text = body.replace(/\r\n?|\u2028|\u2029/g, '\n');
+  const lines = text.split('\n').map(l => l.replace(/[ \t]+$/, ''));
+  while (lines.length && lines[0].trim() === '') lines.shift();
+  while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
+  return lines.join('\n');
+}
+
+function hashBody(body){ return sha256(canonicalizeBody(body)); }
+
+module.exports = { canonicalizeBody, hashBody };
 function isSemver(v){return /^\d+\.\d+\.\d+$/.test(v);}
 function normTier(t){
   if (!t) return t;
@@ -25,6 +49,9 @@ function normTier(t){
   return ['P1','P2','P3','P4'].includes(u) ? u : t;
 }
 
+// Guarded behind require.main so the hashing helpers above can be imported by
+// the parity test WITHOUT this rewriting every file under instructions/.
+function main(){
 let changed = 0, scanned = 0, fixedHash = 0, fixedVersion = 0, fixedTier = 0, addedTimestamps = 0;
 
 for (const dir of DIRS) {
@@ -37,7 +64,7 @@ for (const dir of DIRS) {
     try { data = JSON.parse(raw); } catch { continue; }
     let modified = false;
     if (typeof data.body === 'string') {
-      const h = sha256(data.body);
+      const h = hashBody(data.body);
       if (data.sourceHash !== h) { data.sourceHash = h; modified = true; fixedHash++; }
     }
     if (!isSemver(data.version)) { data.version = '1.0.0'; modified = true; fixedVersion++; }
@@ -55,3 +82,6 @@ for (const dir of DIRS) {
 
 const summary = { scanned, changed, fixedHash, fixedVersion, fixedTier, addedTimestamps };
 console.log(JSON.stringify({ level:'info', event:'normalize-summary', ...summary }, null, 2));
+}
+
+if (require.main === module) main();

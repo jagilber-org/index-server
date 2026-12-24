@@ -1,5 +1,5 @@
 /**
- * Issue #578: network-privacy.md must agree with applyProfileDefaults.
+ * Issue #578: network_privacy.md must agree with applyProfileDefaults.
  *
  * Verifies that the documented default values for network-relevant variables
  * match what the code actually sets via applyProfileDefaults(). Prevents
@@ -30,7 +30,7 @@ function getProfileDefaults(profile: string): Record<string, string | undefined>
   return result;
 }
 
-describe('issue #578: network-privacy.md agrees with applyProfileDefaults', () => {
+describe('issue #578: network_privacy.md agrees with applyProfileDefaults', () => {
   const savedEnv: Record<string, string | undefined> = {};
 
   beforeEach(() => {
@@ -62,16 +62,16 @@ describe('issue #578: network-privacy.md agrees with applyProfileDefaults', () =
     expect(defaults.INDEX_SERVER_SEMANTIC_LOCAL_ONLY).toBe('0');
   });
 
-  it('network-privacy.md documents dashboard default as 1 (on)', () => {
-    const docPath = path.resolve(__dirname, '../../../docs/network-privacy.md');
+  it('network_privacy.md documents dashboard default as 1 (on)', () => {
+    const docPath = path.resolve(__dirname, '../../../docs/network_privacy.md');
     const doc = fs.readFileSync(docPath, 'utf-8');
     const match = doc.match(/\|\s*`INDEX_SERVER_DASHBOARD`\s*\|\s*`(\d)`/);
-    expect(match, 'dashboard default row must exist in network-privacy.md').toBeTruthy();
+    expect(match, 'dashboard default row must exist in network_privacy.md').toBeTruthy();
     expect(match![1]).toBe('1');
   });
 
-  it('network-privacy.md per-profile table matches code for default profile', () => {
-    const doc = readDoc('docs/network-privacy.md');
+  it('network_privacy.md per-profile table matches code for default profile', () => {
+    const doc = readDoc('docs/network_privacy.md');
 
     // Anchor to the per-profile section. The previous version of this case
     // matched /`INDEX_SERVER_DASHBOARD`\s*\|\s*`1`/ against the WHOLE file,
@@ -90,7 +90,7 @@ describe('issue #578: network-privacy.md agrees with applyProfileDefaults', () =
 
   // ── The claims #578 was actually filed against ──────────────────────────
   //
-  // PR #602 rewrote docs/network-privacy.md, but the same assertions lived in
+  // PR #602 rewrote docs/network_privacy.md, but the same assertions lived in
   // PRIVACY.md and THIRD-PARTY-LICENSES.md, which it did not touch. PRIVACY.md
   // is the file README.md points readers to for exactly this question, and
   // README.md ships in the npm tarball while PRIVACY.md and docs/ do not — so
@@ -102,7 +102,7 @@ describe('issue #578: network-privacy.md agrees with applyProfileDefaults', () =
   // or that a default install opens no listener.
 
   it('no document claims all three outbound paths are disabled by default', () => {
-    for (const rel of ['PRIVACY.md', 'docs/network-privacy.md']) {
+    for (const rel of ['PRIVACY.md', 'docs/network_privacy.md']) {
       expect(
         readDoc(rel),
         `${rel} still claims all three outbound paths are off by default; the dashboard is on for every profile`,
@@ -119,10 +119,10 @@ describe('issue #578: network-privacy.md agrees with applyProfileDefaults', () =
   });
 
   it('PRIVACY.md does not state INDEX_SERVER_DASHBOARD=0 as the default', () => {
-    // Directly contradicts docs/network-privacy.md, which documents `1`.
+    // Directly contradicts docs/network_privacy.md, which documents `1`.
     expect(
       readDoc('PRIVACY.md'),
-      'PRIVACY.md and network-privacy.md must not state opposite defaults for the same variable',
+      'PRIVACY.md and network_privacy.md must not state opposite defaults for the same variable',
     ).not.toMatch(/`INDEX_SERVER_DASHBOARD=0`\s*\(default\)/);
   });
 
@@ -139,7 +139,7 @@ describe('issue #578: network-privacy.md agrees with applyProfileDefaults', () =
     // per the old text, concludes something is wrong. The recipe must describe
     // what correct behaviour looks like.
     expect(
-      readDoc('docs/network-privacy.md'),
+      readDoc('docs/network_privacy.md'),
       'the verification recipe still says an empty listener list is expected',
     ).not.toMatch(/Expected output: empty \(no listening ports/);
   });

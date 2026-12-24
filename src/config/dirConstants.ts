@@ -17,6 +17,14 @@ export const DIR = {
   DATA_STATE: path.join('data', 'state'),
   DATA_EMBEDDINGS: path.join('data', 'embeddings.json'),
   DATA_SQLITE: path.join('data', 'index.db'),
+  DATA_EMBEDDINGS_DB: path.join('data', 'embeddings.db'),
+  /**
+   * Per-catalog databases for the default backend (1.50.0): the state-root
+   * catalog uses `catalogs/default/index.db`, any other catalog
+   * `catalogs/<hash of its path>/index.db`. `data/index.db` stays the shared
+   * database an explicit INDEX_SERVER_STORAGE_BACKEND=sqlite used before 1.50.
+   */
+  DATA_CATALOGS: path.join('data', 'catalogs'),
   /**
    * Messaging store under STATE_ROOT (#577). Restored after a silent auto-merge
    * loss: this line sat exactly where the branch below inserted `MESSAGING`, so

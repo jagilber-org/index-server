@@ -70,8 +70,8 @@ describe('AdminPanel backup error audit logging (issue #121)', () => {
     expect(matching.length).toBeGreaterThan(0);
   });
 
-  it('restoreBackup: records audit entry when restore fails (missing backup)', () => {
-    const result = panel.restoreBackup('backup_audit-does-not-exist-xyz');
+  it('restoreBackup: records audit entry when restore fails (missing backup)', async () => {
+    const result = await panel.restoreBackup('backup_audit-does-not-exist-xyz');
     expect(result.success).toBe(false);
     const entries = readAuditActions();
     const found = entries.find(e =>

@@ -12,9 +12,14 @@ import { createEmbeddingStore } from '../../../services/storage/factory.js';
 import { SqliteEmbeddingStore } from '../../../services/storage/sqliteEmbeddingStore.js';
 import { JsonEmbeddingStore } from '../../../services/storage/jsonEmbeddingStore.js';
 import { hasSqliteVec } from './sqliteVecAvailable.js';
+import { reloadRuntimeConfig } from '../../../config/runtimeConfig.js';
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { for (const fn of cleanups.splice(0).reverse()) { try { fn(); } catch { /* */ } } });
+afterEach(() => {
+  for (const fn of cleanups.splice(0).reverse()) { try { fn(); } catch { /* */ } }
+  vi.unstubAllEnvs();
+  reloadRuntimeConfig();
+});
 
 function makeTmpDir(): string {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'emb-integ-'));
@@ -30,17 +35,18 @@ describe.skipIf(!hasSqliteVec)('createEmbeddingStore integration', () => { // SK
     vi.stubEnv('INDEX_SERVER_STORAGE_BACKEND', 'sqlite');
     vi.stubEnv('INDEX_SERVER_SQLITE_PATH', dbPath);
     vi.stubEnv('INDEX_SERVER_SQLITE_VEC_ENABLED', '1');
+    // The config is memoized: without a reload the stubs never reach the
+    // factory, which still sees sqliteVecEnabled=false and returns JSON (#853).
+    reloadRuntimeConfig();
 
     const store = createEmbeddingStore('sqlite', dbPath);
     cleanups.push(() => store.close());
 
-    // Should be a SqliteEmbeddingStore (or fallback to JSON if sqlite-vec unavailable)
-    expect(store).toBeDefined();
-    expect(typeof store.load).toBe('function');
-    expect(typeof store.save).toBe('function');
-    expect(typeof store.search).toBe('function');
-
-    vi.unstubAllEnvs();
+    // sqlite-vec is available (describe.skipIf), so this is the sqlite store,
+    // never the JSON fallback (#853: the factory's lazy require used to fall
+    // back under vitest, and this row checked only for load/save/search).
+    expect(store).toBeInstanceOf(SqliteEmbeddingStore);
+    expect(fs.existsSync(dbPath), 'the store opened the .db it was given').toBe(true);
   });
 
   it('creates JsonEmbeddingStore for json backend', () => {
@@ -89,13 +95,12 @@ describe.skipIf(!hasSqliteVec)('createEmbeddingStore integration', () => { // SK
 
     vi.stubEnv('INDEX_SERVER_STORAGE_BACKEND', 'sqlite');
     vi.stubEnv('INDEX_SERVER_SQLITE_VEC_ENABLED', '0');
+    reloadRuntimeConfig();
 
     const store = createEmbeddingStore('sqlite', jsonPath);
     cleanups.push(() => store.close());
 
     // When vec is disabled, should fall back to JSON
     expect(store).toBeInstanceOf(JsonEmbeddingStore);
-
-    vi.unstubAllEnvs();
   });
 });

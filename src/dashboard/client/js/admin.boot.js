@@ -180,12 +180,14 @@
         if(target === window.currentSection) btn.classList.add('active'); else btn.classList.remove('active');
       });
     };
-    // Periodically refresh nav active state in case other code changes currentSection
-    setInterval(updateNavActive, 600);
+    // Periodically refresh nav active state in case other code changes currentSection.
+    // Kept on window, like __adminRefresh, so a second boot replaces it and it can be stopped.
+    if(window.__adminNavActive) clearInterval(window.__adminNavActive);
+    window.__adminNavActive = setInterval(updateNavActive, 600);
 
     // Log tail toggle
-    const tailBtn = document.getElementById('log-tail-btn');
-    if(tailBtn) tailBtn.addEventListener('click', () => { if(typeof window.toggleLogTail === 'function') window.toggleLogTail(); });
+    // #log-tail-btn is wired by its data-onclick (converted above). A second
+    // listener here toggled the tail twice per click: on, then straight off (#867).
 
     // Log reload (if input for lines exists)
     const linesInput = document.getElementById('log-lines');
@@ -225,7 +227,11 @@
       });
       Object.defineProperty(sysOps,'__sysOpsWired',{value:true});
     }
-    // Convert existing inline handlers to event listeners and observe future additions
+    // admin.html declares its handlers as data-on* (a real on* attribute is refused by the
+    // CSP and logged as a violation on every load). Only the markup the server sent is
+    // trusted: data-on* added later, e.g. inside rendered catalog content, is never run.
+    convertInlineHandlers(document, true);
+    // Legacy on* attributes are still taken over, now and in content added later.
     convertInlineHandlers(document);
     const mo = new MutationObserver((records) => {
       for(const r of records){
@@ -238,78 +244,79 @@
     mo.observe(document.documentElement || document.body, { childList: true, subtree: true });
   }
 
-  // Replace inline attributes (onclick, oninput, onsubmit) with proper event listeners.
-  // Security: Uses a named function dispatch map instead of new Function() (Issue #34 fix).
-  // Inline handlers must reference registered function names (e.g., onclick="handleSave(event)")
-  function safeExecInlineCode(el, code, event) {
-    // Extract function name and arguments from inline handler
-    // e.g., "editInstruction('000-bootstrapper')" or "handleSave(event)"
-    const match = code.match(/^([a-zA-Z_$][\w$.]*)\s*\(([^)]*)\)/);
-    if (match) {
-      const fnPath = match[1];
-      const argsStr = match[2].trim();
-      const parts = fnPath.split('.');
-      let fn = window;
-      for (const p of parts) {
-        if (fn == null) return;
-        fn = fn[p];
-      }
-      if (typeof fn === 'function') {
-        try {
-          // Parse inline arguments: resolve string literals, numbers, 'event', booleans, null
-          const args = argsStr ? argsStr.split(',').map(a => {
-            a = a.trim();
-            if (a === 'event' || a === 'e') return event;
-            if (a === 'this') return el;
-            if (a === 'true') return true;
-            if (a === 'false') return false;
-            if (a === 'null') return null;
-            if (a === 'undefined') return undefined;
-            // String literal (single or double quoted)
-            const strMatch = a.match(/^(['"])(.*)\1$/);
-            if (strMatch) return strMatch[2];
-            // Number
-            if (!isNaN(Number(a)) && a !== '') return Number(a);
-            // Fallback: treat as window property reference
-            return window[a];
-          }) : [];
-          fn.apply(el, args);
-        } catch (e) { console.error('inline handler failed:', e); }
-        return;
+  // Replace inline attributes (onclick, oninput, onchange, onsubmit) with event listeners.
+  // The dashboard CSP is nonce-based, so the browser never runs an on* attribute itself.
+  // Security: no eval / new Function (Issue #34). An attribute must be exactly one call
+  // of a global function, optionally guarded, with literal arguments only:
+  //   fn('a', 2, true, null, event, this)      window.fn && window.fn('a')
+  // Anything else (expressions, several statements, member calls such as
+  // event.stopPropagation()) is refused with a warning instead of being run with
+  // undefined arguments (D-S2). Wire such controls with addEventListener instead.
+  var CALL_RE = /^\s*(?:(?:window\.)?([A-Za-z_$][\w$]*)\s*&&\s*)?(?:window\.)?([A-Za-z_$][\w$]*)\s*\(([^()]*)\)\s*;?\s*$/;
+  var ARG_RE = /\s*(?:'([^'\\]*)'|"([^"\\]*)"|(-?\d+(?:\.\d+)?)|(event|e|this|true|false|null))\s*(,|$)/y;
+
+  function parseInlineHandler(code){
+    if (typeof code !== 'string') return null;
+    var m = code.match(CALL_RE);
+    if (!m) return null;
+    var guard = m[1], name = m[2], argsStr = m[3];
+    if (guard && guard !== name) return null;
+    if (name === 'event' || name === 'this' || name === 'e') return null;
+    var args = [];
+    if (argsStr.trim()) {
+      ARG_RE.lastIndex = 0;
+      while (ARG_RE.lastIndex < argsStr.length) {
+        var at = ARG_RE.lastIndex;
+        var a = ARG_RE.exec(argsStr);
+        if (!a || a.index !== at || a[0] === '') return null;
+        if (a[1] !== undefined) args.push({ kind: 'literal', value: a[1] });
+        else if (a[2] !== undefined) args.push({ kind: 'literal', value: a[2] });
+        else if (a[3] !== undefined) args.push({ kind: 'literal', value: Number(a[3]) });
+        else if (a[4] === 'event' || a[4] === 'e') args.push({ kind: 'event' });
+        else if (a[4] === 'this') args.push({ kind: 'element' });
+        else args.push({ kind: 'literal', value: a[4] === 'true' ? true : (a[4] === 'false' ? false : null) });
+        if (a[5] === '') break;
       }
     }
-    // Handle guard pattern: "window.fn && window.fn('arg')" or "fn && fn('arg')"
-    const guardMatch = code.match(/^[\w$.]+\s*&&\s*([a-zA-Z_$][\w$.]*)\s*\(([^)]*)\)/);
-    if (guardMatch) {
-      const fnPath2 = guardMatch[1];
-      const argsStr2 = guardMatch[2].trim();
-      const parts2 = fnPath2.split('.');
-      let fn2 = window;
-      for (const p of parts2) { if (fn2 == null) return; fn2 = fn2[p]; }
-      if (typeof fn2 === 'function') {
-        try {
-          const args2 = argsStr2 ? argsStr2.split(',').map(a => {
-            a = a.trim();
-            if (a === 'event' || a === 'e') return event;
-            if (a === 'this') return el;
-            const sm = a.match(/^(['"])(.*)\1$/);
-            if (sm) return sm[2];
-            if (!isNaN(Number(a)) && a !== '') return Number(a);
-            return window[a];
-          }) : [];
-          fn2.apply(el, args2);
-        } catch (e) { console.error('inline handler failed:', e); }
-        return;
-      }
-    }
-    // Fallback: simple known patterns
-    if (/^return\s+false\s*;?\s*$/.test(code)) { event.preventDefault(); return; }
-    if (/^(this\.(value|checked|disabled)\s*=)/.test(code)) return; // DOM assignment — skip
-    console.warn('[admin.boot] Unrecognized inline handler, skipped for security:', code.substring(0, 60));
+    return { name: name, args: args };
   }
 
-  function convertInlineHandlers(root){
+  function safeExecInlineCode(el, code, event) {
+    if (/^\s*return\s+false\s*;?\s*$/.test(code)) { event.preventDefault(); return; }
+    var parsed = parseInlineHandler(code);
+    if (!parsed) {
+      console.warn('[admin.boot] Unrecognized inline handler, skipped for security:', String(code).substring(0, 60));
+      return;
+    }
+    var fn = window[parsed.name];
+    if (typeof fn !== 'function') {
+      console.warn('[admin.boot] Inline handler target is not loaded:', parsed.name);
+      return;
+    }
+    var args = parsed.args.map(function(a){
+      if (a.kind === 'event') return event;
+      if (a.kind === 'element') return el;
+      return a.value;
+    });
+    try { fn.apply(el, args); } catch (e) { console.error('inline handler failed:', e); }
+  }
+
+  window.adminInlineHandlers = { parse: parseInlineHandler };
+
+  function convertTrustedDataHandlers(root){
+    ['click', 'change', 'input', 'submit'].forEach(function(type){
+      root.querySelectorAll('[data-on' + type + ']').forEach(function(el){
+        var code = el.getAttribute('data-on' + type);
+        el.removeAttribute('data-on' + type);
+        if (!code) return;
+        el.addEventListener(type, function(event){ safeExecInlineCode(this, code, event); });
+      });
+    });
+  }
+
+  function convertInlineHandlers(root, trustedDataAttrs){
     if(!root || !(root.querySelectorAll)) return;
+    if(trustedDataAttrs){ convertTrustedDataHandlers(root); return; }
     // onclick
     root.querySelectorAll('[onclick]').forEach(el => {
       try {

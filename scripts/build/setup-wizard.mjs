@@ -1,38 +1,85 @@
 #!/usr/bin/env node
 /**
- * setup-wizard.mjs — Interactive configuration wizard for Index Server.
+ * setup-wizard.mjs — configuration wizard for Index Server.
  *
- * Asks 9 flat questions and generates:
- *   - .env file with all active settings
- *   - .vscode/mcp.json (and optionally Copilot CLI / Claude) configs
+ * Writes index-server's entry into the MCP client files you choose:
+ *   copilot         GitHub Copilot: Copilot CLI and Copilot in VS Code read the same files
+ *                     user       $COPILOT_HOME/mcp-config.json (default ~/.copilot/mcp-config.json)
+ *                     workspace  <workspace>/.mcp.json
+ *   claude-code     user ~/.claude.json ($CLAUDE_CONFIG_DIR), workspace <workspace>/.mcp.json
+ *   claude-desktop  claude_desktop_config.json (user only)
+ *   codex           user $CODEX_HOME/config.toml, workspace <workspace>/.codex/config.toml
+ * and a .env file in the data root.
  *
- * Internal profile (used for ancillary catalog defaults only):
- *   sqlite                  → experimental
- *   json + semantic         → enhanced
- *   json + no semantic      → default
+ * The VS Code Local harness files (.vscode/mcp.json, the profile mcp.json) are
+ * no longer written: VS Code removes the Local harness in February 2027. An
+ * existing entry there is detected and can be moved with --migrate-legacy.
+ *
+ * Plan first (#869): the wizard shows every file and change, and writes only
+ * after an explicit apply: the Apply choice plus a confirmation in a terminal,
+ * or --write without one. Cancel, Ctrl+C or end of input write nothing.
  *
  * Usage:
  *   npx @jagilber-org/index-server --setup
- *   npm run setup
  *   node scripts/build/setup-wizard.mjs
- *   node scripts/build/setup-wizard.mjs --non-interactive --storage sqlite --root C:/.tools/index-server
+ *   node scripts/build/setup-wizard.mjs --non-interactive --target copilot --root <data-dir>          (plan)
+ *   node scripts/build/setup-wizard.mjs --non-interactive --target copilot --root <data-dir> --write  (apply)
  */
 import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
-import { select, input, confirm, checkbox } from '@inquirer/prompts';
+import * as inquirer from '@inquirer/prompts';
 import { defaultUserRoot } from './setup-wizard-paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
 const require = createRequire(import.meta.url);
 const mcpConfig = require(path.join(ROOT, 'dist', 'services', 'mcpConfig'));
+const setupPlan = require(path.join(ROOT, 'dist', 'services', 'mcpConfig', 'setupPlan'));
+const legacyMigration = require(path.join(ROOT, 'dist', 'services', 'mcpConfig', 'legacyMigration'));
+const existingInstall = require(path.join(ROOT, 'dist', 'services', 'mcpConfig', 'existingInstall'));
+const setupInteractive = require(path.join(ROOT, 'dist', 'services', 'mcpConfig', 'setupInteractive'));
+const dataRoot = require(path.join(ROOT, 'dist', 'services', 'mcpConfig', 'dataRoot'));
+const wizardLock = require(path.join(ROOT, 'dist', 'services', 'mcpConfig', 'wizardLock'));
+const storageChoice = require(path.join(ROOT, 'dist', 'config', 'storageBackendChoice'));
 function writeTextFile(filePath, content) {
   fs['write' + 'FileSync'](filePath, content, 'utf8');
 }
 const IS_WINDOWS = process.platform === 'win32';
+
+const NOTHING_WRITTEN = 'Nothing was written.';
+const NO_TERMINAL_MESSAGE = [
+  'No terminal: the interactive setup needs one, so nothing was written.',
+  'For automation, plan with:   index-server --setup --non-interactive --target copilot --root <data-dir>',
+  'and apply with:              index-server --setup --non-interactive --target copilot --root <data-dir> --write',
+  'See --setup --help for every option.',
+].join('\n');
+
+/** Ctrl+C, end of input, or an aborted prompt: inquirer's own error names. */
+function isPromptExit(err) {
+  return ['ExitPromptError', 'AbortPromptError', 'CancelPromptError'].includes(err?.name);
+}
+
+/** The workspace folder for .mcp.json and .vscode/mcp.json: --workspace, else INDEX_SERVER_MCP_CONFIG_ROOT, else cwd. */
+function workspaceRoot(config) {
+  return path.resolve(config.workspace || process.env.INDEX_SERVER_MCP_CONFIG_ROOT || process.cwd());
+}
+
+/**
+ * Storage for this run: an explicit choice wins; an existing install keeps its
+ * backend; a new install gets the server's default for a new catalog,
+ * NEW_CATALOG_BACKEND in src/config/storageBackendChoice.ts (#872). Read from
+ * the module at call time, so that one constant decides the server and both
+ * wizards.
+ */
+function resolveStorage(config) {
+  if (config.storageBackend) return { backend: config.storageBackend, reason: 'chosen' };
+  const found = existingInstall.detectExistingStorage({ dataRoot: config.root, root: workspaceRoot(config), name: config.serverName });
+  if (found) return { backend: found.backend, reason: `existing install (${found.source})` };
+  return { backend: storageChoice.NEW_CATALOG_BACKEND, reason: 'default for a new install' };
+}
 
 function parsePositiveTimeout(value, fallback) {
   const parsed = Number(value);
@@ -80,6 +127,24 @@ function findNpmCli() {
   return null;
 }
 
+/**
+ * Env for the deploy's nested `npm install`. onnxruntime-node's postinstall
+ * downloads ~215 MiB of CUDA binaries on Linux unless told to skip; nobody
+ * needs them unless they chose the CUDA device. A value the user set wins.
+ */
+export function deployInstallEnv(env = process.env) {
+  if (env.ONNXRUNTIME_NODE_INSTALL_CUDA !== undefined) return { ...env };
+  if (String(env.INDEX_SERVER_SEMANTIC_DEVICE ?? '').toLowerCase() === 'cuda') return { ...env };
+  return { ...env, ONNXRUNTIME_NODE_INSTALL_CUDA: 'skip' };
+}
+
+/** The manual install command printed when the deploy fails: same CUDA setting as the deploy. */
+export function deployInstallCommand(env, spec, platform = process.platform) {
+  const skip = deployInstallEnv(env).ONNXRUNTIME_NODE_INSTALL_CUDA === 'skip' && env.ONNXRUNTIME_NODE_INSTALL_CUDA === undefined;
+  if (!skip) return `npm install ${spec}`;
+  return platform === 'win32' ? `set ONNXRUNTIME_NODE_INSTALL_CUDA=skip&& npm install ${spec}` : `ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install ${spec}`;
+}
+
 /** Run an npm command. Uses npm CLI script if found, otherwise shells out to `npm` on PATH. */
 function runNpm(args, opts = {}) {
   const npmCli = findNpmCli();
@@ -111,9 +176,8 @@ function resolvePaths(root) {
 // --------------------------------------------------------------------------
 // Non-interactive mode
 // --------------------------------------------------------------------------
-function parseNonInteractiveArgs() {
-  const args = process.argv.slice(2);
-  if (!args.includes('--non-interactive')) return null;
+export function parseNonInteractiveArgs(argv = process.argv.slice(2)) {
+  const args = argv;
   let explicitProfile = false;
 
   const config = {
@@ -122,25 +186,41 @@ function parseNonInteractiveArgs() {
     // / CI flows that pass no --root don't trigger deployRuntime. Callers who
     // want a user-profile install pass --root explicitly. Interactive flow
     // defaults to defaultUserRoot() instead.
-    root: ROOT,
+    root: undefined,         // --root; else the existing install's, else ROOT (see resolveRoot)
     port: 8787,
     host: '127.0.0.1',
     tls: false,
     mutation: true,
-    logLevel: 'info',
+    logLevel: undefined,     // 'info' unless --log-level or a legacy --profile experimental
     generateCerts: false,
     serverName: 'index-server',
-    targets: ['vscode'],     // 'vscode', 'copilot-cli', 'claude'
-    scope: 'global',         // 'global' or 'repo'
-    write: false,            // write to real config files
-    preview: true,           // show preview before writing
+    targets: ['copilot'],
+    scope: 'user',           // 'user' or 'workspace'
+    workspace: undefined,    // folder for workspace files
+    write: false,            // apply; without it the run only prints the plan
+    preview: true,           // print the generated entries
     deploy: true,            // deploy runtime to root when needed
     verify: false,           // post-setup health-check probe (--verify)
-    storageBackend: undefined, // 'json' | 'sqlite' — explicit override
+    storageBackend: undefined, // 'json' | 'sqlite'; default: existing install's, else NEW_CATALOG_BACKEND
     semanticEnabled: undefined, // boolean — explicit override
     backupsDir: undefined,   // string — explicit override
+    migrateLegacy: false,    // move a VS Code Local entry to the native Copilot file
+    removeLegacy: false,     // remove the VS Code Local entry (with --write)
+    replace: false,          // --migrate-legacy: replace a different native entry
+    allowWorkspaceSecrets: false, // write a literal secret into a workspace file anyway (#872)
   };
 
+  // Settings this run sets on purpose (review B2): only these may change an
+  // existing entry's values; everything else the user set is kept.
+  const explicit = new Set();
+  const mark = (...names) => { for (const n of names) explicit.add(n); };
+  for (let i = 0; i < args.length; i++) {
+    if (['--root', '--port', '--host', '--log-level', '--storage', '--backup-dir', '--profile'].includes(args[i]) && args[i + 1]) mark(args[i].slice(2));
+    else if (args[i] === '--tls' || args[i] === '--generate-certs') mark('tls');
+    else if (args[i] === '--semantic' || args[i] === '--no-semantic') mark('semantic');
+    else if (args[i] === '--mutation') mark('mutation');
+  }
+  config.explicit = [...explicit];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--profile' && args[i + 1]) {
       config.profile = args[++i];
@@ -154,189 +234,79 @@ function parseNonInteractiveArgs() {
     else if (args[i] === '--log-level' && args[i + 1]) config.logLevel = args[++i];
     else if (args[i] === '--generate-certs') config.generateCerts = true;
     else if (args[i] === '--server-name' && args[i + 1]) config.serverName = args[++i];
-    else if (args[i] === '--target' && args[i + 1]) config.targets = args[++i].split(',').map(t => t.trim());
-    else if (args[i] === '--scope' && args[i + 1]) config.scope = args[++i];
-    else if (args[i] === '--write') config.write = true;
+    else if (args[i] === '--target' && args[i + 1]) config.targets = setupPlan.normalizeWizardTargets(args[++i].split(','));
+    else if (args[i] === '--scope' && args[i + 1]) config.scope = setupPlan.normalizeScope(args[++i]);
+    else if (args[i] === '--workspace' && args[i + 1]) config.workspace = path.resolve(args[++i]);
+    else if (args[i] === '--write' || args[i] === '--apply') config.write = true;
     else if (args[i] === '--no-preview') config.preview = false;
     else if (args[i] === '--no-deploy') config.deploy = false;
     else if (args[i] === '--verify') config.verify = true;
     else if (args[i] === '--no-verify') config.verify = false;
-    else if (args[i] === '--storage' && args[i + 1]) config.storageBackend = args[++i];
+    else if (args[i] === '--storage' && args[i + 1]) {
+      const backend = args[++i].toLowerCase();
+      if (backend !== 'json' && backend !== 'sqlite') throw new setupPlan.SetupUsageError(`Unknown --storage "${backend}". Valid: sqlite, json.`);
+      config.storageBackend = backend;
+    }
     else if (args[i] === '--semantic') config.semanticEnabled = true;
     else if (args[i] === '--no-semantic') config.semanticEnabled = false;
     else if (args[i] === '--backup-dir' && args[i + 1]) config.backupsDir = args[++i];
+    else if (args[i] === '--migrate-legacy') config.migrateLegacy = true;
+    else if (args[i] === '--remove-legacy') config.removeLegacy = true;
+    else if (args[i] === '--replace') config.replace = true;
+    else if (args[i] === '--allow-workspace-secrets') config.allowWorkspaceSecrets = true;
   }
 
   if (!explicitProfile) {
-    if (config.storageBackend === 'sqlite') config.profile = 'experimental';
-    else if (config.semanticEnabled === true) config.profile = 'enhanced';
-    else config.profile = 'default';
-  }
-
-  // Legacy profile overrides. Flat --storage/--semantic choices derive the same
-  // internal profile names without changing the user's explicit HTTP/TLS choice.
-  if (explicitProfile && (config.profile === 'enhanced' || config.profile === 'experimental')) {
+    config.profile = setupPlan.deriveProfile({ semanticEnabled: config.semanticEnabled });
+  } else if (config.profile === 'enhanced' || config.profile === 'experimental') {
+    // Legacy --profile flags keep their old meaning: TLS with generated certs,
+    // and for experimental SQLite with debug logging. Prefer explicit flags.
     config.tls = true;
     config.mutation = true;
     config.generateCerts = true;
+    if (config.profile === 'experimental') {
+      config.storageBackend ??= 'sqlite';
+      config.logLevel ??= 'debug';
+    }
   }
-  if (config.profile === 'experimental') {
-    config.logLevel = 'debug';
-  }
-  // When certs are generated, TLS must be active so mcp.json env wires cert paths.
+  config.logLevel ??= 'info';
+  // When certs are generated, TLS must be active so the env wires cert paths.
   if (config.generateCerts) config.tls = true;
 
   return config;
 }
 
 // --------------------------------------------------------------------------
-// Interactive wizard — flat question flow (no profile selection)
-//
-// Asks 9 direct questions and derives an internal `profile` from the answers
-// to drive ancillary catalog defaults (file logging, metrics file storage,
-// features=usage). Explicit user choices (storage, semantic, TLS, port, host,
-// backupsDir) take precedence over profile-derived defaults.
+// Interactive wizard: src/services/mcpConfig/setupInteractive.ts (prompts are
+// injected there, so the menus, Back, Cancel and end of input are unit-tested).
 // --------------------------------------------------------------------------
-async function runInteractiveWizard() {
-  console.log('\n╔════════════════════════════════════════════════════════════════╗');
-  console.log('║             Index Server — Configuration Wizard               ║');
-  console.log('║      MCP instruction indexing for AI governance               ║');
-  console.log('╚════════════════════════════════════════════════════════════════╝\n');
-
-  // Q1: Storage backend
-  const storageBackend = await select({
-    message: 'Storage backend',
-    choices: [
-      { name: 'json — file-per-instruction (default, stable)', value: 'json' },
-      { name: 'sqlite — single database file, WAL mode (experimental)', value: 'sqlite' },
-    ],
-    default: 'json',
+function runInteractive() {
+  return setupInteractive.runInteractive(inquirer, console, {
+    cwd: workspaceRoot({}),
+    defaultRoot: defaultUserRoot(),
+    packageRoot: ROOT,
+    willDeploy: root => willDeploy({ root }),
   });
+}
 
-  // Q2: Dashboard transport (HTTP vs HTTPS) — HTTPS implies cert generation
-  const transport = await select({
-    message: 'Dashboard transport',
-    choices: [
-      { name: 'http — plain HTTP (localhost only)', value: 'http' },
-      { name: 'https — TLS with self-signed certs (auto-generated)', value: 'https' },
-    ],
-    default: 'http',
-  });
-  const tls = transport === 'https';
-  const generateCerts = tls;
+// --------------------------------------------------------------------------
+// Plans
+// --------------------------------------------------------------------------
+/** Whether applying will deploy the runtime into config.root (see deployRuntime). */
+function willDeploy(config) {
+  if (config.deploy === false) return false;
+  const real = p => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  return real(ROOT).toLowerCase() !== real(config.root).toLowerCase();
+}
 
-  // Q3: Semantic search (default: yes)
-  // Downloads MiniLM embedding model (~90MB) from Hugging Face on first run,
-  // then enables hybrid keyword + vector search. SEMANTIC_LOCAL_ONLY is set
-  // to 0 when enabled so the model can fetch on first use.
-  const semanticEnabled = await confirm({
-    message: 'Enable semantic search? (downloads ~90MB MiniLM model on first run)',
-    default: true,
-  });
-
-  // Q4: Base directory
-  const root = path.resolve(await input({
-    message: 'Base directory (all data paths resolve under this root)',
-    default: defaultUserRoot(),
-  }));
-
-  // Q5: Backup directory — default <root>/backups; "none" or empty keeps default
-  console.log('\n  ⚠️  Strongly recommended: place backups on a DIFFERENT drive or path than the base directory.');
-  console.log('     Same-disk backups will not protect against drive failure, encryption, or volume loss.\n');
-  const backupAnswer = (await input({
-    message: 'Backup directory (defaults to <base>/backups; enter a path to override)',
-    default: path.join(root, 'backups').split(path.sep).join('/'),
-  })).trim();
-  const defaultBackup = path.join(root, 'backups').split(path.sep).join('/');
-  const normalizedBackup = backupAnswer.replace(/\\/g, '/');
-  const backupsDir = (!backupAnswer || normalizedBackup === defaultBackup) ? undefined : backupAnswer;
-
-  // Q6: Dashboard port
-  const port = parseInt(await input({
-    message: 'Dashboard port',
-    default: '8787',
-    validate: (v) => /^\d+$/.test(v) && +v > 0 && +v < 65536 ? true : 'Enter a valid port (1-65535)',
-  }), 10);
-
-  // Q7: Dashboard host
-  const host = await select({
-    message: 'Dashboard host',
-    choices: [
-      { name: '127.0.0.1 — localhost only (recommended)', value: '127.0.0.1' },
-      { name: '0.0.0.0 — all network interfaces', value: '0.0.0.0' },
-    ],
-    default: '127.0.0.1',
-  });
-
-  // Q8: Target MCP clients
-  const targets = await checkbox({
-    message: 'Which MCP client configs should be generated?',
-    choices: [
-      { name: 'VS Code (.vscode/mcp.json)', value: 'vscode', checked: true },
-      { name: 'Copilot CLI (~/.copilot/mcp-config.json)', value: 'copilot-cli' },
-      { name: 'Claude Desktop (claude_desktop_config.json)', value: 'claude' },
-    ],
-  });
-  if (targets.length === 0) targets.push('vscode');
-
-  // Q9: Scope (global vs workspace/repo) — only meaningful when VS Code is selected
-  let scope = 'global';
-  if (targets.includes('vscode')) {
-    scope = await select({
-      message: 'Configuration scope',
-      choices: [
-        { name: 'Global — user-level config (applies to all workspaces)', value: 'global' },
-        { name: 'Workspace/repo — .vscode/mcp.json in current directory', value: 'repo' },
-      ],
-      default: 'global',
-    });
-  }
-
-  // Derive internal profile name for ancillary catalog defaults
-  // (file logging, metrics file storage, features=usage):
-  //   sqlite                  → experimental
-  //   json + semantic         → enhanced
-  //   json + no semantic      → default
-  let profile = 'default';
-  if (storageBackend === 'sqlite') profile = 'experimental';
-  else if (semanticEnabled) profile = 'enhanced';
-
-  // Sensible defaults for fields no longer prompted; still overridable via flags.
-  const serverName = 'index-server';
-  const mutation = true;
-  const logLevel = profile === 'experimental' ? 'debug' : 'info';
-
+/**
+ * Options for the entry. Before the deploy, plan with the path the deploy will
+ * create; after it (`deployed`), use what is really on disk, so a failed
+ * deploy falls back to the packaged runtime instead of a missing path.
+ */
+function entryOptions(config, deployed = false) {
   return {
-    profile, root, serverName, port, host, tls, mutation, logLevel, generateCerts,
-    targets, scope, storageBackend, semanticEnabled, backupsDir,
-    write: true, preview: true, deploy: true,
-  };
-}
-
-// --------------------------------------------------------------------------
-// Complete env var catalog (usage-ordered, grouped by category)
-//   - key: env var name
-//   - desc: single-line description for mcp.json comment
-//   - profiles: which profiles set it active (non-commented)
-//   - value: function(config, paths) => string value
-// --------------------------------------------------------------------------
-function getEnvCatalog(config, paths) {
-  return mcpConfig.buildEnvCatalog(config, paths);
-}
-
-// --------------------------------------------------------------------------
-// Resolve target config file paths based on scope and OS
-// --------------------------------------------------------------------------
-function resolveConfigPaths(config) {
-  return mcpConfig.resolveConfigTargets({ targets: config.targets, scope: config.scope, root: config.root });
-}
-
-// --------------------------------------------------------------------------
-// Generate config content for a given format
-// --------------------------------------------------------------------------
-function generateConfigForTarget(format, config) {
-  const target = { target: format === 'vscode-global' ? 'vscode' : format, format, path: '' };
-  return mcpConfig.renderServerConfigForTarget(target, {
+    assumeDeployed: !deployed && willDeploy(config),
     root: config.root,
     name: config.serverName,
     profile: config.profile,
@@ -348,46 +318,127 @@ function generateConfigForTarget(format, config) {
     storageBackend: config.storageBackend,
     semanticEnabled: config.semanticEnabled,
     backupsDir: config.backupsDir,
-  });
+  };
 }
 
-// --------------------------------------------------------------------------
-// Preview all generated configs
-// --------------------------------------------------------------------------
-function previewConfigs(configTargets, config) {
+function resolveConfigPaths(config) {
+  return setupPlan.resolveSetupTargets({ targets: config.targets || ['copilot'], scope: config.scope || 'user', workspace: workspaceRoot(config) });
+}
+
+function buildSetupPlan(config, deployed = false) {
+  return setupPlan.planSetup(resolveConfigPaths(config), entryOptions(config, deployed), setupPlan.mergeOptionsFor(config.explicit ?? []), { cwd: workspaceRoot(config) });
+}
+
+/**
+ * The data root (review S12/S13/R2-S1/R2-S5): --root, else the existing
+ * install's (the parent of its INDEX_SERVER_DIR, when that is a usable data
+ * folder), else the package folder, unless that is the npx cache or any
+ * node_modules folder: then the per-user folder.
+ */
+function resolveRoot(config) {
+  const existing = setupPlan.existingDataRoot({ root: workspaceRoot(config), name: config.serverName, packageRoot: ROOT });
+  config.existingInfo = existing ?? undefined;
+  config.existingRoot = existing?.root;
+  return setupPlan.defaultSetupRoot({ explicitRoot: config.root, existingRoot: existing?.root, packageRoot: ROOT, userRoot: defaultUserRoot() });
+}
+
+function previewConfigs(plan) {
   console.log('\n┌─────────────────────────────────────────────────────────────────────┐');
   console.log('│                     📋 Configuration Preview                        │');
   console.log('└─────────────────────────────────────────────────────────────────────┘');
-  for (const ct of configTargets) {
-    const content = generateConfigForTarget(ct.format, config);
-    console.log(`\n── ${ct.target} → ${ct.path} ──\n`);
-    console.log(content);
+  for (const item of plan) {
+    console.log(`\n── ${item.target.clients.join(' + ')} → ${item.target.path} ──\n`);
+    console.log(mcpConfig.renderEntryForTarget(item.target, item.name, legacyMigration.maskSecretValues(item.entry)));
   }
   console.log('');
 }
 
-// --------------------------------------------------------------------------
-// Write config to real file (merge if existing)
-// --------------------------------------------------------------------------
-function applyConfigTarget(targetInfo, config) {
-  const result = mcpConfig.upsertServer({
-    target: targetInfo.target,
-    scope: targetInfo.format === 'vscode-global' ? 'global' : config.scope,
-    targetInfo,
-    root: config.root,
-    name: config.serverName,
-    profile: config.profile,
-    port: config.port,
-    host: config.host,
-    tls: config.tls,
-    mutation: config.mutation,
-    logLevel: config.logLevel,
-    storageBackend: config.storageBackend,
-    semanticEnabled: config.semanticEnabled,
-    backupsDir: config.backupsDir,
-  });
+function printPlan(plan, config) {
+  console.log('\n📋 Plan');
+  for (const line of setupPlan.formatSetupPlan(plan)) console.log(`  ${line}`);
+  console.log(`  storage: ${config.storageBackend} (${config.storageReason})`);
+  if (config.existingRoot && path.resolve(config.existingRoot).toLowerCase() !== path.resolve(config.root).toLowerCase()) {
+    console.log(`  data: ${config.existingRoot} -> ${config.root} (the existing install's catalog stays where it is)`);
+  } else {
+    console.log(`  data: ${config.root}`);
+  }
+  if (config.existingInfo?.reason && !config.rootTyped) {
+    console.log(`  note: the existing entry keeps its catalog ${config.existingInfo.catalogDir}; ${config.existingInfo.reason}, so the runtime and .env go to ${config.root}.`);
+  }
+  if (config.rootCheck?.warning) console.log(`  ⚠️  ${config.rootCheck.warning}`);
+  for (const line of setupPlan.otherScopeNotes({ targets: config.targets || ['copilot'], scope: config.scope || 'user', workspace: workspaceRoot(config), name: config.serverName })) console.log(`  ${line}`);
+  const legacy = legacyMigration.planLegacyMigration({ root: workspaceRoot(config), name: config.serverName });
+  if (legacy.length > 0) {
+    console.log('\n  VS Code Local entries found (VS Code removes the Local harness in February 2027):');
+    for (const item of legacy) console.log(`    ${item.source.path}`);
+    console.log(config.removeLegacy
+      ? '  --remove-legacy: they are removed after the native entries are written (a backup is kept).'
+      : '  They are left unchanged. Add --remove-legacy to remove them, or use --migrate-legacy to move one with its own settings.');
+  }
+}
+
+function applyConfigTarget(item, config) {
+  if (item.action === 'unreadable') {
+    console.error(`  ⚠️  Skipped ${item.target.path}: ${item.error}`);
+    process.exitCode = 1;
+    return;
+  }
+  const result = mcpConfig.writeServerEntry(item.target, item.name, item.entry, false, { allowWorkspaceSecrets: config.allowWorkspaceSecrets === true, userScopeHint: '--scope user' });
   if (result.backupPath) console.log(`  📦 Backed up existing: ${result.backupPath}`);
-  console.log(`  ✅ Written: ${result.path}`);
+  console.log(`  ${item.action === 'unchanged' ? '✔️  Unchanged' : '✅ Written'}: ${result.path}`);
+  if (item.secretFields) console.log(setupPlan.secretWrittenLine(result.path, item.secretFields));
+}
+
+function removeLegacyEntries(config) {
+  for (const source of legacyMigration.findLegacySources({ root: workspaceRoot(config) })) {
+    const result = mcpConfig.listServers({ targetInfo: { target: 'vscode', format: source.format, path: source.path } });
+    if (!result.servers.includes(config.serverName)) continue;
+    const removed = legacyMigration.removeLegacyEntry(source, config.serverName);
+    console.log(`  🧹 Removed "${config.serverName}" from ${source.path}${removed.backupPath ? ` (backup: ${removed.backupPath})` : ''}`);
+  }
+}
+
+/** --migrate-legacy, and the interactive "move it" choice. */
+function runMigration(legacyPlan, { write, replace, removeLegacy, allowWorkspaceSecrets }) {
+  if (legacyPlan.length === 0) {
+    console.log('No VS Code Local entry for index-server was found. Nothing to migrate.');
+    return;
+  }
+  for (const line of setupPlan.formatMigrationPlan(legacyPlan)) console.log(line);
+  if (!write) {
+    console.log(`\nPlan only. ${NOTHING_WRITTEN} Add --write to apply${legacyPlan.some(i => i.status === 'conflict') ? ' (and --replace to overwrite the different native entry)' : ''}.`);
+    return;
+  }
+  const results = legacyMigration.applyLegacyMigration(legacyPlan, { replace, allowWorkspaceSecrets: allowWorkspaceSecrets === true });
+  for (const r of results) {
+    if (r.written) console.log(`  ✅ Written: ${r.result.path}${r.result.backupPath ? ` (backup: ${r.result.backupPath})` : ''}`);
+    else console.log(`  ⏭️  Not written for ${r.item.source.path}: ${r.skipped}`);
+    if (r.written && r.item.secretFields) console.log(setupPlan.secretWrittenLine(r.result.path, r.item.secretFields));
+  }
+  const blocked = results.filter(r => !r.written && (['blocked', 'unreadable', 'conflict'].includes(r.item.status) || r.secretRefused === true));
+  if (blocked.length > 0) process.exitCode = 1;
+  const anyWritten = results.some(r => r.written);
+  let anyRemoved = false;
+  if (removeLegacy) {
+    // Only an entry whose content now lives in its native file is removed.
+    for (const r of results) {
+      const safe = r.written || r.item.status === 'already-migrated';
+      if (!safe) { console.log(`  ⏭️  Kept ${r.item.source.path}: not migrated`); continue; }
+      const removed = legacyMigration.removeLegacyEntry(r.item.source, r.item.name);
+      anyRemoved = true;
+      console.log(`  🧹 Removed "${r.item.name}" from ${r.item.source.path}${removed.backupPath ? ` (backup: ${removed.backupPath})` : ''}`);
+    }
+  } else if (anyWritten) {
+    console.log('\nThe VS Code Local entry was left in place. Remove it later with --migrate-legacy --remove-legacy --write.');
+  }
+  console.log(anyWritten || anyRemoved ? 'Restart your MCP client so it reads the new file.' : `\n${NOTHING_WRITTEN}`); // R3 (#872)
+}
+
+// --------------------------------------------------------------------------
+// Complete env var catalog (usage-ordered, grouped by category)
+// --------------------------------------------------------------------------
+function getEnvCatalog(config, paths) {
+  return mcpConfig.buildEnvCatalog(config, paths);
 }
 
 function generateTlsCertificates(config) {
@@ -440,7 +491,7 @@ function generateEnvFile(config, paths) {
 // --------------------------------------------------------------------------
 // Print folder summary table
 // --------------------------------------------------------------------------
-function printFolderSummary(paths, profile) {
+function printFolderSummary(paths, config) {
   console.log('\n┌─────────────────────────────────────────────────────────────────────┐');
   console.log('│                     📂 Index Locations                              │');
   console.log('├────────────────────┬────────────────────────────────────────────────┤');
@@ -456,13 +507,13 @@ function printFolderSummary(paths, profile) {
     ['Metrics',        paths.metrics],
   ];
 
-  if (profile === 'enhanced' || profile === 'experimental') {
+  if (config.semanticEnabled) {
     rows.push(
       ['Model Cache',   paths.modelCache],
       ['Embeddings',    paths.embeddings],
     );
   }
-  if (profile === 'experimental') {
+  if (config.storageBackend === 'sqlite') {
     rows.push(['SQLite DB', paths.sqliteDb]);
   }
 
@@ -472,6 +523,9 @@ function printFolderSummary(paths, profile) {
   }
   console.log('└────────────────────┴────────────────────────────────────────────────┘');
 }
+
+/** --help text: src/services/mcpConfig/setupHelp.ts. */
+const HELP = require(path.join(ROOT, 'dist', 'services', 'mcpConfig', 'setupHelp')).SETUP_HELP;
 
 // --------------------------------------------------------------------------
 // Deploy runtime to target root (when different from package root)
@@ -552,7 +606,7 @@ async function deployRuntime(config) {
       console.log(`   npm install timeout: ${DEPLOY_INSTALL_TIMEOUT_MS}ms`);
       runNpm(
         ['install', tarballPath, '--omit=dev', '--no-fund', '--no-audit'],
-        { cwd: targetRoot, stdio: 'inherit', timeout: DEPLOY_INSTALL_TIMEOUT_MS }
+        { cwd: targetRoot, stdio: 'inherit', timeout: DEPLOY_INSTALL_TIMEOUT_MS, env: deployInstallEnv() }
       );
     } finally {
       // Clean up tarball
@@ -604,7 +658,7 @@ async function deployRuntime(config) {
   } catch (err) {
     console.error(`\n❌ Runtime deployment failed: ${err.message}`);
     console.error('   To deploy manually, run:');
-    console.error(`   cd "${config.root}" && npm install ${pkgName}@${sourceVersion}`);
+    console.error(`   cd "${config.root}" && ${deployInstallCommand(process.env, `${pkgName}@${sourceVersion}`)}`);
     console.error('   Then create a symlink: dist -> node_modules/@jagilber-org/index-server/dist');
 
     // Clean up any partial deploy: if dist/server/index-server.js was left in
@@ -657,7 +711,7 @@ async function runPostSetupVerify(config) {
   try {
     const paths = mcpConfig.resolveDataPaths(config.root);
     const entry = mcpConfig.buildServerEntry
-      ? mcpConfig.buildServerEntry('vscode', { ...config, serverName: config.serverName || 'index-server' }, paths)
+      ? mcpConfig.buildServerEntry('copilot-cli', { ...config, serverName: config.serverName || 'index-server' }, paths)
       : null;
     if (entry && entry.env && typeof entry.env === 'object') {
       envOverlay = { ...entry.env };
@@ -688,72 +742,21 @@ async function runPostSetupVerify(config) {
 }
 
 // --------------------------------------------------------------------------
-// Main
+// Apply a setup
 // --------------------------------------------------------------------------
-async function main() {
-  if (process.argv.includes('--help') || process.argv.includes('-h')) {
-    console.log(`Usage: setup-wizard.mjs [options]
-
-Interactive mode:
-  npx @jagilber-org/index-server --setup
-  npm run setup
-  node scripts/build/setup-wizard.mjs
-
-Non-interactive mode:
-  node scripts/build/setup-wizard.mjs --non-interactive [options]
-    --profile <name>      default | enhanced | experimental (legacy; prefer explicit flags)
-    --storage <backend>   json | sqlite
-    --semantic            Enable semantic search (downloads MiniLM model)
-    --no-semantic         Disable semantic search
-    --backup-dir <dir>    Custom backups directory
-    --root <dir>          Base directory for all data paths
-    --port <n>            Dashboard port (default: 8787)
-    --host <addr>         Dashboard host (default: 127.0.0.1)
-    --tls                 Enable TLS dashboard settings in generated config
-    --mutation            Enable write operations
-    --log-level <lvl>     Log level: error|warn|info|debug|trace
-    --generate-certs      Generate self-signed TLS certificates
-    --server-name <n>     MCP server name in mcp.json (default: index-server)
-    --target <list>       Comma-separated targets: vscode,copilot-cli,claude
-    --scope <s>           global | repo (default: repo)
-    --write               Write directly to real config files (with backup)
-    --no-preview          Skip config preview in non-interactive mode
-    --no-deploy           Skip runtime deployment to target root
-    --verify              After writing config, spawn the resolved server
-                          entry-point, perform the MCP initialize handshake,
-                          and call the health_check tool. Exits non-zero with
-                          an actionable error (entry path, exit code, stderr
-                          tail) if any step fails.
-    --no-verify           Explicitly disable post-setup verification (default)`);
-    process.exit(0);
-  }
-
-  let config = parseNonInteractiveArgs();
-  if (!config) {
-    config = await runInteractiveWizard();
-    // Interactive flow doesn't prompt for --verify, so honor an explicit
-    // CLI flag if the user combined `--setup --verify` from npx.
-    if (process.argv.includes('--verify')) config.verify = true;
-    if (process.argv.includes('--no-verify')) config.verify = false;
-  }
-
+async function applySetup(config, plan) {
   const paths = resolvePaths(config.root);
+  printFolderSummary(paths, config);
 
-  // ── Print folder summary ────────────────────────────────────────────
-  printFolderSummary(paths, config.profile);
-
-  // ── Generate TLS certs BEFORE writing any config files so a missing OpenSSL
-  //    install cannot leave mcp.json/.env pointing at unusable HTTPS settings.
+  // TLS certs BEFORE any config file, so a missing OpenSSL cannot leave the
+  // client files pointing at unusable HTTPS settings.
   generateTlsCertificates(config);
 
-  // ── Generate .env file ──────────────────────────────────────────────
   const envContent = generateEnvFile(config, paths);
   const envPath = path.join(config.root, '.env');
-
   try {
     fs.mkdirSync(config.root, { recursive: true });
   } catch { /* exists */ }
-
   if (fs.existsSync(envPath)) { // lgtm[js/file-system-race]
     const genPath = path.join(config.root, '.env.generated');
     writeTextFile(genPath, envContent);
@@ -763,63 +766,37 @@ Non-interactive mode:
     console.log(`\n✅ .env written to: ${envPath}`);
   }
 
-  // ── Multi-target config generation ──────────────────────────────────
-  const configTargets = resolveConfigPaths(config);
-
-  // Preview
-  if (config.preview !== false) {
-    previewConfigs(configTargets, config);
-  }
-
-  // ── Deploy runtime BEFORE writing config so resolveServerLaunch sees a
-  //    durable dist/ at config.root and emits a non-ephemeral entry path.
-  //    Writing first under npx would bake the _npx/<hash>/ cache path into
-  //    mcp.json — see setup-wizard RCA.
+  // Deploy BEFORE writing config so resolveServerLaunch sees a durable dist/
+  // at config.root: writing first under npx would bake the _npx/<hash>/ cache
+  // path into the client file. The plan is rebuilt for the same reason.
+  const exitBeforeDeploy = process.exitCode;
   await deployRuntime(config);
-
-  // Write to real files or sidecar
-  if (config.write) {
-    console.log('📁 Writing configuration files...\n');
-    for (const ct of configTargets) {
-      applyConfigTarget(ct, config);
-    }
-  } else {
-    // Legacy sidecar behavior for backward compatibility
-    const mcpContent = generateConfigForTarget('vscode', config);
-    const mcpDir = path.join(config.root, '.vscode');
-    const mcpPath = path.join(mcpDir, 'mcp.json.generated');
-
-    try {
-      fs.mkdirSync(mcpDir, { recursive: true });
-    } catch { /* exists */ }
-    mcpConfig.writeGeneratedConfig(mcpPath, mcpContent);
-    console.log(`✅ mcp.json snippet written to: ${mcpPath}`);
-    console.log('   Copy its contents into your .vscode/mcp.json or VS Code user settings.');
-
-    // Also generate Copilot CLI / Claude if requested
-    for (const ct of configTargets) {
-      if (ct.format !== 'vscode' && ct.format !== 'vscode-global') {
-        const content = generateConfigForTarget(ct.format, config);
-        const genPath = ct.path + '.generated';
-        const dir = path.dirname(genPath);
-        try { fs.mkdirSync(dir, { recursive: true }); } catch { /* exists */ }
-        mcpConfig.writeGeneratedConfig(genPath, content);
-        console.log(`✅ ${ct.target} config written to: ${genPath}`);
-      }
-    }
+  if (process.exitCode && process.exitCode !== exitBeforeDeploy) {
+    // Review S11: the reviewed plan assumed the deployed runtime. Writing now
+    // would point the clients at something else, so stop here.
+    console.error('\n❌ The runtime was not deployed, so no client file was changed. Fix the problem above and run setup again.');
+    return;
   }
-
-  // ── Deploy already happened above (before writing configs) so the
-  //    generated entry path is durable. ─────────────────────────────────
-
-  // ── Optional post-setup health check (--verify, issue #387) ─────────
-  //    Run before "Next Steps" so failures abort with a clear, actionable
-  //    error and a non-zero exit code (so CI / scripted callers can detect).
-  if (config.verify) {
-    await runPostSetupVerify(config);
+  const finalPlan = config.deploy === false ? plan : buildSetupPlan(config, true);
+  // L3: write only what was reviewed. A file edited meanwhile, or a launch
+  // that differs from the planned one, stops the run before any client file.
+  const drift = setupPlan.planDrift(plan, finalPlan);
+  if (drift.length > 0) {
+    console.error(`\n❌ The plan changed after it was reviewed (${drift.join('; ')}). No client file was changed. Run setup again to review the new plan.`);
+    process.exitCode = 1;
+    return;
   }
+  dataRoot.writeRootMarker(config.root, ROOT);
 
-  // ── Next steps ──────────────────────────────────────────────────────
+  console.log('\n📁 Writing configuration files...\n');
+  for (const item of finalPlan) applyConfigTarget(item, config);
+  if (config.removeLegacy) removeLegacyEntries(config);
+
+  if (config.verify) await runPostSetupVerify(config);
+  printNextSteps(config, paths, finalPlan);
+}
+
+function printNextSteps(config, paths, plan) {
   const proto = config.tls ? 'https' : 'http';
   const launch = resolveServerLaunch(config);
   console.log('\n╔════════════════════════════════════════════════════════════════╗');
@@ -827,30 +804,22 @@ Non-interactive mode:
   console.log('╚════════════════════════════════════════════════════════════════╝\n');
 
   let step = 1;
-  // Note: `packaged` source means dist/ ships with the wizard package — nothing to
-  // build. The packaged-runtime info banner below covers it. Issue #260: do NOT
-  // print "npm run build" here because config.root is typically a data-only
-  // directory with no package.json (npm run build → ENOENT).
+  // `packaged` means dist/ ships with the wizard package: nothing to build
+  // (#260: config.root is usually a data-only directory, no package.json).
   if (launch.source === 'npx') {
     console.log(`  ${step}. The server will be fetched via npx on first start.\n`);
     step++;
   }
-
-  if (config.write) {
-    console.log(`  ${step}. Config files have been written. Restart your MCP client.\n`);
-    step++;
-  } else {
-    console.log(`  ${step}. Copy generated config into your MCP client settings.`);
-
-    for (const ct of configTargets) {
-      const genPath = ct.format === 'vscode'
-        ? path.join(config.root, '.vscode', 'mcp.json.generated')
-        : ct.path + '.generated';
-      console.log(`     ${ct.target}: ${genPath}`);
-    }
-    console.log('');
-    step++;
+  console.log(`  ${step}. Config files have been written. Restart your MCP client:`);
+  for (const item of plan) console.log(`     ${item.target.clients.join(' + ')}: ${item.target.path}`);
+  if (plan.some(item => item.target.target === 'copilot-cli-workspace')) {
+    console.log('     Copilot loads a workspace .mcp.json only in a folder you trust.');
   }
+  if (plan.some(item => item.target.target === 'codex-project')) {
+    console.log('     Codex loads .codex/config.toml only for a trusted project.');
+  }
+  console.log('');
+  step++;
 
   console.log(`  ${step}. Open the dashboard:`);
   console.log(`     ${proto}://localhost:${config.port}\n`);
@@ -863,15 +832,15 @@ Non-interactive mode:
     step++;
   }
 
-  if (config.profile === 'enhanced' || config.profile === 'experimental') {
+  if (config.semanticEnabled) {
     console.log(`  ${step}. First-time semantic search:`);
-    console.log('     The MiniLM model (~90MB) will download on first query.');
+    console.log('     The MiniLM model (~90MB) will download from Hugging Face on first query.');
     console.log(`     Model cache: ${paths.modelCache}\n`);
     step++;
   }
 
-  if (config.profile === 'experimental') {
-    console.log('  ⚠️  SQLite backend is experimental. Your data is in:');
+  if (config.storageBackend === 'sqlite') {
+    console.log('  🗄️  SQLite backend. Your data is in:');
     console.log(`     ${paths.sqliteDb}\n`);
   }
 
@@ -880,17 +849,152 @@ Non-interactive mode:
     console.log('     Rerun without --no-deploy for a self-contained install.\n');
   }
 
-  console.log(`  Targets: ${(config.targets || ['vscode']).join(', ')} | Scope: ${config.scope || 'repo'}`);
-  console.log(`  Profile: ${config.profile} | Root: ${fwd(config.root)}`);
+  console.log(`  Targets: ${(config.targets || ['copilot']).join(', ')} | Scope: ${config.scope || 'user'} | Storage: ${config.storageBackend}`);
+  console.log(`  Root: ${fwd(config.root)}`);
   console.log('');
-  console.log('  To re-run this wizard later (change profile, port, TLS, regenerate configs):');
+  console.log('  To re-run this wizard later (change port, TLS, clients, regenerate configs):');
   console.log('     npx -y @jagilber-org/index-server@latest --setup');
   console.log('     index-server --setup        # if installed globally');
   console.log('  The Root path above is the data directory, not the binary location.');
   console.log('');
 }
 
-main().catch(err => {
-  console.error('Setup wizard error:', err);
-  process.exit(1);
-});
+// --------------------------------------------------------------------------
+// Main
+// --------------------------------------------------------------------------
+export async function main(argv = process.argv.slice(2)) {
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(HELP);
+    return 0;
+  }
+
+  let config;
+  let outcomePlan;
+  if (argv.includes('--non-interactive')) {
+    config = parseNonInteractiveArgs(argv);
+    if (config.migrateLegacy) {
+      const legacyPlan = legacyMigration.planLegacyMigration({ root: workspaceRoot(config), name: config.serverName });
+      runMigration(legacyPlan, config);
+      return process.exitCode ?? 0;
+    }
+  } else {
+    if (!process.stdin.isTTY) {
+      console.error(NO_TERMINAL_MESSAGE);
+      return 2;
+    }
+    let outcome;
+    try {
+      outcome = await runInteractive();
+    } catch (err) {
+      if (!isPromptExit(err)) throw err;
+      console.log(`\nCancelled. ${NOTHING_WRITTEN}`);
+      return 130;
+    }
+    if (outcome.migration) {
+      if (outcome.action !== 'apply') {
+        console.log(`\n${outcome.action === 'plan' ? 'Plan only.' : 'Cancelled.'} ${NOTHING_WRITTEN}`);
+        return 0;
+      }
+      runMigration(outcome.migration, { write: true, replace: outcome.replace, removeLegacy: outcome.removeLegacy, allowWorkspaceSecrets: outcome.allowWorkspaceSecrets === true || argv.includes('--allow-workspace-secrets') });
+      return process.exitCode ?? 0;
+    }
+    if (outcome.action !== 'apply') {
+      console.log(`\n${outcome.action === 'plan' ? 'Plan only.' : 'Cancelled.'} ${NOTHING_WRITTEN}`);
+      return 0;
+    }
+    config = { ...outcome.config, interactiveApproved: true, rootTyped: outcome.config.explicit.includes('root'), allowWorkspaceSecrets: outcome.allowWorkspaceSecrets === true || argv.includes('--allow-workspace-secrets') };
+    outcomePlan = outcome.plan;
+    if (argv.includes('--verify')) config.verify = true;
+    if (argv.includes('--no-verify')) config.verify = false;
+  }
+
+  if (!config.interactiveApproved) {
+    config.rootTyped = config.root !== undefined;
+    config.root = resolveRoot(config);
+  } else {
+    config.existingInfo = setupPlan.existingDataRoot({ root: workspaceRoot(config), name: config.serverName, packageRoot: ROOT }) ?? undefined;
+    config.existingRoot = config.existingInfo?.root;
+  }
+  // R2-S1: never the home folder, a drive root, a repository, a system folder or a folder with other files.
+  config.rootCheck = dataRoot.checkSetupRoot(config.root, { packageRoot: ROOT });
+  const isExistingRoot = config.existingRoot && path.resolve(config.existingRoot).toLowerCase() === path.resolve(config.root).toLowerCase();
+  if (!config.rootCheck.ok) {
+    console.error(`\n${config.root} cannot be the data folder: ${config.rootCheck.reason}. ${NOTHING_WRITTEN} Pass another folder with --root.`);
+    return 2;
+  }
+  const storage = resolveStorage(config);
+  config.storageBackend = storage.backend;
+  config.storageReason = storage.reason;
+
+  const plan = buildSetupPlan(config);
+  if (config.preview !== false) previewConfigs(plan);
+  printPlan(plan, config);
+  if (isExistingRoot && config.rootCheck.warning) {
+    console.log('  The catalog is not moved: moving it is your choice. Copy the folder first, then run setup with --root <the copy>.');
+  }
+  const unreadable = plan.filter(item => item.action === 'unreadable');
+  if (unreadable.length > 0) {
+    // R2-S2: report it, exit non-zero, and write nothing (not even .env) until the file is fixed.
+    console.error(`\n${unreadable.map(i => i.target.path).join(', ')}: cannot be read (see above). ${NOTHING_WRITTEN} Fix or move the file, then run setup again.`);
+    return 1;
+  }
+  if (outcomePlan && setupPlan.planDrift(outcomePlan, plan).length > 0) {
+    console.error(`\n❌ The client files changed after you reviewed the plan. ${NOTHING_WRITTEN} Run setup again to review the new plan.`);
+    return 1;
+  }
+
+  if (!config.write) {
+    console.log(`\nPlan only. ${NOTHING_WRITTEN} Add --write to apply.`);
+    return 0;
+  }
+  // #872: no literal secret into a workspace file unless asked; checked before anything (even .env) is written.
+  const secretItems = setupPlan.workspaceSecretItems(plan);
+  if (secretItems.length > 0 && !config.allowWorkspaceSecrets) {
+    console.error(`\n${secretItems.map(i => i.target.path).join(', ')}: the entry would store a literal secret in a workspace file (listed above). ${NOTHING_WRITTEN} Use --scope user, reference an environment variable, or add --allow-workspace-secrets.`);
+    return 1;
+  }
+  const unasked = plan.filter(item => item.needsReplace);
+  if (unasked.length > 0 && !config.replace && !config.interactiveApproved) {
+    const hiding = unasked.filter(i => i.catalogRisk);
+    if (hiding.length > 0) console.error(`\n${hiding.map(i => i.target.path).join(', ')}: the catalog change would hide entries this client shows today (listed above). ${NOTHING_WRITTEN} Add --replace to apply it anyway.`);
+    const other = unasked.filter(i => !i.catalogRisk);
+    if (other.length > 0) console.error(`\n${other.map(i => i.target.path).join(', ')}: the existing index-server entry would change in ways this run was not asked to make (listed above). ${NOTHING_WRITTEN} Add --replace to apply them.`);
+    return 2;
+  }
+  // L2: one wizard applies at a time.
+  const lock = wizardLock.acquireWizardLock('index-server setup');
+  if ('heldBy' in lock) {
+    console.error(`\nAnother index-server wizard is applying changes: ${lock.heldBy}. ${NOTHING_WRITTEN} Run setup again when it has finished.`);
+    return 1;
+  }
+  try {
+    await applySetup(config, plan);
+  } finally {
+    lock.release();
+  }
+  return process.exitCode ?? 0;
+}
+
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]).toLowerCase() === fs.realpathSync(fileURLToPath(import.meta.url)).toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  main().then(code => {
+    process.exitCode = code;
+  }).catch(err => {
+    if (err instanceof setupPlan.SetupUsageError) {
+      console.error(err.message);
+      process.exitCode = 2;
+      return;
+    }
+    // R2-S2: one line, no stack: a parser's message or code frame can quote a client file's secrets.
+    console.error(`Setup wizard error: ${setupPlan.describeParseError(err)}`);
+    process.exitCode = 1;
+  });
+}

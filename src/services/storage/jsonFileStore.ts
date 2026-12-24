@@ -9,10 +9,23 @@
 
 import fs from 'fs';
 import path from 'path';
+import { randomUUID } from 'crypto';
 import { InstructionEntry } from '../../models/instruction.js';
 import { computeGovernanceHashFromEntries, computeArchiveHashFromEntries } from './hashUtils.js';
-import { atomicCreateJson, atomicWriteJson } from '../atomicFs.js';
+import { atomicWriteJson } from '../atomicFs.js';
+import { withRecomputedSourceHash } from '../bodyHash.js';
+import { jsonCasWrite, jsonFullHighWater, jsonRestoreAllocate, jsonRevisionAccess, listHighWater, readPersisted, recordHighWater, withCatalogLock } from './jsonCasWrite.js';
+import { archivedEditRevision, revisionOf } from './contentRevision.js';
+import { getRuntimeConfig } from '../../config/runtimeConfig.js';
+import { journaledMove, journaledPurge, journaledRemove, journaledReplace, recoverRevisionJournalOnce } from './jsonRevisionJournal.js';
+import { revisionCaptureEnabled } from './revisionRecord.js';
+import { JsonRevisionStore } from './jsonRevisionStore.js';
+import { assertIdPathSegment } from './revisionPaths.js';
+import type { RevisionAccess } from './revisionTypes.js';
+import { assertArchivedRevision, lifecycleCapture } from './lifecycleCapture.js';
+import { inMetricsSection } from './revisionMetrics.js';
 import type {
+  ArchivedEditOptions,
   IInstructionStore,
   ListOptions,
   QueryOptions,
@@ -22,7 +35,11 @@ import type {
   LoadResult,
   ArchiveMeta,
   ListArchivedOpts,
+  RemoveOptions,
   RestoreMode,
+  RestoreOptions,
+  WriteOptions,
+  WriteOutcome,
 } from './types.js';
 
 export class JsonFileStore implements IInstructionStore {
@@ -43,6 +60,10 @@ export class JsonFileStore implements IInstructionStore {
   // ── Lifecycle ──────────────────────────────────────────────────────
 
   load(): LoadResult {
+    // design §6.2: recover before the first load, but never under MUTATION=0:
+    // recovery writes, renames and unlinks (#798 R3, the same gate as IndexLoader).
+    // A read still sees either the committed or the old record, both correct content.
+    if (getRuntimeConfig().mutation?.enabled !== false) recoverRevisionJournalOnce(this.dir);
     const errors: { file: string; error: string }[] = [];
     const entries: InstructionEntry[] = [];
     let scanned = 0;
@@ -114,28 +135,35 @@ export class JsonFileStore implements IInstructionStore {
     return this.cache.get(id) ?? null;
   }
 
-  write(entry: InstructionEntry, opts?: { createOnly?: boolean }): void {
-    const filePath = path.join(this.dir, `${entry.id}.json`);
-    if (opts?.createOnly) {
-      atomicCreateJson(filePath, entry);
-    } else {
-      atomicWriteJson(filePath, entry);
-    }
+  write(entry: InstructionEntry, opts?: WriteOptions): WriteOutcome {
+    // #682: lock, compare against the persisted file, assign contentRevision, write.
+    const { outcome, written } = jsonCasWrite(this.dir, entry, opts);
 
     // Update in-memory cache
-    this.cache.set(entry.id, entry);
+    this.cache.set(entry.id, written);
     this.loaded = true;
+    return outcome;
   }
 
-  remove(id: string): void {
+  remove(id: string, opts?: RemoveOptions): void {
     const filePath = path.join(this.dir, `${id}.json`);
-    try {
-      if (fs.existsSync(filePath)) {
+    // #682/#793: under the id's lock, and the purged revision becomes the high-water mark (T5).
+    withCatalogLock(this.dir, id, () => {
+      const current = readPersisted(filePath, id);
+      if (current) recordHighWater(this.dir, id, revisionOf(current));
+      // Epic #668 S7 (design §8.1, §6.2): an explicit purge erases history with the record; the default keeps the record as a revision.
+      if (opts?.eraseHistory) { journaledPurge(this.dir, id, `purge-${randomUUID()}`, { history: true, archive: false, current: true }); return; }
+      if (current && opts?.capture && revisionCaptureEnabled()) { journaledRemove(this.dir, opts.capture, current); return; }
+      // #867 F006: only "already gone" is fine. Any other unlink failure
+      // propagates before the cache entry is dropped, so the caller sees the
+      // remove fail and cache and disk keep agreeing (it used to report success
+      // while the file stayed, and the next load served it again).
+      try {
         fs.unlinkSync(filePath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
       }
-    } catch {
-      // No-op on failure (file may already be gone)
-    }
+    });
     this.cache.delete(id);
   }
 
@@ -305,6 +333,7 @@ export class JsonFileStore implements IInstructionStore {
   }
 
   private archiveFilePath(id: string): string {
+    assertIdPathSegment(id);
     return path.join(this.archiveDir(), `${id}.json`);
   }
 
@@ -329,8 +358,13 @@ export class JsonFileStore implements IInstructionStore {
   }
 
   archive(id: string, meta?: ArchiveMeta): InstructionEntry {
+    // #682/#793 B1: under the id's lock, so it cannot race a CAS write.
+    return withCatalogLock(this.dir, id, () => this.archiveLocked(id, meta));
+  }
+
+  private archiveLocked(id: string, meta?: ArchiveMeta): InstructionEntry {
     this.ensureLoaded();
-    const active = this.cache.get(id);
+    const active = readPersisted(path.join(this.dir, `${id}.json`), id) ?? this.cache.get(id);
     if (!active) {
       throw new Error(`archive: no active entry with id "${id}"`);
     }
@@ -346,27 +380,23 @@ export class JsonFileStore implements IInstructionStore {
 
     this.ensureArchiveDir();
     const archivePath = this.archiveFilePath(id);
-    // Step 1: atomic write of archive copy (temp + rename).
-    atomicWriteJson(archivePath, archived);
-
-    // Step 2: unlink the active file. If this fails, roll back the archive
-    // write so we never leave the id present in both stores.
-    const activePath = path.join(this.dir, `${id}.json`);
-    try {
-      if (fs.existsSync(activePath)) {
-        fs.unlinkSync(activePath);
-      }
-    } catch (err) {
-      // Rollback: remove the archive copy we just created.
-      try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* swallow */ }
-      throw err instanceof Error ? err : new Error('archive: failed to remove active file');
-    }
+    // An archive copy being replaced raises the high-water mark first (design §5.1, Morpheus gate item 5).
+    const prior = readPersisted(archivePath, id);
+    if (prior) recordHighWater(this.dir, id, revisionOf(prior));
+    // S12 B4: write the archive copy, then unlink the active file, journaled so a crash between the
+    // two is finished by recovery. A failed unlink removes the archive copy again and throws.
+    journaledMove(this.dir, { source: active, from: 'active', next: archived, undoDestination: true });
 
     this.cache.delete(id);
     return archived;
   }
 
-  restore(id: string, mode: RestoreMode = 'reject'): InstructionEntry {
+  restore(id: string, mode: RestoreMode = 'reject', opts?: RestoreOptions): InstructionEntry {
+    // #682/#793 B1. Epic #668 S10: a noop decided here counts only if the write lands.
+    return withCatalogLock(this.dir, id, () => inMetricsSection(() => this.restoreLocked(id, mode, opts)));
+  }
+
+  private restoreLocked(id: string, mode: RestoreMode, opts?: RestoreOptions): InstructionEntry {
     this.ensureLoaded();
     const archived = this.readArchiveFile(id);
     if (!archived) {
@@ -381,7 +411,8 @@ export class JsonFileStore implements IInstructionStore {
     }
 
     // Strip archive metadata from restored payload.
-    const restored: InstructionEntry = { ...archived };
+    // #684: restore is a write to the active catalog -- recompute, never trust the archived hash.
+    const restored: InstructionEntry = withRecomputedSourceHash(archived);
     delete restored.archivedAt;
     delete restored.archivedBy;
     delete restored.archiveReason;
@@ -389,24 +420,23 @@ export class JsonFileStore implements IInstructionStore {
     delete restored.restoreEligible;
 
     const activePath = path.join(this.dir, `${id}.json`);
-    const archivePath = this.archiveFilePath(id);
+    // design §5.1: a restore in either mode takes 1 + high-water.
+    restored.contentRevision = jsonRestoreAllocate(this.dir, id);
 
-    // Step 1: write active file (atomic).
-    atomicWriteJson(activePath, restored);
-
-    // Step 2: remove archive file; on failure roll back active write.
-    try {
-      if (fs.existsSync(archivePath)) {
-        fs.unlinkSync(archivePath);
-      }
-    } catch (err) {
-      // Rollback: remove the active file we just wrote (only if no prior
-      // active entry existed — overwrite mode intentionally replaces).
-      if (mode !== 'overwrite') {
-        try { if (fs.existsSync(activePath)) fs.unlinkSync(activePath); } catch { /* swallow */ }
-      }
-      throw err instanceof Error ? err : new Error('restore: failed to remove archive file');
+    // Epic #668 S5: overwrite keeps the displaced active record, journaled with
+    // the archive unlink as step 3b (design §6.2, §8).
+    const displaced = mode === 'overwrite' ? readPersisted(activePath, id) : null;
+    const capture = lifecycleCapture(opts?.capture, displaced, restored);
+    if (capture) {
+      journaledReplace(this.dir, { op: 'restore-overwrite', capture, displaced: displaced!, next: restored, target: 'active', consumedArchive: archived });
+      this.cache.set(id, restored);
+      return restored;
     }
+
+    // S12 B5: write the active file, then unlink the archive copy, journaled so a crash between the
+    // two is finished by recovery. A failed unlink removes the active file again (not in overwrite
+    // mode, which replaced one) and throws.
+    journaledMove(this.dir, { source: archived, from: 'archive', next: restored, undoDestination: mode !== 'overwrite' });
 
     this.cache.set(id, restored);
     return restored;
@@ -414,24 +444,48 @@ export class JsonFileStore implements IInstructionStore {
 
   purge(id: string): void {
     const file = this.archiveFilePath(id);
-    try {
-      if (fs.existsSync(file)) fs.unlinkSync(file);
-    } catch {
-      // No-op (mirrors remove() semantics).
-    }
+    // #682/#793: under the id's lock; the purged revision becomes the high-water mark (T5).
+    // design §8, §8.3: purgeArchive erases the id's history and events too,
+    // with capture on or off, journaled (§6.2). The high-water record is raised
+    // first to cover both the archived copy and the newest kept revision.
+    withCatalogLock(this.dir, id, () => {
+      const archived = readPersisted(file, id);
+      const kept = new JsonRevisionStore(this.dir).revisionNumbers(id);
+      recordHighWater(this.dir, id, Math.max(archived ? revisionOf(archived) : 0, kept[kept.length - 1] ?? 0));
+      journaledPurge(this.dir, id, `purge-${randomUUID()}`, { history: true, archive: true, current: false });
+    });
   }
 
-  updateArchived(entry: InstructionEntry): InstructionEntry {
+  updateArchived(entry: InstructionEntry, opts?: ArchivedEditOptions): InstructionEntry {
     const id = entry.id;
     if (!id) throw new Error('updateArchived: entry.id is required');
     const file = this.archiveFilePath(id);
     if (!fs.existsSync(file)) {
       throw new Error(`updateArchived: no archived entry with id "${id}"`);
     }
-    this.ensureArchiveDir();
-    atomicWriteJson(file, entry);
-    return entry;
+    // #682/#793 B1: under the id's lock; a material change bumps the archived revision.
+    // Epic #668 S10: a noop decided here counts only if the write lands.
+    return withCatalogLock(this.dir, id, () => inMetricsSection(() => {
+      const stored = readPersisted(file, id);
+      assertArchivedRevision(id, stored, opts?.expectedRevision); // design §5.2
+      const next = stored ? { ...entry, contentRevision: archivedEditRevision(stored, entry, jsonFullHighWater(this.dir, id)) } : entry;
+      this.ensureArchiveDir();
+      // Epic #668 S5: a material edit keeps the displaced archived record, journaled (§6.2, §8).
+      const capture = lifecycleCapture(opts?.capture, stored, next);
+      if (capture) journaledReplace(this.dir, { op: 'update', capture, displaced: stored!, next, target: 'archive' });
+      else atomicWriteJson(file, next);
+      return next;
+    }));
   }
+
+  /** Raise an id's high-water record (MAX). Migration copies only (design §5.1). */
+  raiseHighWater(id: string, revision: number): void { withCatalogLock(this.dir, id, () => recordHighWater(this.dir, id, revision)); }
+
+  /** Every high-water record, for migration copies. */
+  listHighWater(): Array<{ id: string; revision: number }> { return listHighWater(this.dir); }
+
+  /** Revision history under this catalog's per-id lock (Epic #668 S8: retention). */
+  revisionAccess(): RevisionAccess { return jsonRevisionAccess(this.dir); }
 
   getArchived(id: string): InstructionEntry | null {
     return this.readArchiveFile(id);

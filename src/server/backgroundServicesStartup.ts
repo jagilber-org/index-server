@@ -1,7 +1,9 @@
 import type { RuntimeConfig } from '../config/runtimeConfig';
 import { getBooleanEnv } from '../utils/envUtils';
-import { startIndexVersionPoller } from '../services/indexContext';
+import { getInstructionsDir, startIndexVersionPoller } from '../services/indexContext';
 import { startAutoBackup } from '../services/autoBackup';
+import { startRevisionRetention } from '../services/storage/revisionRetention';
+import { getStoreForWrite } from '../services/storage/storeHandles';
 import { getMemoryMonitor } from '../utils/memoryMonitor';
 import { log } from '../services/logger';
 
@@ -50,6 +52,15 @@ export function startDeferredBackgroundServices(runtime: RuntimeConfig): { start
       const detail = (err as Error).message;
       log('ERROR', `[startup] autoBackup failed to start: ${detail}`, { detail: (err as Error).stack });
       errors.push({ service: 'autoBackup', error: detail });
+    }
+    try {
+      // Epic #668 S8 (design §10.6, §8.3): retention runs with capture on or off; null under
+      // INDEX_SERVER_MUTATION=0. The store is resolved per pass: the catalog handle can be reopened.
+      if (startRevisionRetention(() => getStoreForWrite(getInstructionsDir()))) started.push('revisionRetention');
+    } catch (err) {
+      const detail = (err as Error).message;
+      log('ERROR', `[startup] revision retention failed to start: ${detail}`, { detail: (err as Error).stack });
+      errors.push({ service: 'revisionRetention', error: detail });
     }
   });
 

@@ -5,10 +5,6 @@
 #
 # Add an entry only with a one-line rationale comment above it.
 
-# SQLite EXPERIMENTAL operator notice (warn-once latch enforces single emission per process,
-# but parallel vitest workers each emit once → can exceed maxRepeat with no actual bug).
-EXPERIMENTAL: SQLite (storage )?backend
-
 # Prompt review service operates with an optional config file; absence is expected
 # in CI and unit tests. Logged at WARN with stack but is a benign operational miss.
 \[promptReviewService\] WARN: Could not locate PROMPT-CRITERIA\.json
@@ -89,11 +85,6 @@ src[\\/]tests[\\/]eventBuffer\.spec\.ts
 # Count scales with the number of parallel workers and test duration; not operator-actionable.
 # Note: allowlist tests against the raw msg field (no [ERROR] prefix).
 Heap snapshot taken\. Memory after GC:
-
-# Archive lifecycle embedding-eviction hook failures are best-effort: tests inject a
-# throwing hook to verify archive/restore/purge swallow the error and continue. The
-# logger auto-attaches a call-site stack at WARN (Error Trace Flow); not operator-actionable.
-\[archive\] embedding (evict|markStale)\('[^']*'\) failed:
 
 # CatalogSampler null-guard fires once per process when getRawIndexState() returns null
 # during cold start (before index is loaded). Tests exercise this path intentionally.

@@ -14,8 +14,14 @@ repos:
       - id: end-of-file-fixer
         exclude: '^\.squad/templates/|^\.squad-templates/'
         stages: [pre-commit]
+      # `.github/workflows/` was excluded here until #654. The exclusion was
+      # presumably defensive about GitHub Actions' `on:` key, which YAML 1.1
+      # parsers coerce to boolean `true` -- but that is not an ERROR, and all 27
+      # workflow files were measured parsing cleanly when the exclusion was
+      # lifted. Between this and the actionlint hook below, the files that
+      # define this repository's gates are now themselves gated.
       - id: check-yaml
-        exclude: '^(.vscode/|config/|\.github/workflows/)'
+        exclude: '^(.vscode/|config/)'
         stages: [pre-commit]
       - id: check-json
         exclude: '^(\.vscode/|tsconfig|\.eslintrc\.json|tests/outputs/\.eslintrc\.json)'
@@ -37,6 +43,24 @@ repos:
         name: Check dotenv, PII, and env-value leaks
         entry: pwsh -NoProfile -File hooks/check-dotenv-leaks.ps1
         language: system
+        # Filenames MUST be passed (#826). With `pass_filenames: false` the
+        # scanner fell back to `git diff --cached`, which is empty in a CI
+        # checkout: precommit.yml's `--from-ref/--to-ref` and `--all-files`
+        # runs both scanned 0 files and could never fail. pre-commit now hands
+        # it the PR's changed files, or every tracked file on push to main.
+        stages: [pre-commit]
+      - id: actionlint
+        name: Lint GitHub Actions workflows (actionlint)
+        # `system`, for the reason spelled out on gitleaks-pre-push below: under
+        # `language: golang` pre-commit would compile its own copy at hook time
+        # and every run would depend on sum.golang.org. The script resolves a
+        # SHA-256-pinned release binary instead, cached under .cache/, and fails
+        # closed if it cannot verify one. The same script backs `npm run
+        # guard:workflows` in CI, so local and CI run byte-identical checks
+        # (constitution CD-1).
+        entry: node scripts/governance/check-workflows.mjs
+        language: system
+        files: '^\.github/(workflows/.*\.ya?ml|actionlint\.yaml)$'
         pass_filenames: false
         stages: [pre-commit]
       - id: gitleaks-pre-push
@@ -84,17 +108,33 @@ repos:
         files: '^(package\.json|server\.json)$'
         pass_filenames: false
         stages: [pre-commit, pre-push]
+      - id: lockfile-registry
+        name: package-lock.json resolves only to registry.npmjs.org (#867)
+        entry: node scripts/build/normalize-lockfile-registry.mjs --check
+        language: system
+        files: '^package-lock\.json$'
+        pass_filenames: false
+        stages: [pre-commit, pre-push]
+      - id: publish-exclude-current
+        name: .publish-exclude entries match committed or ignored paths (#867)
+        entry: node scripts/governance/check-publish-exclude.mjs
+        language: system
+        files: '^\.publish-exclude$'
+        pass_filenames: false
+        stages: [pre-commit, pre-push]
       - id: check-prompt-injection
         name: Prompt-injection scanning (SH-10)
         entry: pwsh -NoProfile -File hooks/check-prompt-injection.ps1
         language: system
-        pass_filenames: false
+        types: [text]
+        pass_filenames: true
         stages: [pre-commit]
       - id: check-hallucinations
         name: Hallucination quality gates
         entry: pwsh -NoProfile -File hooks/check-hallucinations.ps1
         language: system
-        pass_filenames: false
+        types: [text]
+        pass_filenames: true
         stages: [pre-commit]
       - id: validate-agent-trailers
         name: Agent attestation trailer validation (AG-4)

@@ -32,16 +32,26 @@ const zExtensionValue: z.ZodType<unknown> = z.lazy(() =>
 const zDispatch = z.object({
   action: z.enum([
     'list', 'listScoped', 'get', 'getEnhanced', 'search', 'query', 'categories', 'diff', 'export',
-    'add', 'import', 'remove', 'reload', 'groom', 'repair', 'enrich',
+    'add', 'import', 'patch', 'remove', 'reload', 'groom', 'repair', 'enrich',
+    // Archive lifecycle (spec 006 Phase D); kept in step with the JSON schema
+    'archive', 'restore', 'listArchived', 'getArchived', 'purgeArchive',
     'governanceHash', 'governanceUpdate',
     'health', 'inspect', 'dir', 'capabilities', 'batch',
-    'manifestStatus', 'manifestRefresh', 'manifestRepair'
+    'manifestStatus', 'manifestRefresh', 'manifestRepair',
+    // First-write confirmation (#867)
+    'bootstrapRequest', 'bootstrapConfirm',
+    // Revision history reads (Epic #668 S6)
+    'listRevisions', 'getRevision', 'diffRevisions', 'revisionStatus',
+    // Revision history mutations (Epic #668 S7); their params are validated by the handlers
+    'restoreRevision', 'pruneRevisions'
   ]),
   id: z.string().optional(),
   q: z.string().optional(),
   keywords: z.array(z.string()).optional(),
   searchString: z.string().optional(),
-  fields: z.record(z.string(), z.unknown()).optional(),
+  // #687: `fields` is no longer declared on index_dispatch (kept in step with
+  // its JSON schema); .passthrough() still admits it and the dispatcher
+  // forwards it to the same filter as index_search.
   ids: z.array(z.string()).optional(),
   category: z.string().optional(),
   contentType: z.enum(CONTENT_TYPES).optional(),
@@ -52,6 +62,7 @@ const zDispatch = z.object({
   categoriesAll: z.array(z.string()).optional(),
   clientHash: z.string().optional(),
   metaOnly: z.boolean().optional(),
+  includeHistory: z.boolean().optional(),
   includeBody: z.boolean().optional(),
   bodyOffset: z.number().optional(),
   bodyLimit: z.number().optional(),
@@ -73,6 +84,7 @@ const zDispatch = z.object({
   changeLog: z.array(z.object({}).passthrough()).optional(),
   overwrite: z.boolean().optional(),
   lax: z.boolean().optional(),
+  expectedRevision: z.number().int().min(0).optional(),
   entries: z.union([z.array(z.object({}).passthrough()), z.string()]).optional(),
   source: z.string().optional(),
   mode: z.unknown().optional(),
@@ -83,7 +95,14 @@ const zDispatch = z.object({
   nextReviewDue: z.string().optional(),
   missingOk: z.boolean().optional(),
   force: z.boolean().optional(),
-  dryRun: z.boolean().optional()
+  dryRun: z.boolean().optional(),
+  // Revision history read params (Epic #668 S6); kept in step with the JSON schema
+  revision: z.number().int().min(1).optional(),
+  from: z.number().int().min(1).optional(),
+  to: z.union([z.number().int().min(1), z.literal('current')]).optional(),
+  maxBodyLines: z.number().int().min(1).optional(),
+  since: z.string().optional(),
+  until: z.string().optional()
 }).passthrough();
 
 // ── Index CRUD ─────────────────────────────────────────────────────────────
@@ -137,7 +156,7 @@ function buildEntryShape(): z.ZodRawShape {
     contentType: z.enum(CONTENT_TYPES),
     extensions: z.record(z.string(), zExtensionValue),
   };
-  const shape: z.ZodRawShape = {};
+  const shape: Record<string, z.ZodTypeAny> = {};
   for (const key of INPUT_KEYS) {
     // Server-managed keys must never appear in the input shape.
     if (SERVER_MANAGED_KEYS.has(key)) continue;
@@ -163,7 +182,8 @@ function buildZAdd() {
   return z.object({
     entry,
     overwrite: z.boolean().optional(),
-    lax: z.boolean().optional()
+    lax: z.boolean().optional(),
+    expectedRevision: z.number().int().min(0).optional()
   }).strict();
 }
 
@@ -182,34 +202,58 @@ function buildZImport() {
   return z.object({
     entries: z.union([
       z.array(entryItem).min(1),
-      z.string()
+      z.string(),
+      z.object({}).passthrough() // Epic #668 S9: the history export document, with history: true
     ]).optional(),
     source: z.string().optional(),
-    mode: z.enum(['skip','overwrite']).optional()
+    mode: z.enum(['skip','overwrite']).optional(),
+    history: z.boolean().optional()
   }).strict();
 }
 
+// #867: `mode` and `purge` were published in tools/list but missing here, so a
+// direct index_remove {mode:"purge"} failed -32602 "Unrecognized key" while the
+// same call through index_dispatch (which skips generic validation) worked.
+// The handler applies the bulk limit, force, pre-delete backup and audit on
+// every route, so accepting them here adds no new path around those checks.
 const zRemove = z.object({
   ids: z.array(z.string()).min(1),
   missingOk: z.boolean().optional(),
   force: z.boolean().optional(),
-  dryRun: z.boolean().optional()
+  dryRun: z.boolean().optional(),
+  mode: z.enum(['archive', 'purge']).optional(),
+  purge: z.boolean().optional()
 }).strict();
 
+// #867: mode.purgeArchive, ids and force were published but rejected here (see
+// zRemove). The handler keeps its own checks: purgeArchive cannot combine with
+// retirement flags, ids are validated, the bulk limit needs force, a backup is
+// taken first, and every purge is audited.
 const zGroom = z.object({
   mode: z.object({
     dryRun: z.boolean().optional(),
     removeDeprecated: z.boolean().optional(),
     mergeDuplicates: z.boolean().optional(),
     purgeLegacyScopes: z.boolean().optional(),
-    remapCategories: z.boolean().optional()
-  }).strict().optional()
+    remapCategories: z.boolean().optional(),
+    purgeArchive: z.boolean().optional()
+  }).strict().optional(),
+  ids: z.array(z.string()).optional(),
+  force: z.boolean().optional()
 }).strict();
 
 const zNormalize = z.object({
   dryRun: z.boolean().optional(),
   forceCanonical: z.boolean().optional()
 }).strict();
+
+// #642: index_repair was mapped to the bare `zEmpty` passthrough, which let
+// `dryRun` reach the handler unvalidated and undocumented -- where it was then
+// discarded. Declare it explicitly. Kept passthrough (not strict) because the
+// dispatcher forwards its own envelope keys alongside the handler params.
+const zRepair = z.object({
+  dryRun: z.boolean().optional()
+}).passthrough();
 
 const zInspect = zStringId;
 
@@ -222,10 +266,11 @@ const zGovernanceUpdate = z.object({
   nextReviewDue: z.string().optional(),
   riskScore: z.number().optional(),
   priority: z.number().int().min(1).max(100).optional(),
-  priorityTier: z.string().optional(),
-  requirement: z.string().optional(),
+  priorityTier: z.enum(PRIORITY_TIERS).optional(),
+  requirement: z.enum(REQUIREMENTS).optional(),
   categories: z.array(z.string()).optional(),
-  bump: z.enum(['patch','minor','major','none']).optional()
+  bump: z.enum(['patch','minor','major','none']).optional(),
+  expectedRevision: z.number().int().min(0).optional()
 }).strict();
 
 // ── Body patch ───────────────────────────────────────────────────────────────
@@ -243,6 +288,7 @@ const zIndexPatch = z.object({
   replaceWith: z.string().optional(),
   replaceAll: z.boolean().optional(),
   expectedSourceHash: z.string().optional(),
+  expectedRevision: z.number().int().min(0).optional(),
   bump: z.enum(['patch','minor','major','none']).optional(),
   summary: z.string().optional(),
   dryRun: z.boolean().optional(),
@@ -262,7 +308,7 @@ const zSearch = z.object({
   keywords: z.union([
     z.array(z.string().min(1).max(100)).min(1).max(10),
     z.string().min(1).max(500)
-  ]).optional(),
+  ], { error: 'keywords must be a string of 1 to 500 characters or 1 to 10 strings of 1 to 100 characters each' }).optional(),
   searchString: z.string().min(1).max(500).optional(),
   q: z.string().min(1).max(500).optional(),
   query: z.string().min(1).max(500).optional(),
@@ -288,12 +334,22 @@ const zDiagnostics = z.object({
 }).strict();
 
 // ── Feedback ─────────────────────────────────────────────────────────────────
+// The published context keys (#867 parity); other keys still pass through.
+const zFeedbackContext = z.object({
+  clientInfo: z.object({ name: z.string().optional(), version: z.string().optional() }).passthrough().optional(),
+  serverVersion: z.string().optional(),
+  environment: z.object({}).passthrough().optional(),
+  sessionId: z.string().optional(),
+  toolName: z.string().optional(),
+  requestId: z.string().optional()
+}).passthrough();
+
 const zFeedbackSubmit = z.object({
   type: z.enum(FEEDBACK_TYPES),
   severity: z.enum(FEEDBACK_SEVERITIES),
   title: z.string().min(1).max(200),
   description: z.string().min(1).max(10000),
-  context: z.object({}).passthrough().optional(),
+  context: zFeedbackContext.optional(),
   metadata: z.object({}).passthrough().optional(),
   tags: z.array(z.string()).max(10).optional()
 }).strict();
@@ -306,7 +362,7 @@ const zFeedbackManage = z.object({
   status: z.enum(FEEDBACK_STATUSES).optional(),
   title: z.string().min(1).max(200).optional(),
   description: z.string().min(1).max(10000).optional(),
-  context: z.object({}).passthrough().optional(),
+  context: zFeedbackContext.optional(),
   metadata: z.object({}).passthrough().optional(),
   tags: z.array(z.string()).max(10).optional(),
   limit: z.number().int().min(1).max(200).optional(),
@@ -399,11 +455,17 @@ const zBootstrapConfirm = z.object({
   token: z.string().min(1)
 }).strict();
 
-const zBootstrap = z.object({
-  action: z.enum(['request', 'confirm', 'status']),
-  rationale: z.string().optional(),
-  token: z.string().optional()
-}).passthrough();
+const zBootstrap = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('status') }).strict(),
+  z.object({
+    action: z.literal('request'),
+    rationale: z.string().optional(),
+  }).strict(),
+  z.object({
+    action: z.literal('confirm'),
+    token: z.string().min(1),
+  }).strict(),
+]);
 
 // ── Integrity ────────────────────────────────────────────────────────────────
 const zGatesEvaluate = zEmpty;
@@ -426,6 +488,26 @@ const zDiagnosticsMicrotaskFlood = z.object({
 
 const zDiagnosticsMemoryPressure = z.object({
   mb: z.number().min(1).max(512).optional()
+}).strict();
+
+// ── Revision history mutations (Epic #668 S7); kept in step with the JSON schemas ──
+const zRestoreRevision = z.object({
+  id: z.string().min(1),
+  revision: z.number().int().min(1),
+  expectedRevision: z.number().int().min(0).optional(),
+  expectedCurrentHash: z.string().optional(),
+  reason: z.string().min(1).max(500),
+  bump: z.enum(['patch', 'minor', 'major']).optional(),
+}).strict();
+
+const zPruneRevisions = z.object({
+  id: z.string().optional(),
+  dryRun: z.boolean(),
+  before: z.string().optional(),
+  keepLatest: z.number().int().min(1).optional(),
+  purgeAll: z.boolean().optional(),
+  confirm: z.boolean().optional(),
+  backupHistory: z.boolean().optional(),
 }).strict();
 
 // ── Manifest ─────────────────────────────────────────────────────────────────
@@ -470,7 +552,7 @@ const zodMap: Record<string, z.ZodTypeAny> = {
   'feature_status': zEmpty,
   'index_health': zEmpty,
   'index_diagnostics': zDiagnostics,
-  'index_repair': zEmpty,
+  'index_repair': zRepair,
   'index_groom': zGroom,
   'index_enrich': zEmpty,
   'index_normalize': zNormalize,
@@ -487,6 +569,8 @@ const zodMap: Record<string, z.ZodTypeAny> = {
   'diagnostics_block': zDiagnosticsBlock,
   'diagnostics_microtaskFlood': zDiagnosticsMicrotaskFlood,
   'diagnostics_memoryPressure': zDiagnosticsMemoryPressure,
+  'index_restoreRevision': zRestoreRevision,
+  'index_pruneRevisions': zPruneRevisions,
 };
 
 function getZodSchemaForTool(toolName: string): z.ZodTypeAny | undefined {

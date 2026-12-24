@@ -55,7 +55,7 @@ async function invokeStdio(name: string, params: Record<string, unknown>): Promi
 async function invokeHttp(toolName: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
   const resp = await fetch(`${BASE_URL}/api/tools/${toolName}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Index-Server': '1' },
     body: JSON.stringify(params),
   });
   return await resp.json() as Record<string, unknown>;
@@ -127,9 +127,12 @@ describe('Transport Scenario Tests', () => {
 
       invalidate();
       const got = await invokeStdio('index_dispatch', { action: 'get', id });
-      // Verify the instruction was persisted and is retrievable
-      expect(got).toBeDefined();
-      expect(got.id ?? got.found).toBeTruthy();
+      // Verify the instruction was persisted and is retrievable. `get` answers
+      // { item } on success and { notFound, id } on a miss, so `got.id` was
+      // truthy only when the add had FAILED (#867 found this when the unit lane
+      // stopped refusing the add for bootstrap confirmation).
+      expect(got.notFound).toBeUndefined();
+      expect((got.item as { id?: string } | undefined)?.id).toBe(id);
     });
   });
 
@@ -175,7 +178,7 @@ describe('Transport Scenario Tests', () => {
       if (!server) return;
       const resp = await fetch(`${BASE_URL}/api/tools/nonexistent_tool_xyz`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Index-Server': '1' },
         body: '{}',
       });
       expect(resp.status).toBe(404);
@@ -185,7 +188,7 @@ describe('Transport Scenario Tests', () => {
       if (!server) return;
       const resp = await fetch(`${BASE_URL}/api/tools/bad-name!@#`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Index-Server': '1' },
         body: '{}',
       });
       expect(resp.status).toBe(400);

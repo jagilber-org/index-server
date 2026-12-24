@@ -13,7 +13,9 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import fs from 'fs';
 import path from 'path';
+import Ajv from 'ajv';
 import { getHandler } from '../../../server/registry.js';
+import { getToolRegistry } from '../../../services/toolRegistry.js';
 import { reloadRuntimeConfig } from '../../../config/runtimeConfig.js';
 import { forceBootstrapConfirmForTests } from '../../../services/bootstrapGating.js';
 
@@ -110,6 +112,59 @@ describe('index_groom archive paths (Phase D / D1)', () => {
     expect(r.purgeArchive).toBe(true);
     expect(r.purged).toBe(1);
     expect(fs.existsSync(path.join(TMP_DIR, '.archive', 'victim.json'))).toBe(false);
+  });
+
+  // Epic #668 S7 (§8.1), gate on #814: groom's purge reports its erasure like index_purgeArchive.
+  it('mode.purgeArchive reports historyWouldErase on dryRun, then historyErased and verified', async () => {
+    const priorFlag = process.env.INDEX_SERVER_REVISION_HISTORY_ENABLED;
+    process.env.INDEX_SERVER_REVISION_HISTORY_ENABLED = '1';
+    reloadRuntimeConfig();
+    try {
+      writeEntry('hist');
+      await refresh();
+      const add = await getHandler('index_add')!({ entry: { id: 'hist', title: 'T:hist', body: 'Body hist, edited' }, overwrite: true, lax: true }) as Record<string, unknown>;
+      expect(add.error, JSON.stringify(add)).toBeUndefined();
+      await getHandler('index_archive')!({ ids: ['hist'] });
+
+      const dry = await getHandler('index_groom')!({ mode: { purgeArchive: true, dryRun: true } }) as Record<string, unknown>;
+      expect(dry.wouldPurgeIds).toEqual(['hist']);
+      const would = (dry.historyWouldErase as Record<string, number>).hist;
+      expect(would).toBeGreaterThan(0);
+
+      const r = await getHandler('index_groom')!({ mode: { purgeArchive: true } }) as Record<string, unknown>;
+      expect(r.purgedIds).toEqual(['hist']);
+      expect(r.historyErased).toEqual({ hist: would });
+      expect(r.verified).toBe(true);
+    } finally {
+      // Restore what was there: since S11 an unset variable means capture on, not off.
+      if (priorFlag === undefined) delete process.env.INDEX_SERVER_REVISION_HISTORY_ENABLED; else process.env.INDEX_SERVER_REVISION_HISTORY_ENABLED = priorFlag;
+      reloadRuntimeConfig();
+    }
+  });
+
+  // #746: index_groom's published outputSchema is closed; the purgeArchive early
+  // return has its own shape and must satisfy it too, as must a groom pass.
+  it('mode.purgeArchive and a groom pass both satisfy the published outputSchema', async () => {
+    const outputSchema = getToolRegistry({ tier: 'admin' }).find(t => t.name === 'index_groom')?.outputSchema;
+    expect(outputSchema).toBeDefined();
+    const validate = new Ajv({ strict: false }).compile(outputSchema as object);
+    const expectValid = (r: Record<string, unknown>) => expect(validate(r), `${JSON.stringify(validate.errors)} for ${JSON.stringify(r)}`).toBe(true);
+    writeEntry('shape');
+    await refresh();
+    await getHandler('index_archive')!({ ids: ['shape'] });
+
+    const dry = await getHandler('index_groom')!({ mode: { purgeArchive: true, dryRun: true } }) as Record<string, unknown>;
+    expect(dry.wouldPurgeIds).toEqual(['shape']);
+    expectValid(dry);
+
+    const r = await getHandler('index_groom')!({ ids: ['shape', 'not-archived'], force: true, mode: { purgeArchive: true } }) as Record<string, unknown>;
+    expect(r.purgedIds).toEqual(['shape']);
+    expect(r.purgeErrors).toEqual([{ id: 'not-archived', error: 'not_found_in_archive' }]);
+    expectValid(r);
+    // Still closed: an undeclared field fails both branches.
+    expect(validate({ ...r, undeclared: 1 })).toBe(false);
+
+    expectValid(await getHandler('index_groom')!({ mode: { dryRun: true } }) as Record<string, unknown>);
   });
 
   it('mode.purgeArchive cannot be combined with retirement flags', async () => {

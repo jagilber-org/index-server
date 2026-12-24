@@ -38,6 +38,13 @@ async function waitForAsyncPersistence(): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, 75));
 }
 
+async function waitForPersistenceRecovery(collector: MetricsCollector): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (collector.getPersistenceHealth().degraded && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
 describe('MetricsCollector persistence reliability', () => {
   let collector: MetricsCollector | undefined;
   let metricsDir: string;
@@ -102,7 +109,7 @@ describe('MetricsCollector persistence reliability', () => {
     );
 
     collector.recordToolCall('second-tool', true, 15);
-    await waitForAsyncPersistence();
+    await waitForPersistenceRecovery(collector);
 
     const afterRecovery = collector.getPersistenceHealth();
     expect(afterRecovery.degraded).toBe(false);

@@ -1,7 +1,7 @@
 /**
  * Pre-validation of resolved entry-point in `resolveServerLaunch`.
  *
- * Issue: https://github.com/jagilber-dev/index-server/issues/386
+ * Issue 386: the setup wizard wrote a launch path that did not exist.
  *
  * TDD RED phase (TS-8 / TS-9). These tests pin the contract that the setup
  * wizard MUST validate the resolved launch target before baking it into
