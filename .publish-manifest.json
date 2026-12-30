@@ -1,12 +1,12 @@
 {
-  "tag": "v1.50.0-rc.1",
-  "piiScanPassed": true,
-  "commitSha": "a438e71f3ed175872947708e5e97f7a700190640",
-  "fileCount": 1545,
-  "preparedAt": "2026-12-24T13:08:44.8698605Z",
-  "contentHash": "595570603380ed736eae8ae7dfe7fcc3cdc1ca0977276fb1e239ba6cc0df7c11",
-  "forbiddenArtifactCheck": "passed",
-  "sourceRepo": "relfix",
+  "sourceRepo": "index-server-release-150",
   "source": "git-archive",
-  "manifestVersion": 3
+  "commitSha": "94f7b1b1ea2f68df07579cd742bffdaa017b45e4",
+  "fileCount": 1546,
+  "forbiddenArtifactCheck": "passed",
+  "contentHash": "6233be0dac97e363c76a9031cc693d5aba14b964656cd8b7a9b677036497c194",
+  "manifestVersion": 3,
+  "piiScanPassed": true,
+  "tag": "v1.50.0",
+  "preparedAt": "2026-12-30T20:18:28.6445179Z"
 }

@@ -13,6 +13,7 @@ const MOCK_LOGGING = { level: 'warn', verbose: false, json: false, sync: false, 
 
 describe('checkModelReadiness', () => {
   let checkModelReadiness: typeof import('../../services/embeddingService').checkModelReadiness;
+  let embedText: typeof import('../../services/embeddingService').embedText;
   let tmpDir: string;
 
   beforeEach(async () => {
@@ -25,6 +26,7 @@ describe('checkModelReadiness', () => {
 
     const mod = await import('../../services/embeddingService.js');
     checkModelReadiness = mod.checkModelReadiness;
+    embedText = mod.embedText;
   });
 
   afterEach(() => {
@@ -92,6 +94,22 @@ describe('checkModelReadiness', () => {
   it('an empty transformers.js directory is not a cached model', () => {
     fs.mkdirSync(path.join(tmpDir, 'Xenova', 'all-MiniLM-L6-v2'), { recursive: true });
     expect(checkModelReadiness('Xenova/all-MiniLM-L6-v2', tmpDir, true).cached).toBe(false);
+  });
+
+  it('rejects an absent or incomplete offline model without calling fetch', async () => {
+    const model = 'Xenova/all-MiniLM-L6-v2';
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network access'));
+    try {
+      await expect(embedText('sample', model, tmpDir, 'cpu', true)).rejects.toThrow('local_files_only=true');
+      const modelDir = path.join(tmpDir, ...model.split('/'));
+      fs.mkdirSync(path.join(modelDir, 'onnx'), { recursive: true });
+      fs.writeFileSync(path.join(modelDir, 'config.json'), '{}');
+      fs.writeFileSync(path.join(modelDir, 'onnx', 'model.onnx'), '');
+      await expect(embedText('sample', model, tmpDir, 'cpu', true)).rejects.toThrow('local_files_only=true');
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      fetchMock.mockRestore();
+    }
   });
 
   it('states the measured download size (90,387,606 bytes for model.onnx), not 25 MB', () => {

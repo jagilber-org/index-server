@@ -71,7 +71,7 @@ describe('#677 item 3: SQLite FTS5 candidate filter keeps JSON/SQLite parity', (
     use('json', '1');
     const json = await run();
     expect(json.filter(r => r.length > 0).length, 'precondition: the JSON backend finds results').toBeGreaterThan(30);
-    const spy = vi.spyOn(SqliteStore.prototype, 'ftsMatchIds' as never);
+    const spy = vi.spyOn(SqliteStore.prototype, 'ftsMatchIds');
     use('sqlite', '1');
     const sqlite = await run();
     expect(spy, 'the sqlite backend never queried FTS: the candidate filter is not in use').toHaveBeenCalled();
@@ -82,7 +82,7 @@ describe('#677 item 3: SQLite FTS5 candidate filter keeps JSON/SQLite parity', (
   it('MUTATION=0 on sqlite keeps the in-memory path: no FTS query, same results', async () => {
     use('json', '1');
     const json = await run();
-    const spy = vi.spyOn(SqliteStore.prototype, 'ftsMatchIds' as never);
+    const spy = vi.spyOn(SqliteStore.prototype, 'ftsMatchIds');
     use('sqlite', '0');
     const ro = await run();
     expect(spy, 'a read-only (MUTATION=0) search queried FTS').not.toHaveBeenCalled();

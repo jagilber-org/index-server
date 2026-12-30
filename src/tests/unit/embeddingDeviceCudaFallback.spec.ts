@@ -119,7 +119,7 @@ describe('resolveDevice: cuda listed but not bundled', () => {
 
   it('probes next to the native binding for the probe platform and arch', async () => {
     // linux/arm64 matches no CI host, so a probe built from process.platform/arch cannot pass
-    const AT_BINDING = /onnxruntime-node[\\/]bin[\\/]napi-v3[\\/]linux[\\/]arm64[\\/]libonnxruntime_providers_cuda\.so$/;
+    const AT_BINDING = /onnxruntime-node[\\/]bin[\\/]napi-v6[\\/]linux[\\/]arm64[\\/]libonnxruntime_providers_cuda\.so$/;
     const fileExists = vi.fn<(p: string) => boolean>((p) => AT_BINDING.test(p));
     const result = await resolveDevice(
       'cuda',

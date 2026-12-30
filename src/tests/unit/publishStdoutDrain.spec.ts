@@ -149,13 +149,22 @@ describe.skipIf(!HAS_PUBLISH_EXCLUDE)('publish-direct-to-remote.cjs output survi
 
   it('--verify-only removes its staging directory', async () => {
     const tmp = childTmpDir('cleanup-verify');
-    const { stdout } = await execFileAsync(process.execPath, [CJS_PATH, '--verify-only', '--quiet'], {
-      cwd: REPO_ROOT,
+    const fixture = childTmpDir('cleanup-source');
+    const fixtureScript = path.join(fixture, 'scripts', 'build', path.basename(CJS_PATH));
+    fs.mkdirSync(path.dirname(fixtureScript), { recursive: true });
+    fs.copyFileSync(CJS_PATH, fixtureScript);
+    for (const filename of ['.publish-exclude', 'package.json']) {
+      fs.copyFileSync(path.join(REPO_ROOT, filename), path.join(fixture, filename));
+    }
+    const { stdout } = await execFileAsync(process.execPath, [fixtureScript, '--verify-only', '--quiet'], {
+      cwd: fixture,
       encoding: 'utf8',
       maxBuffer: 50 * 1024 * 1024,
+      timeout: 30_000,
       env: childEnv(tmp),
     });
 
+    expect(stdout).toContain('Files that would be published: 2');
     expect(stdout).toContain('✅ Verification passed — safe to publish.');
     expect(stagingDirs(tmp)).toEqual([]);
   }, 90_000);

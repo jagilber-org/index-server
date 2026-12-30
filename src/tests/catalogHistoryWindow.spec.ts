@@ -22,6 +22,7 @@ import { createStatusRoutes } from '../dashboard/server/routes/status.routes.js'
 import { CatalogSampler, setCatalogSampler } from '../dashboard/server/CatalogSampler.js';
 import type { MetricsCollector } from '../dashboard/server/MetricsCollector.js';
 import { SqliteActivityStore, type CatalogSampleRow } from '../services/storage/sqliteActivityStore.js';
+import { requestLoopback } from './util/loopbackHttp.js';
 
 const DAY = 86_400_000;
 const MIN5 = 300_000;
@@ -87,8 +88,8 @@ describe('GET /api/system/resources — catalog history window (#771)', () => {
   });
 
   async function get(query: string): Promise<{ status: number; body: CatalogWindowBody }> {
-    const res = await fetch(`${url}/api/system/resources?${query}`);
-    return { status: res.status, body: await res.json() as CatalogWindowBody };
+    const res = await requestLoopback({ url: `${url}/api/system/resources?${query}` });
+    return { status: res.status, body: JSON.parse(res.body) as CatalogWindowBody };
   }
 
   /** Two processes sampling every 5 min, offset, for `days` days back from now. */

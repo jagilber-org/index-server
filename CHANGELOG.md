@@ -9,6 +9,7 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 ### Fixed
 
 - Dashboard **Search All** finds literal text with or without enclosing double quotes, regardless of the MCP search default. Regex search also checks instruction bodies and shows the matching excerpt ([#901](https://github.com/jagilber-dev/index-server/issues/901), `c13b1c96`).
+- `npm run audit` and `npm run audit:consumer` use the registry npm is configured with instead of always calling `registry.npmjs.org`, so they work where packages must come through a feed proxy. They retry for up to about 15 minutes when the audit endpoint returns an error, such as a rate limit. `audit:consumer` now fails when the audit endpoint returns an error; before, it reported OK ([#906](https://github.com/jagilber-dev/index-server/pull/906), `4c33d135`, `269b1512`).
 
 ## [1.50.0] - 2026-12-18
 
@@ -19,6 +20,11 @@ The release has three main themes:
 - **SQLite is stable, and new installs use it by default.** An existing JSON catalog stays on JSON.
 - **Revision history.** Editing or removing an instruction keeps the earlier content. You can list, compare and restore earlier versions, and retention is bounded.
 - **Native client setup.** The setup wizard writes the configuration for GitHub Copilot (CLI and VS Code), Claude Code, Claude Desktop and OpenAI Codex. It no longer writes the VS Code "Local" harness format, which Microsoft removes in February 2027.
+
+### Security
+
+- Updated Vitest and other development dependencies to address high and critical advisories. The Vitest upgrade removes `tinypool` from the dependency tree (`ee2525e3`).
+- Updated Transformers.js to remove the vulnerable `tar` dependency from fresh package installs. Existing full-precision and quantized model caches still work offline (`3db60ebb`).
 
 ### Upgrade notes
 

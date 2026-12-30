@@ -80,7 +80,7 @@ jobs:
           fi
 
   # ──────────────────────────────────────────────────────────────────
-  # Stage 1: Validate — type check, lint, build, unit smoke test
+  # Stage 1: Validate — type check, lint, build, test gate (full suite on the public mirror)
   # ──────────────────────────────────────────────────────────────────
   validate:
     name: Validate
@@ -118,11 +118,28 @@ jobs:
       - name: Third-party licence notices are current
         run: npm run validate:npm-files
 
-      - name: Unit test gate
+      - name: Ensure instructions directory
+        run: |
+          mkdir -p instructions
+          if [ ! "$(ls instructions/*.json 2>/dev/null)" ]; then
+            echo '{"id":"ci-seed","title":"CI Seed","body":"Seed instruction for CI.","priority":50,"audience":"all","requirement":"optional","categories":["ci"],"contentType":"instruction","version":"1.0.0","status":"approved"}' > instructions/ci-seed.json
+          fi
+
+      - name: Test gate
+        # On the public mirror, hosted minutes are free: a release is gated on
+        # the full suite with coverage, the same command ci.yml runs on a push
+        # to main. Anywhere else (a dry-run dispatch on the private repo) it is
+        # the unit suite, which the private CI rehearses on every run.
         run: |
           mkdir -p test-results
           set -o pipefail
-          npm run test:unit 2>&1 | tee test-results/test-output.log
+          if [ "${{ github.repository_owner }}" = "jagilber-org" ]; then
+            echo "Public mirror: full suite with coverage"
+            npm run coverage:ci 2>&1 | tee test-results/test-output.log
+          else
+            echo "Private repository: unit suite"
+            npm run test:unit 2>&1 | tee test-results/test-output.log
+          fi
 
       - name: Crawl test logs (hygiene gate)
         if: always()

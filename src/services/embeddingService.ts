@@ -124,23 +124,43 @@ async function ensureModel(modelName: string, cacheDir: string, device: string =
       // Validate requested device against available ONNX Runtime providers
       const resolvedDevice = await resolveDevice(device);
       logInfo(`[embeddingService] Loading embedding model: ${modelName} (device=${resolvedDevice}, localOnly=${localOnly})`);
-      const transformers = await dynamicImport('@huggingface/transformers');
-
-      // Apply localOnly setting — block remote downloads when set
-      if (localOnly && transformers.env) {
-        transformers.env.allowRemoteModels = false;
+      const cachedModel = path.resolve(cacheDir, ...modelName.split('/'));
+      const relativeModel = path.relative(path.resolve(cacheDir), cachedModel);
+      const insideCache = relativeModel !== '' && relativeModel !== '..' &&
+        !relativeModel.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeModel);
+      const hasModelMetadata = insideCache && ['config.json', 'tokenizer.json', 'tokenizer_config.json']
+        .every(filename => fs.existsSync(path.join(cachedModel, filename)));
+      const hasFullModel = hasModelMetadata && fs.existsSync(path.join(cachedModel, 'onnx', 'model.onnx'));
+      const hasQuantizedModel = hasModelMetadata && fs.existsSync(path.join(cachedModel, 'onnx', 'model_quantized.onnx'));
+      const useCachedModel = hasFullModel || hasQuantizedModel;
+      if (localOnly && !useCachedModel) {
+        throw new Error(`Embedding model '${modelName}' was not found locally in '${cacheDir}' (local_files_only=true).`);
       }
 
+      const transformers = await dynamicImport('@huggingface/transformers');
       pipeline = transformers.pipeline;
       const pipelineOpts: Record<string, unknown> = {
         cache_dir: cacheDir,
-        quantized: true,
+        local_files_only: useCachedModel,
       };
+      if (useCachedModel) {
+        pipelineOpts.dtype = hasFullModel ? 'fp32' : 'q8';
+      }
       // Set device: 'cpu' uses default WASM; 'cuda'/'dml' use GPU execution providers
       if (resolvedDevice !== 'cpu') {
         pipelineOpts.device = resolvedDevice;
       }
-      extractor = await (pipeline as CallableFunction)('feature-extraction', modelName, pipelineOpts);
+      const allowRemoteModels = transformers.env.allowRemoteModels;
+      if (useCachedModel) {
+        transformers.env.allowRemoteModels = false;
+      }
+      try {
+        extractor = await (pipeline as CallableFunction)(
+          'feature-extraction', useCachedModel ? cachedModel : modelName, pipelineOpts,
+        );
+      } finally {
+        transformers.env.allowRemoteModels = allowRemoteModels;
+      }
       logInfo(`[embeddingService] Embedding model loaded successfully (device=${resolvedDevice})`);
     } catch (err) {
       modelLoading = null;
@@ -166,7 +186,7 @@ const CUDA_PROVIDER_LIBRARY = 'libonnxruntime_providers_cuda.so';
 
 /**
  * Where onnxruntime-node would load its CUDA provider from: next to its native
- * binding in bin/napi-v3/<platform>/<arch>/. The Linux library name is probed on
+ * binding in bin/napi-v6/<platform>/<arch>/. The Linux library name is probed on
  * every platform, so an unbundled cuda on win32/darwin always falls back to cpu.
  */
 function cudaProviderLibraryPath(probe: CudaProviderProbe): string {
@@ -176,7 +196,7 @@ function cudaProviderLibraryPath(probe: CudaProviderProbe): string {
   } catch {
     root = path.join('node_modules', 'onnxruntime-node');
   }
-  return path.join(root, 'bin', 'napi-v3', probe.platform, probe.arch, CUDA_PROVIDER_LIBRARY);
+  return path.join(root, 'bin', 'napi-v6', probe.platform, probe.arch, CUDA_PROVIDER_LIBRARY);
 }
 
 const hostCudaProviderProbe = (): CudaProviderProbe => ({

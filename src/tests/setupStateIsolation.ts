@@ -29,9 +29,8 @@
  * setupFiles run in the worker BEFORE the test file is imported, so the
  * defaults below are in place by the time any module memoizes config.
  *
- * Existing values are never overwritten — specs that deliberately exercise path
- * resolution (e.g. messagingDirResolution.spec.ts, stateRootImportOrder.spec.ts)
- * set their own and still win.
+ * Specs that deliberately exercise path resolution can set their own values
+ * after this setup runs.
  */
 import fs from 'fs';
 import os from 'os';
@@ -77,6 +76,7 @@ try {
   }
   process.env.LOCALAPPDATA = path.join(ROOT, 'localappdata');
   process.env.XDG_STATE_HOME = path.join(ROOT, 'xdg-state');
+  process.env.INDEX_SERVER_BACKUPS_DIR = path.join(ROOT, 'backups');
 
   // The messaging store is the one that leaked into a running server's
   // dashboard, so it is pinned explicitly rather than derived.

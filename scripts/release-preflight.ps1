@@ -212,11 +212,11 @@ try {
     # 6b. Dependency audits (#867, SR-02). release.yml publishes a tarball, which
     # skips prepublishOnly, so these are explicit gates here and in release.yml.
     Invoke-Gate 'Dependency audit (lockfile, prod, high+)' {
-        npm run audit --silent 2>&1 | Out-Host
+        npm run audit 2>&1 | Out-Host
     } -Remediation 'Update the vulnerable package (npm update <pkg> --package-lock-only) or add a targeted override; re-run `npm run audit`.'
 
     Invoke-Gate 'Consumer install audit (packed tarball, no overrides)' {
-        npm run audit:consumer --silent 2>&1 | Out-Host
+        npm run audit:consumer 2>&1 | Out-Host
     } -Remediation 'A user installing the tarball gets these advisories. Fix the dependency, or add a reviewed, expiring entry to .audit-consumer-allowlist.json.'
 
     Invoke-Gate 'Third-party licence notices current' {

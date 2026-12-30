@@ -1,18 +1,18 @@
 {
   "name": "@jagilber-org/index-server",
-  "version": "1.50.0-rc.1",
+  "version": "1.50.0",
   "sourceRoots": [
     "src",
     "scripts"
   ],
   "summary": {
-    "fileCount": 412,
-    "exportCount": 2054,
+    "fileCount": 413,
+    "exportCount": 2056,
     "classCount": 63,
     "interfaceCount": 512,
     "typeAliasCount": 149,
     "enumCount": 1,
-    "functionCount": 2216
+    "functionCount": 2218
   },
   "files": [
     {
@@ -2844,6 +2844,14 @@
             "fileURLToPath"
           ],
           "namespaceImport": null
+        },
+        {
+          "module": "./audit-lockfile.mjs",
+          "defaultImport": null,
+          "namedImports": [
+            "auditWithRetry"
+          ],
+          "namespaceImport": null
         }
       ],
       "exports": [
@@ -2924,6 +2932,97 @@
         }
       ],
       "constants": []
+    },
+    {
+      "path": "scripts/ci/audit-lockfile.mjs",
+      "imports": [
+        {
+          "module": "node:child_process",
+          "defaultImport": null,
+          "namedImports": [
+            "spawnSync"
+          ],
+          "namespaceImport": null
+        },
+        {
+          "module": "node:path",
+          "defaultImport": "path",
+          "namedImports": [],
+          "namespaceImport": null
+        },
+        {
+          "module": "node:url",
+          "defaultImport": null,
+          "namedImports": [
+            "fileURLToPath"
+          ],
+          "namespaceImport": null
+        }
+      ],
+      "exports": [
+        {
+          "name": "auditWithRetry",
+          "kinds": [
+            "FunctionDeclaration"
+          ]
+        },
+        {
+          "name": "RETRY_DELAYS_MS",
+          "kinds": [
+            "VariableDeclaration"
+          ]
+        }
+      ],
+      "classes": [],
+      "interfaces": [],
+      "typeAliases": [],
+      "enums": [],
+      "functions": [
+        {
+          "name": "npmAudit",
+          "isExported": false,
+          "isAsync": false,
+          "parameters": [
+            {
+              "name": "args",
+              "type": null,
+              "optional": false
+            },
+            {
+              "name": "cwd",
+              "type": null,
+              "optional": false
+            }
+          ],
+          "returnType": null
+        },
+        {
+          "name": "auditWithRetry",
+          "isExported": true,
+          "isAsync": false,
+          "parameters": [
+            {
+              "name": "args",
+              "type": null,
+              "optional": false
+            },
+            {
+              "name": "{ cwd, run = npmAudit, sleep = sleepSync, delays = RETRY_DELAYS_MS }",
+              "type": null,
+              "optional": true
+            }
+          ],
+          "returnType": null,
+          "description": "Run `npm audit`, retrying only while the audit endpoint itself fails."
+        }
+      ],
+      "constants": [
+        {
+          "name": "RETRY_DELAYS_MS",
+          "type": null,
+          "initializerKind": "ArrayLiteralExpression"
+        }
+      ]
     },
     {
       "path": "scripts/ci/clean-install-smoke.mjs",
@@ -46195,7 +46294,7 @@
             }
           ],
           "returnType": "string",
-          "description": "Where onnxruntime-node would load its CUDA provider from: next to its native\nbinding in bin/napi-v3/<platform>/<arch>/. The Linux library name is probed on\nevery platform, so an unbundled cuda on win32/darwin always falls back to cpu."
+          "description": "Where onnxruntime-node would load its CUDA provider from: next to its native\nbinding in bin/napi-v6/<platform>/<arch>/. The Linux library name is probed on\nevery platform, so an unbundled cuda on win32/darwin always falls back to cpu."
         },
         {
           "name": "resolveDevice",

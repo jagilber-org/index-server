@@ -10,6 +10,8 @@ interactive use.
 |--------|---------|
 | `audit-ci-artifacts.ps1` | Assert expected build artifacts are present after CI build |
 | `audit-ci-artifacts.sh` | Bash equivalent for Linux CI runners |
+| `audit-consumer-install.mjs` | Audit what a user gets from the packed tarball (`npm run audit:consumer`) |
+| `audit-lockfile.mjs` | Audit production dependencies in the lockfile, retrying when the audit endpoint fails (`npm run audit`) |
 | `clean-install-smoke.mjs` | Fresh `npm ci` + build + basic import smoke test |
 | `copilot-e2e.ps1` | Copilot agent end-to-end scenario runner |
 | `ggshield-with-retry.sh` | Run `ggshield` secret scan with automatic retry on transient failures |

@@ -97,7 +97,7 @@ describe('#791 B1: entries FTS5 tokenizes differently from the ranker keep JSON/
     expect(ids(at('checklist')), 'precondition: JSON finds the title-glued entry').toContain('title-glued');
     expect(ids(at('linting')), 'precondition: JSON finds the summary-glued entry').toContain('summary-glued');
     expect(ids(at('ops')), 'precondition: JSON finds the category-glued entry').toContain('category-glued');
-    const spy = vi.spyOn(SqliteStore.prototype, 'ftsMatchIds' as never);
+    const spy = vi.spyOn(SqliteStore.prototype, 'ftsMatchIds');
     use('sqlite');
     const sqlite = await run();
     expect(spy, 'the sqlite backend never queried FTS: the candidate filter is not in use').toHaveBeenCalled();

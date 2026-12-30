@@ -76,9 +76,9 @@ jobs:
     # 360-minute cap means a hung job holds real hardware, the supervisor slot
     # (Start-Runner.ps1 -MaxJobs 1 never exits) and the concurrency group.
     # cancel-in-progress does not cover this: it only fires when a NEW run
-    # arrives. Observed full run is ~5m36s; 20m sits inside the repo's own
-    # 10-25m band across the 17 existing timeout-minutes declarations.
-    timeout-minutes: 20
+    # arrives. Observed full run is ~5m36s. The dependency audit may wait up to
+    # 15m30s more when the feed proxy rate-limits it (audit-lockfile.mjs).
+    timeout-minutes: 30
     env:
       # The runner image bakes Node 22 and npm — no setup-node needed.
       # No dependency cache survives between ephemeral containers, so

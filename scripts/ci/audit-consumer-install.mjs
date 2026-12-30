@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { auditWithRetry } from './audit-lockfile.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const BLOCKING = new Set(['high', 'critical']);
@@ -80,8 +81,11 @@ function main() {
     // --ignore-scripts: the audit needs the resolved tree, not native postinstalls.
     const i = npm(['install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', tarball], { cwd: inst });
     if (i.status !== 0) throw new Error(`consumer install failed\n${i.out}`);
-    const a = npm(['audit', '--omit=dev', '--json', '--registry=https://registry.npmjs.org/'], { cwd: inst }); // advisories come from npmjs; a feed proxy has no audit endpoint
+    // Uses the configured registry, so a machine that must go through a feed proxy does.
+    const a = auditWithRetry(['--json'], { cwd: inst });
     const report = JSON.parse(a.stdout || '{}');
+    // An endpoint error also yields JSON, but no counts. Without this it would pass as clean.
+    if (!report.metadata?.vulnerabilities) throw new Error(`npm audit returned no report\n${a.out}`);
     const allowPath = path.join(repoRoot, '.audit-consumer-allowlist.json');
     const allowlist = fs.existsSync(allowPath) ? JSON.parse(fs.readFileSync(allowPath, 'utf8')) : { entries: [] };
     const { failures, accepted, expired } = evaluateAudit(report, allowlist);

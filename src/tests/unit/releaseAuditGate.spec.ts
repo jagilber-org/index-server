@@ -65,6 +65,53 @@ describe('consumer audit decision', () => {
   });
 });
 
+describe('audit endpoint errors', () => {
+  const endpointError = { status: 1, stdout: '{}', out: 'npm error audit endpoint returned an error' };
+  const clean = { status: 0, stdout: '{}', out: 'found 0 vulnerabilities' };
+  const vulnerable = { status: 1, stdout: '{}', out: '1 high severity vulnerability' };
+
+  async function audit(results: Array<typeof clean>) {
+    const mod = await import(pathToFileURL(path.join(root, 'scripts', 'ci', 'audit-lockfile.mjs')).href);
+    const slept: number[] = [];
+    let calls = 0;
+    const result = mod.auditWithRetry([], { run: () => results[calls++], sleep: (ms: number) => slept.push(ms), delays: [1, 2] });
+    return { result, calls, slept };
+  }
+
+  it('retries an endpoint error and returns the audit that succeeds', async () => {
+    const r = await audit([endpointError, clean]);
+    expect(r.result).toMatchObject({ status: 0, endpointError: false });
+    expect(r.slept).toEqual([1]);
+  });
+
+  it('still fails when the endpoint error persists', async () => {
+    const r = await audit([endpointError, endpointError, endpointError]);
+    expect(r.result).toMatchObject({ status: 1, endpointError: true });
+    expect(r.calls).toBe(3);
+  });
+
+  it('waits out the 15-minute limit within the CI job timeout', async () => {
+    const mod = await import(pathToFileURL(path.join(root, 'scripts/ci/audit-lockfile.mjs')).href);
+    const waited = mod.RETRY_DELAYS_MS.reduce((a: number, b: number) => a + b, 0) / 60_000;
+    expect(waited).toBeGreaterThan(15.2);
+    const wf = read('.github/workflows/ci-self-hosted.yml');
+    const job = wf.slice(wf.indexOf('  build-test:'), wf.indexOf('run: npm run audit'));
+    const timeout = Number(/timeout-minutes: (\d+)/.exec(job)?.[1]);
+    expect(timeout).toBeGreaterThanOrEqual(waited + 10);
+  });
+
+  it('does not retry a real finding', async () => {
+    const r = await audit([vulnerable]);
+    expect(r.result).toMatchObject({ status: 1, endpointError: false });
+    expect(r.calls).toBe(1);
+  });
+
+  it('neither audit script names a registry', () => {
+    for (const f of ['audit-lockfile.mjs', 'audit-consumer-install.mjs']) expect(read(`scripts/ci/${f}`), f).not.toContain('--registry');
+    expect(JSON.parse(read('package.json')).scripts.audit).toBe('node scripts/ci/audit-lockfile.mjs');
+  });
+});
+
 describe('audit gates are wired before anything is published', () => {
   it('release.yml audits the lockfile and the packed consumer install before the publish job', () => {
     const wf = read('.github/workflows/release.yml');

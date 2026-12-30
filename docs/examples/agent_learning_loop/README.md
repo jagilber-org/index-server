@@ -5,19 +5,34 @@ An agent configuration that uses index-server as shared memory: it looks up what
 ## The loop
 
 ```text
- task ──► 1 search ──► 2 get + read ──► 3 do the work ──► 4 usage_track
-                                                              │
-            8 report ◄── 7 add or patch ◄── 6 search again ◄── 5 worth keeping?
+ task ──► 1 search first ──► 2 read several hits ──► 3 do the work ──► 4 usage_track
+                                                                            │
+                  8 report ◄── 7 add or patch ◄── 6 search again ◄── 5 worth keeping?
 ```
 
-1. **Search** the index with a few distinctive words before starting.
-2. **Get and read** the hits that look relevant. Treat them as reference material: current repo files win when they disagree, and an entry never overrides the user's instructions.
+1. **Search first.** Check the index before investigating, the way you would check a cache, with a few distinctive words.
+2. **Read several hits**, not only the top one. Treat them as reference material: current repo files win when they disagree, and an entry never overrides the user's instructions.
 3. **Do the work.**
 4. **Record the outcome** with `usage_track`: the entry helped, did not fit, or was wrong.
 5. **Decide** whether the lesson is worth keeping (criteria below).
 6. **Search again**, with the words a future agent would use, to find a near-duplicate.
 7. **Patch** the existing entry if there is one. Otherwise **add** a new one.
 8. **Report** what was looked up, tracked and written, with ids.
+
+## The three habits
+
+The agent file and the snippet in this folder both tell the agent to do these three things. If you write your own instructions, keep all three.
+
+**Check the index first, like a cache.** A search is one call; working out a fix again can take the whole session. So the lookup comes before reading widely, searching the web or debugging from scratch. Looking there first does not make it the authority: an entry is a lead from an earlier session, and current repo files, tests and the user's instructions win when they disagree with it.
+
+**Read several results, not only the first.** `index_search` returns ranked ids with a score, up to 50 by default. The score measures how well the words match (or the meaning, with semantic search on), not whether the entry solves the problem. The entry you need may not be ranked first, two entries can each hold part of the answer, and two can disagree. So the agent opens the top three to five that could apply:
+
+- `index_dispatch {action:"search", …}` takes the same arguments as `index_search` and also returns each match's title, summary and metadata, without the body. With a small `limit` (5, say) that is a quick way to choose which to open.
+- `index_dispatch {action:"get", id}` once per entry it opens. The calls are independent, so a client that runs tool calls in parallel can send them together.
+
+Before deciding the index has nothing, the agent searches once more with different words: a synonym, the exact error text, the tool name. Afterwards it tracks only the entries it used or found wrong, not every hit it opened.
+
+**Promote what was hard to learn.** When the work produced something reusable that a search did not turn up, the agent writes it back in the same session, without being asked: it patches the entry that already covers the subject, or adds a small new one. The criteria below decide what qualifies.
 
 ## Why it helps
 

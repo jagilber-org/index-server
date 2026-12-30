@@ -1,6 +1,4 @@
 /**
- * @vitest-environment jsdom
- *
  * Epic #668 S10 seam row (Morpheus gate on #815): the REAL admin.revisions.js
  * against the REAL index_dispatch handler, in process. dashboardRevisionHistory
  * answers adminFetch from hand-written fixtures, and the Playwright rows run
@@ -19,6 +17,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import { JSDOM } from 'jsdom';
 import { getLocalHandler } from '../server/registry.js';
 import { reloadRuntimeConfig } from '../config/runtimeConfig.js';
 import { forceBootstrapConfirmForTests } from '../services/bootstrapGating.js';
@@ -28,6 +27,8 @@ import { resetAuditLogCache } from '../services/auditLog.js';
 type W = Window & typeof globalThis & Record<string, any>;
 type Rec = Record<string, any>;
 
+const window = new JSDOM('', { runScripts: 'outside-only' }).window as unknown as W;
+const { document, Event } = window;
 const MODULE = path.resolve(__dirname, '..', 'dashboard', 'client', 'js', 'admin.revisions.js');
 const ENV_KEYS = ['INDEX_SERVER_REVISION_HISTORY_ENABLED', 'INDEX_SERVER_DIR', 'INDEX_SERVER_MUTATION', 'INDEX_SERVER_AUTO_SEED', 'INDEX_SERVER_AUDIT_LOG', 'INDEX_SERVER_BACKUPS_DIR'];
 const TMP = path.join(process.cwd(), 'tmp');
@@ -98,6 +99,7 @@ describe('S10 seam: admin.revisions.js against the real index_dispatch (json)', 
   });
 
   afterAll(() => {
+    window.close();
     for (const k of ENV_KEYS) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
     reloadRuntimeConfig();
     resetAuditLogCache();
