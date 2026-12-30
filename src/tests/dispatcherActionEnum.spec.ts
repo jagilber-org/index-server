@@ -18,6 +18,7 @@ import { StdioFramingParser, buildContentLengthFrame } from './util/stdioFraming
 
 const SERVER = path.resolve(__dirname, '../../dist/server/index-server.js');
 const TIMEOUT = 10000;
+const STARTUP_TIMEOUT = 30000;
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -109,25 +110,34 @@ describe('Dispatcher Action Enum Validation', () => {
     env.INDEX_SERVER_DIR = tmpDir;
     env.INDEX_SERVER_MUTATION = '1'; // Enable mutations for testing
 
-    proc = spawn('node', [SERVER], { env });
+    proc = spawn(process.execPath, [SERVER], { env });
 
     proc.stdout?.setEncoding('utf8');
-    proc.stderr?.setEncoding('utf8');
+    proc.stderr?.resume();
 
     proc.stdout?.on('data', (chunk: string) => parser.push(chunk));
 
     // Wait for initialization
     send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0.0' } } });
-    await waitForResponse(1, TIMEOUT);
+    expect((await waitForResponse(1, STARTUP_TIMEOUT)).error).toBeUndefined();
 
     // Send initialized notification (no response expected)
     if (proc.stdin) {
       proc.stdin.write(buildContentLengthFrame({ jsonrpc: '2.0', method: 'notifications/initialized' }));
     }
 
-    // Give index time to initialize - increased for reliable index load
-    await new Promise(resolve => setTimeout(resolve, 1000));
-  }, TIMEOUT);
+    const deadline = Date.now() + STARTUP_TIMEOUT;
+    for (let id = 100; Date.now() < deadline; id++) {
+      send({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'health_check', arguments: {} } });
+      const response = await waitForResponse(id, Math.max(1, deadline - Date.now()));
+      expect(response.error).toBeUndefined();
+      const health = extractToolResult(response) as { catalog?: { reason?: string } } | undefined;
+      expect(health).toBeDefined();
+      if (health?.catalog?.reason !== 'catalog_preparing') return;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error('Dispatcher test catalog was still preparing at the startup deadline');
+  }, STARTUP_TIMEOUT * 2 + 1000);
 
   afterEach(async () => {
     if (proc && !proc.killed) {
@@ -383,24 +393,22 @@ describe('Dispatcher Tool Schema Validation', () => {
     const env = createCleanEnv();
     env.INDEX_SERVER_DIR = tmpDir;
 
-    proc = spawn('node', [SERVER], { env });
+    proc = spawn(process.execPath, [SERVER], { env });
 
     proc.stdout?.setEncoding('utf8');
-    proc.stderr?.setEncoding('utf8');
+    proc.stderr?.resume();
 
     proc.stdout?.on('data', (chunk: string) => parser.push(chunk));
 
     send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0.0' } } });
-    await waitForResponse(1, TIMEOUT);
+    expect((await waitForResponse(1, STARTUP_TIMEOUT)).error).toBeUndefined();
 
     // Send initialized notification (no response expected)
     if (proc.stdin) {
       proc.stdin.write(buildContentLengthFrame({ jsonrpc: '2.0', method: 'notifications/initialized' }));
     }
 
-    // Give index time to initialize - increased for reliable index load
-    await new Promise(resolve => setTimeout(resolve, 1000));
-  }, TIMEOUT);
+  }, STARTUP_TIMEOUT + 1000);
 
   afterEach(async () => {
     if (proc && !proc.killed) {

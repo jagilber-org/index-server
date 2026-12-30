@@ -16,6 +16,7 @@
 ARG BASE_IMAGE=node:24.24.0-alpine3.25
 FROM ${BASE_IMAGE} AS build
 
+ARG NPM_CONFIG_REGISTRY
 WORKDIR /app
 
 # Copy dependency manifests first (layer caching)

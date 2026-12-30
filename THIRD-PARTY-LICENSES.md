@@ -147,31 +147,31 @@ Versions are those this repository's `package-lock.json` resolves. A consumer's 
 Notes:
 
 - `@huggingface/transformers`: Local ML inference for semantic search. Always installed; `INDEX_SERVER_SEMANTIC_ENABLED` gates only whether it runs, and its default depends on the configuration profile. When it runs, inference is on-device; only the one-time model download is remote.
-- `onnxruntime-node`: Contains native libraries for every platform, including Microsoft `DirectML.dll` under `bin/napi-v3/win32/`, which is licensed under the proprietary DirectML licence for use on Windows and Xbox only. Container images built from the `Dockerfile` of this version do not contain it: the build deletes onnxruntime-node's `win32` and `darwin` directories, then fails if it finds any Windows or macOS native binary under `node_modules`. Images built from earlier versions do contain it.
+- `onnxruntime-node`: Contains native libraries for every platform, including Microsoft `DirectML.dll` in its `win32` directory, which is licensed under the proprietary DirectML licence for use on Windows and Xbox only. Container images built from the `Dockerfile` of this version do not contain it: the build deletes onnxruntime-node's `win32` and `darwin` directories, then fails if it finds any Windows or macOS native binary under `node_modules`. Images built from earlier versions do contain it.
 - `sharp` and the `@img/sharp-*` platform packages: The `@img/sharp-libvips-*` platform packages and the Windows `@img/sharp-win32-*` packages contain libvips, licensed LGPL-3.0-or-later and dynamically linked. Always installed as a dependency of `@huggingface/transformers`.
 - `sqlite-vec` and the `sqlite-vec-*` platform packages: Declare `MIT OR Apache`, which is not a valid SPDX identifier. Upstream ships `LICENSE-MIT` and `LICENSE-APACHE` (MIT OR Apache-2.0). The npm packages contain no licence file.
 
 | Licence (as declared) | Packages |
 |---|---|
-| MIT | 131 |
-| Apache-2.0 | 17 |
-| BSD-3-Clause | 16 |
-| ISC | 13 |
+| MIT | 127 |
+| Apache-2.0 | 18 |
+| BSD-3-Clause | 14 |
+| ISC | 12 |
 | LGPL-3.0-or-later | 10 |
 | MIT OR Apache | 6 |
 | Apache-2.0 AND LGPL-3.0-or-later | 3 |
 | (MIT OR CC0-1.0) | 1 |
 | 0BSD | 1 |
 | Apache-2.0 AND LGPL-3.0-or-later AND MIT | 1 |
-| BlueOak-1.0.0 | 1 |
 | BSD-2-Clause | 1 |
 
 | Package | Version | Licence (as declared) | Optional |
 |---|---|---|---|
 | @emnapi/runtime | 1.11.3 | MIT | yes |
 | @hono/node-server | 2.1.11 | MIT |  |
-| @huggingface/jinja | 0.5.8 | MIT |  |
-| @huggingface/transformers | 3.8.1 | Apache-2.0 |  |
+| @huggingface/jinja | 0.5.13 | MIT |  |
+| @huggingface/tokenizers | 0.2.0 | Apache-2.0 |  |
+| @huggingface/transformers | 4.3.2 | Apache-2.0 |  |
 | @img/colour | 1.1.0 | MIT |  |
 | @img/sharp-darwin-arm64 | 0.35.5 | Apache-2.0 | yes |
 | @img/sharp-darwin-x64 | 0.35.5 | Apache-2.0 | yes |
@@ -224,7 +224,7 @@ Notes:
 | @protobufjs/float | 1.0.2 | BSD-3-Clause |  |
 | @protobufjs/path | 1.1.2 | BSD-3-Clause |  |
 | @protobufjs/pool | 1.1.0 | BSD-3-Clause |  |
-| @protobufjs/utf8 | 1.1.1 | BSD-3-Clause |  |
+| @protobufjs/utf8 | 1.1.2 | BSD-3-Clause |  |
 | @types/node | 20.19.43 | MIT |  |
 | accepts | 2.0.0 | MIT |  |
 | adm-zip | 0.6.1 | MIT |  |
@@ -232,7 +232,6 @@ Notes:
 | ajv-formats | 2.1.1 | MIT |  |
 | ajv-formats | 3.0.1 | MIT |  |
 | body-parser | 2.4.0 | MIT |  |
-| boolean | 3.2.0 | MIT |  |
 | bytes | 3.1.2 | MIT |  |
 | call-bind-apply-helpers | 1.0.2 | MIT |  |
 | call-bound | 1.0.4 | MIT |  |
@@ -250,14 +249,12 @@ Notes:
 | define-properties | 1.2.1 | MIT |  |
 | depd | 2.0.0 | MIT |  |
 | detect-libc | 2.1.2 | Apache-2.0 |  |
-| detect-node | 2.1.0 | MIT |  |
 | dunder-proto | 1.0.1 | MIT |  |
 | ee-first | 1.1.1 | MIT |  |
 | encodeurl | 2.0.0 | MIT |  |
 | es-define-property | 1.0.1 | MIT |  |
 | es-errors | 1.3.0 | MIT |  |
 | es-object-atoms | 1.1.2 | MIT |  |
-| es6-error | 4.1.1 | MIT |  |
 | escape-html | 1.0.3 | MIT |  |
 | escape-string-regexp | 4.0.0 | MIT |  |
 | etag | 1.8.1 | MIT |  |
@@ -277,7 +274,7 @@ Notes:
 | function-bind | 1.1.2 | MIT |  |
 | get-intrinsic | 1.3.0 | MIT |  |
 | get-proto | 1.0.1 | MIT |  |
-| global-agent | 3.0.0 | BSD-3-Clause |  |
+| global-agent | 4.1.11 | BSD-3-Clause |  |
 | globalthis | 1.0.4 | MIT |  |
 | gopd | 1.2.0 | MIT |  |
 | guid-typescript | 1.0.9 | ISC |  |
@@ -295,10 +292,9 @@ Notes:
 | jose | 6.2.3 | MIT |  |
 | json-schema-traverse | 1.0.0 | MIT |  |
 | json-schema-typed | 8.0.2 | BSD-2-Clause |  |
-| json-stringify-safe | 5.0.1 | ISC |  |
 | jsonc-parser | 3.3.1 | MIT |  |
 | long | 5.3.2 | Apache-2.0 |  |
-| matcher | 3.0.0 | MIT |  |
+| matcher | 4.0.0 | MIT |  |
 | math-intrinsics | 1.1.0 | MIT |  |
 | media-typer | 1.1.0 | MIT |  |
 | merge-descriptors | 2.0.0 | MIT |  |
@@ -312,10 +308,10 @@ Notes:
 | object-keys | 1.1.1 | MIT |  |
 | on-finished | 2.4.1 | MIT |  |
 | once | 1.4.0 | ISC |  |
-| onnxruntime-common | 1.21.0 | MIT |  |
-| onnxruntime-common | 1.22.0-dev.20250409-89f8206ba4 | MIT |  |
-| onnxruntime-node | 1.21.0 | MIT |  |
-| onnxruntime-web | 1.22.0-dev.20250409-89f8206ba4 | MIT |  |
+| onnxruntime-common | 1.30.0 | MIT |  |
+| onnxruntime-common | 1.31.0-dev.20260911-2a43ec07e | MIT |  |
+| onnxruntime-node | 1.30.0 | MIT |  |
+| onnxruntime-web | 1.31.0-dev.20260914-8d85527a0 | MIT |  |
 | parseurl | 1.3.3 | MIT |  |
 | path-key | 3.1.1 | MIT |  |
 | path-to-regexp | 8.4.2 | MIT |  |
@@ -329,14 +325,12 @@ Notes:
 | re2js | 2.11.0 | MIT |  |
 | require-from-string | 2.0.2 | MIT |  |
 | ret | 0.5.0 | MIT |  |
-| roarr | 2.15.4 | BSD-3-Clause |  |
 | router | 2.2.0 | MIT |  |
 | safe-regex2 | 5.1.2 | MIT |  |
 | safer-buffer | 2.1.2 | MIT |  |
 | semver | 7.8.6 | ISC |  |
-| semver-compare | 1.0.0 | MIT |  |
 | send | 1.2.1 | MIT |  |
-| serialize-error | 7.0.1 | MIT |  |
+| serialize-error | 8.1.0 | MIT |  |
 | serve-static | 2.2.1 | MIT |  |
 | setprototypeof | 1.2.0 | ISC |  |
 | sharp | 0.35.5 | Apache-2.0 |  |
@@ -348,7 +342,6 @@ Notes:
 | side-channel-weakmap | 1.0.2 | MIT |  |
 | signal-exit | 4.1.0 | ISC |  |
 | smol-toml | 1.9.1 | BSD-3-Clause |  |
-| sprintf-js | 1.1.3 | BSD-3-Clause |  |
 | sqlite-vec | 0.1.9 | MIT OR Apache |  |
 | sqlite-vec-darwin-arm64 | 0.1.9 | MIT OR Apache | yes |
 | sqlite-vec-darwin-x64 | 0.1.9 | MIT OR Apache | yes |
@@ -356,10 +349,9 @@ Notes:
 | sqlite-vec-linux-x64 | 0.1.9 | MIT OR Apache | yes |
 | sqlite-vec-windows-x64 | 0.1.9 | MIT OR Apache | yes |
 | statuses | 2.0.2 | MIT |  |
-| tar | 8.1.7 | BlueOak-1.0.0 |  |
 | toidentifier | 1.0.1 | MIT |  |
 | tslib | 2.8.1 | 0BSD | yes |
-| type-fest | 0.13.1 | (MIT OR CC0-1.0) |  |
+| type-fest | 0.20.2 | (MIT OR CC0-1.0) |  |
 | type-is | 2.1.0 | MIT |  |
 | undici-types | 6.21.0 | MIT |  |
 | unpipe | 1.0.0 | MIT |  |
@@ -3948,7 +3940,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
   defined by the Mozilla Public License, v. 2.0.
 ~~~~
 
-### es-toolkit 1.46.1
+### es-toolkit 1.54.0
 
 - Licence: MIT
 - Source: https://github.com/toss/es-toolkit
@@ -3959,11 +3951,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 ~~~~text
 MIT License
 
-Copyright (c) 2024 Viva Republica, Inc
-
-Copyright OpenJS Foundation and other contributors
-
-Parts of the test suite and compatibility layer in `es-toolkit/compat` are derived from Lodash (https://github.com/lodash/lodash) by the OpenJS Foundation (https://openjsf.org/) and Underscore.js by Jeremy Ashkenas, DocumentCloud and Investigative Reporters & Editors (http://underscorejs.org/)
+Copyright (c) 2024 Viva Republica, Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -3982,6 +3970,50 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+~~~~
+
+`NOTICE`:
+
+~~~~text
+es-toolkit
+
+Parts of the test suite and compatibility layer in es-toolkit/compat are
+derived from Lodash (https://github.com/lodash/lodash).
+
+Lodash copyright notice and MIT permission notice:
+
+Copyright OpenJS Foundation and other contributors <https://openjsf.org/>
+
+Based on Underscore.js, copyright Jeremy Ashkenas,
+DocumentCloud and Investigative Reporters & Editors <http://underscorejs.org/>
+
+This software consists of voluntary contributions made by many
+individuals. For exact contribution history, see the revision history
+available at https://github.com/lodash/lodash
+
+The following license applies to all parts of this software except as
+documented below:
+
+====
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~~
 
 ### fastdom 1.0.12

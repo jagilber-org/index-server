@@ -92,7 +92,9 @@ describe('#867 S5: usage counters are merged once, even when the first start cou
   });
 
   it('the first start finds the snapshot beside the catalog when the working directory has none', () => {
-    delete process.env.INDEX_SERVER_USAGE_SNAPSHOT_PATH; // cwd/data/usage-snapshot.json: not there
+    const workingDir = fs.mkdtempSync(path.join(root, 'cwd-'));
+    vi.spyOn(process, 'cwd').mockReturnValue(workingDir);
+    delete process.env.INDEX_SERVER_USAGE_SNAPSHOT_PATH;
     writeRecord('a');
     const beside = path.join(root, 'data', 'usage-snapshot.json'); // <dirname(INDEX_SERVER_DIR)>/data
     fs.writeFileSync(beside, JSON.stringify({ a: { usageCount: 3, retrievedCount: 3, appliedCount: 0 } }));

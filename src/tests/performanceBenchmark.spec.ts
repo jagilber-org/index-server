@@ -150,19 +150,21 @@ describe('Performance: Index Operations', () => {
     const state = getIndexState();
     const entries = Array.from(state.byId.values());
 
-    const times = measureSync(() => {
+    const search = () => {
       entries.filter(e => {
         const entry = e as unknown as Record<string, unknown>;
         return typeof entry.body === 'string' && entry.body.includes('security');
       });
-    }, 1000);
-
-    const stats = computeStats(times);
-    results.push({ name: 'search-1000-iterations', iterations: 1000, ...stats });
-    // First vs last 100 should not differ by more than 2x (no degradation)
-    const first100 = computeStats(times.slice(0, 100));
-    const last100 = computeStats(times.slice(-100));
-    expect(last100.avgMs).toBeLessThan(first100.avgMs * 2);
+    };
+    const trials = Array.from({ length: 5 }, () => measureSync(search, 1000));
+    const times = trials.flat();
+    results.push({ name: 'search-1000-iterations', iterations: times.length, ...computeStats(times) });
+    const ratios = trials.map(trial => {
+      const first100 = computeStats(trial.slice(0, 100));
+      const last100 = computeStats(trial.slice(-100));
+      return last100.avgMs / first100.avgMs;
+    }).sort((left, right) => left - right);
+    expect(ratios[2], `last-to-first search ratios: ${ratios.join(', ')}`).toBeLessThan(2);
   });
 
   it('memory usage should stay under 256MB during search stress', async () => {

@@ -6,9 +6,8 @@
  * copies prebuilt browser bundles into dist/dashboard/client. Shipping it as a
  * runtime dependency made every `npm install -g` carry it for nothing.
  *
- * The override pins onnxruntime-node's `tar` to a release outside the open
- * node-tar advisories for installs rooted in this repo (CI, deploys). It does
- * not reach consumers: npm ignores a dependency's `overrides`.
+ * The production lockfile must not contain `tar`. A root override cannot
+ * enforce this for consumers, so the packed install is audited separately.
  */
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
@@ -24,8 +23,11 @@ describe('release dependency policy', () => {
     expect(Object.keys(pkg.devDependencies ?? {})).toContain('@mermaid-js/layout-elk');
   });
 
-  it('pins onnxruntime-node tar outside the node-tar advisory range', () => {
-    expect(pkg.overrides?.['onnxruntime-node']?.tar).toMatch(/^\^?8\.(1\.\d+|[2-9]\.\d+)$/);
+  it('keeps tar out of the production dependency tree', () => {
+    const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
+    const runtimeTar = Object.entries(lock.packages as Record<string, { dev?: boolean }>)
+      .filter(([name, entry]) => /(?:^|\/)node_modules\/tar$/.test(name) && !entry.dev);
+    expect(runtimeTar).toEqual([]);
   });
 
   it('no server-side source imports mermaid or layout-elk at runtime', () => {

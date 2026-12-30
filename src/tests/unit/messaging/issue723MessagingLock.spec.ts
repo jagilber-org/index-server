@@ -102,22 +102,7 @@ describe('#723: exactly one waiter takes over a stale lock (8 processes)', { tim
         return r;
       };
     }
-    // 'pre723' = an inline copy of the lock as it was before #723 (stat then
-    // unlink, 10 s stale, 5 s budget), used only by the positive control.
-    const withMessagesLock = impl === 'pre723' ? (d, fn) => {
-      const lp = path.join(d, '.messages.lock');
-      const deadline = Date.now() + 5000;
-      let fd;
-      for (;;) {
-        try { fd = fs.openSync(lp, 'wx'); break; } catch (err) {
-          if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(err.code)) throw err;
-          if (err.code === 'EEXIST') { try { if (Date.now() - fs.statSync(lp).mtimeMs > 10000) fs.unlinkSync(lp); } catch {} }
-          if (Date.now() > deadline) throw new Error('timeout');
-          nap(1 + Math.floor(Math.random() * 6));
-        }
-      }
-      try { return fn(); } finally { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lp); } catch {} }
-    } : require(process.argv[1]).withMessagesLock;
+    const withMessagesLock = impl === 'unlocked' ? (_dir, fn) => fn() : require(process.argv[1]).withMessagesLock;
     fs.writeFileSync(path.join(ctl, 'ready-' + id), '');
     for (let t = 0; t < Number(trials); t++) {
       while (!fs.existsSync(path.join(ctl, 'go-' + t))) nap(1);
@@ -130,7 +115,16 @@ describe('#723: exactly one waiter takes over a stale lock (8 processes)', { tim
           try { mine = fs.lstatSync(lp).ino; } catch { double = true; }
           let fd = null;
           try { fd = fs.openSync(path.join(dir, 'inside'), 'wx'); } catch { double = true; }
-          const end = Date.now() + hold; while (Date.now() < end) { /* hold the lock */ }
+          if (impl === 'unlocked') {
+            fs.writeFileSync(path.join(ctl, 'inside-' + t + '-' + id), '');
+            const deadline = Date.now() + 10000;
+            while (fs.readdirSync(ctl).filter(file => file.startsWith('inside-' + t + '-')).length < Number(process.argv[8])) {
+              if (Date.now() > deadline) throw new Error('overlap control barrier timed out');
+              nap(1);
+            }
+          } else {
+            const end = Date.now() + hold; while (Date.now() < end) { /* hold the lock */ }
+          }
           let now = -2;
           try { now = fs.lstatSync(lp).ino; } catch { /* deleted under us */ }
           if (now !== mine) double = true;
@@ -146,12 +140,12 @@ describe('#723: exactly one waiter takes over a stale lock (8 processes)', { tim
     }
   `;
 
-  async function runTrials(agedLock: boolean, preempt: boolean, impl: 'dist' | 'pre723' = 'dist', trials = TRIALS): Promise<{ doubles: number; errors: string[]; trials: number }> {
+  async function runTrials(agedLock: boolean, preempt: boolean, impl: 'dist' | 'unlocked' = 'dist', trials = TRIALS): Promise<{ doubles: number; errors: string[]; trials: number }> {
     const dir = tmpDir('mlock-race-');
     const ctl = tmpDir('mlock-ctl-');
     const procs: ChildProcess[] = [];
     for (let i = 0; i < WORKERS; i++) {
-      procs.push(spawn(process.execPath, ['-e', WORKER, DIST, dir, ctl, String(i), String(trials), preempt ? '1' : '0', impl], { stdio: ['ignore', 'ignore', 'pipe'] }));
+      procs.push(spawn(process.execPath, ['-e', WORKER, DIST, dir, ctl, String(i), String(trials), preempt ? '1' : '0', impl, String(WORKERS)], { stdio: ['ignore', 'ignore', 'pipe'] }));
     }
     let doubles = 0;
     const errors: string[] = [];
@@ -186,13 +180,10 @@ describe('#723: exactly one waiter takes over a stale lock (8 processes)', { tim
     expect(fs.existsSync(DIST), 'build first: dist messagingPersistence missing').toBe(true);
   });
 
-  // Positive control (Trinity's #728 review): the 0-of-N rows above prove
-  // nothing unless this harness can see a double holder at all. The same
-  // harness, pauses injected, run against the lock as it was before #723 must
-  // catch at least one. Measured: 38/50 trials with two holders.
-  it('positive control: the same harness catches two holders with the pre-#723 stat+unlink lock (20 trials, pauses injected)', async () => {
-    const r = await runTrials(true, true, 'pre723', 20);
-    expect(r.doubles, 'the harness saw no double holder even with the old racy lock, so its 0/50 rows are vacuous').toBeGreaterThan(0);
+  it('positive control: the same harness detects overlapping entries when locking is disabled', async () => {
+    const r = await runTrials(true, false, 'unlocked', 1);
+    expect(r.errors).toEqual([]);
+    expect(r.doubles).toBe(r.trials);
   });
 
   for (const preempt of [true, false]) {

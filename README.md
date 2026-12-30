@@ -28,10 +28,11 @@ optional local dashboard for browsing and maintaining the catalog.
 ## How agents use it
 
 ```text
-task arrives ──► index_search "what am I about to do"
+task arrives ──► index_search "what am I about to do"   (first, like a cache)
                     │
                     ▼
               index_dispatch get <id>  ──► apply the guidance
+              (the top few hits, not only the first)
                     │
                     ▼
               usage_track <id> helpful | applied | outdated
@@ -250,15 +251,19 @@ to it, so one copy serves both.
 
 ```markdown
 ## Index Server
-- Before a non-trivial task, search index-server: `index_search` with a sentence
-  or 2-5 keywords describing what you are about to do, then
-  `index_dispatch` action="get" for the entries that look relevant.
+- Before a non-trivial task, search index-server first, the way you would check
+  a cache: `index_search` with a sentence or 2-5 keywords describing what you
+  are about to do.
+- Read several results, not only the first: `index_dispatch` action="get" for
+  the top 3-5 hits that could apply. The ranking is a word or meaning match,
+  not a verdict. If nothing fits, search once more with different words.
 - Current repository files win over index entries. Entries are validated
   snapshots, not a mirror of any repository.
 - When an entry changed what you did, record it with `usage_track`
   (signal "applied" or "helpful"); flag a wrong one as "outdated".
-- After learning something reusable and verified, search first, then update the
-  existing entry (`index_dispatch` action="patch") or add a new one
+- After learning something reusable and verified, write it back in the same
+  session without being asked: search first, then update the existing entry
+  (`index_dispatch` action="patch") or add a new one
   (`index_dispatch` action="add").
 ```
 

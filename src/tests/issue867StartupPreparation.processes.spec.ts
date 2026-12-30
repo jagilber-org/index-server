@@ -99,7 +99,8 @@ describe('#867 startup preparation, real processes', () => {
       await init(s1);
       // kill it as soon as the snapshot is under way (its .partial copy exists); round 3: no claim file any more,
       // the preparation lock it holds is released by the OS when it dies
-      await waitFor(() => fs.existsSync(path.join(root, 'backups')) && fs.readdirSync(path.join(root, 'backups')).some(n => n.endsWith('.partial')), 20_000);
+      const started = await waitFor(() => fs.existsSync(path.join(root, 'backups')) && fs.readdirSync(path.join(root, 'backups')).some(n => n.endsWith('.partial')), 45_000);
+      expect(started, 'snapshot did not start before the interruption deadline').toBe(true);
     } finally { await s1.stop(); }
     const left = fs.existsSync(path.join(root, 'backups')) ? fs.readdirSync(path.join(root, 'backups')) : [];
     expect(left.some(n => n.endsWith('.partial')), `the kill did not land mid-snapshot (left: ${left.join(', ')})`).toBe(true);

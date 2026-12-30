@@ -1,6 +1,6 @@
 // Minimal Vitest custom reporter emitting a consolidated JSON summary for CI artifact upload.
 // Produces: test-results/results.json (one file) with high-level pass/fail stats and failed test details.
-import type { Reporter, Vitest, File } from 'vitest';
+import type { Reporter, Vitest, TestModule } from 'vitest/node' with { 'resolution-mode': 'import' };
 import fs from 'fs';
 import path from 'path';
 
@@ -10,21 +10,19 @@ export default class JsonResultsReporter implements Reporter {
     try { fs.mkdirSync('test-results', { recursive: true }); } catch { /* ignore */ }
     ctx.logger.log('[jsonResultsReporter] initialized');
   }
-  // Conform to Reporter interface: onFinished(files, errors, coverage?)
-  // We derive minimal stats here; ignore 'errors' array (failures already inside files).
-  onFinished(files: File[], _errors: unknown[]): void | Promise<void> {
+  onTestRunEnd(files: readonly TestModule[]): void {
     try {
-      const failedFiles = files.filter(f => f.result?.state === 'fail');
+      const failedFiles = files.filter(file => file.state() === 'failed');
       const summary = {
         fileCount: files.length,
         failedFileCount: failedFiles.length,
-        passedFileCount: files.filter(f => f.result?.state === 'pass').length,
-        testFailures: failedFiles.flatMap(f => (f.tasks || []).filter(t => t.result?.state === 'fail').map(t => {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const firstErr = (t.result as any)?.errors?.[0];
+        passedFileCount: files.filter(file => file.state() === 'passed').length,
+        testFailures: failedFiles.flatMap(file => Array.from(file.children.allTests('failed'), test => {
+          const result = test.result();
+          const firstErr = result.state === 'failed' ? result.errors[0] : undefined;
           return {
-            name: t.name,
-            file: f.name,
+            name: test.name,
+            file: file.relativeModuleId,
             error: firstErr ? {
               message: firstErr.message,
               stack: typeof firstErr.stack === 'string' ? firstErr.stack.split('\n').slice(0,10).join('\n') : undefined

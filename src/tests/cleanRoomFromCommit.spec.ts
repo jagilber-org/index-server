@@ -164,6 +164,8 @@ describe('clean room is built from committed files', () => {
     expect(new Set(budgets(release))).toEqual(new Set(['15']));
     expect(new Set(budgets(ci))).toEqual(new Set(['15']));
     expect(release).toMatch(/npm run test:unit/);
+    // On the public mirror the release is gated on the full suite, the command ci.yml runs on a push to main.
+    expect(release).toMatch(/github\.repository_owner \}\}" = "jagilber-org" \]; then\s+echo "Public mirror: full suite with coverage"\s+npm run coverage:ci 2>&1 \| tee test-results\/test-output\.log/);
     expect(ci).toMatch(/npm run test:unit 2>&1 \| tee test-results\/release-unit-output\.log/);
   });
 

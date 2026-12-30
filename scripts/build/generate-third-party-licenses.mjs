@@ -121,7 +121,7 @@ const RUNTIME_NOTES = [
   {
     label: '`onnxruntime-node`',
     match: (n) => n === 'onnxruntime-node',
-    note: 'Contains native libraries for every platform, including Microsoft `DirectML.dll` under `bin/napi-v3/win32/`, which is licensed under the proprietary DirectML licence for use on Windows and Xbox only. Container images built from the `Dockerfile` of this version do not contain it: the build deletes onnxruntime-node\'s `win32` and `darwin` directories, then fails if it finds any Windows or macOS native binary under `node_modules`. Images built from earlier versions do contain it.',
+    note: 'Contains native libraries for every platform, including Microsoft `DirectML.dll` in its `win32` directory, which is licensed under the proprietary DirectML licence for use on Windows and Xbox only. Container images built from the `Dockerfile` of this version do not contain it: the build deletes onnxruntime-node\'s `win32` and `darwin` directories, then fails if it finds any Windows or macOS native binary under `node_modules`. Images built from earlier versions do contain it.',
   },
   {
     label: '`sharp` and the `@img/sharp-*` platform packages',

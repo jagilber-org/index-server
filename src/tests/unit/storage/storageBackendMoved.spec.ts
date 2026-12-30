@@ -18,6 +18,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   persistStorageBackendChoice, resetStorageBackendChoiceCache, CATALOG_MARKER, CANONICAL_SEED_IDS, type StorageBackendInputs,
 } from '../../../config/storageBackendChoice';
@@ -129,7 +130,7 @@ describe('a moved, renamed or copied catalog folder', () => {
  * folder's marker finds it.
  */
 describe('the whole data folder moved (state root and catalog together)', () => {
-  it.each([['unset'], ['sqlite']] as const)('env=%s: every entry is still shown, on the same database', (env) => {
+  it.each([['unset'], ['sqlite']] as const)('env=%s: every entry is still shown, on the same database', async (env) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'backend-rootmove-'));
     try {
       const oldRoot = path.join(tmp, 'old');
@@ -142,7 +143,17 @@ describe('the whole data folder moved (state root and catalog together)', () => 
       rows(first.choice.sqlitePath, [...CANONICAL_SEED_IDS, ...M]);
       resetStorageBackendChoiceCache();
       persistStorageBackendChoice(at(oldRoot), { mutationEnabled: true }); // a later start writes the marker
-      fs.renameSync(oldRoot, newRoot);
+      const deadline = Date.now() + 2000;
+      for (;;) {
+        try {
+          await fs.promises.rename(oldRoot, newRoot);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(code ?? '') || Date.now() >= deadline) throw error;
+          await delay(50);
+        }
+      }
       resetStorageBackendChoiceCache();
       const moved = persistStorageBackendChoice(at(newRoot), { mutationEnabled: true }).choice;
       expect(moved.backend).toBe('sqlite');

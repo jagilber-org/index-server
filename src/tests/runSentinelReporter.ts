@@ -1,4 +1,4 @@
-import type { Reporter, Vitest, File } from 'vitest';
+import type { Reporter, TestModule } from 'vitest/node' with { 'resolution-mode': 'import' };
 import fs from 'fs';
 import path from 'path';
 
@@ -6,29 +6,17 @@ import path from 'path';
 // Provides both a unique marker and stable file names for polling automation.
 export default class RunSentinelReporter implements Reporter {
   start = Date.now();
-  ctx!: Vitest;
-  onInit(ctx: Vitest){
-    this.ctx = ctx;
-  }
-  onFinished(files: File[], errors: unknown[]) {
+  onTestRunEnd(files: readonly TestModule[], errors: readonly unknown[]) {
     const end = Date.now();
     const durationMs = end - this.start;
     const root = process.cwd();
     // Derive aggregate test stats
     let testsTotal = 0;
     let testsFailed = 0;
-    type TaskNode = File & { tasks?: TaskNode[] } | { type: string; tasks?: TaskNode[]; result?: { state?: string } };
-    for (const f of files){
-      const stack: TaskNode[] = [f as TaskNode];
-      while(stack.length){
-        const t = stack.pop()!;
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        if((t as any).type === 'test'){
-          testsTotal++;
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          if((t as any).result?.state === 'fail') testsFailed++;
-        }
-        if(t.tasks) stack.push(...t.tasks);
+    for (const file of files) {
+      for (const test of file.children.allTests()) {
+        testsTotal++;
+        if (test.result().state === 'failed') testsFailed++;
       }
     }
     const summary = {
@@ -37,7 +25,7 @@ export default class RunSentinelReporter implements Reporter {
       durationMs,
       node: process.version,
       filesTotal: files.length,
-      filesFailed: files.filter(f=>f.result?.state==='fail').length,
+      filesFailed: files.filter(file => file.state() === 'failed').length,
       testsTotal,
       testsFailed,
       errors: errors.length,

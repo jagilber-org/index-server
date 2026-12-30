@@ -11,9 +11,9 @@ The image contains a build of libvips and the libraries it bundles, in node_modu
 Corresponding Source: the build scripts for this build, and the pinned version and source location of libvips and of every bundled library, are at
   https://github.com/lovell/sharp-libvips/tree/v1.3.4
 
-2. ONNX Runtime (onnxruntime-node 1.21.0)
+2. ONNX Runtime (onnxruntime-node 1.30.0)
 
-Copyright (c) Microsoft Corporation. Licensed under the MIT License, reproduced in /app/licenses/onnxruntime-LICENSE.txt. Notices for third-party code compiled into its native libraries are in /app/licenses/onnxruntime-ThirdPartyNotices.txt. Both are reproduced from https://github.com/microsoft/onnxruntime at tag v1.21.0. The Windows and macOS libraries of this package, including Microsoft DirectML.dll, are not in this image.
+Copyright (c) Microsoft Corporation. Licensed under the MIT License, reproduced in /app/licenses/onnxruntime-LICENSE.txt. Notices for third-party code compiled into its native libraries are in /app/licenses/onnxruntime-ThirdPartyNotices.txt. Both are reproduced from https://github.com/microsoft/onnxruntime at tag v1.30.0. The Windows and macOS libraries of this package, including Microsoft DirectML.dll, are not in this image.
 
 3. sqlite-vec (sqlite-vec and sqlite-vec-linux-<arch> 0.1.9)
 

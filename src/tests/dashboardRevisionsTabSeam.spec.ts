@@ -1,6 +1,4 @@
 /**
- * @vitest-environment jsdom
- *
  * #842 seam row: the REAL admin.revisions.tab.js (and the shared
  * admin.revisions.js) against the REAL routes over HTTP — GET
  * /api/revisions/catalog and POST /api/tools/index_dispatch on an express app
@@ -17,6 +15,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
+import { JSDOM } from 'jsdom';
 import { getLocalHandler } from '../server/registry.js';
 import { reloadRuntimeConfig } from '../config/runtimeConfig.js';
 import { forceBootstrapConfirmForTests } from '../services/bootstrapGating.js';
@@ -24,10 +23,13 @@ import { ensureLoaded, invalidate, touchIndexVersion } from '../services/indexCo
 import { resetAuditLogCache } from '../services/auditLog.js';
 import { createRevisionsRoutes } from '../dashboard/server/routes/revisions.routes.js';
 import { createToolsRoutes } from '../dashboard/server/routes/tools.routes.js';
+import { requestLoopback } from './util/loopbackHttp.js';
 
 type W = Window & typeof globalThis & Record<string, any>;
 type Rec = Record<string, any>;
 
+const window = new JSDOM('', { runScripts: 'outside-only' }).window as unknown as W;
+const { document, DOMParser, Event } = window;
 const CLIENT = path.resolve(__dirname, '..', 'dashboard', 'client');
 const ENV_KEYS = ['INDEX_SERVER_REVISION_HISTORY_ENABLED', 'INDEX_SERVER_REVISION_MAX_PER_ENTRY', 'INDEX_SERVER_DIR', 'INDEX_SERVER_MUTATION', 'INDEX_SERVER_AUTO_SEED', 'INDEX_SERVER_AUDIT_LOG', 'INDEX_SERVER_BACKUPS_DIR', 'INDEX_SERVER_ADMIN_API_KEY'];
 const TMP = path.join(process.cwd(), 'tmp');
@@ -53,21 +55,19 @@ async function write(id: string, body: string, overwrite: boolean): Promise<void
 }
 
 /** adminFetch over real HTTP to the real routers (node http: independent of the jsdom fetch). */
-function realFetch(url: string, init: Rec = {}): Promise<Rec> {
+async function realFetch(url: string, init: Rec = {}): Promise<Rec> {
   if (init.body) posted.push(JSON.parse(init.body));
-  return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, path: url, method: init.method || 'GET', headers: init.headers || {} }, (res) => {
-      let text = '';
-      res.on('data', (c: Buffer) => { text += c.toString(); });
-      res.on('end', () => {
-        if (init.body && JSON.parse(init.body).dryRun === false) refresh(); // the tools bridge does not reload the index in-process
-        resolve({ ok: (res.statusCode ?? 0) < 300, status: res.statusCode, json: async () => JSON.parse(text) });
-      });
-    });
-    req.on('error', reject);
-    if (init.body) req.write(init.body);
-    req.end();
+  const method = init.method || 'GET';
+  const response = await requestLoopback({
+    url: `http://127.0.0.1:${port}${url}`,
+    method,
+    headers: init.headers,
+    body: init.body,
+    attempts: method === 'GET' ? 3 : 1,
+    timeoutMs: method === 'GET' ? 2000 : 5000,
   });
+  if (init.body && JSON.parse(init.body).dryRun === false) refresh();
+  return { ok: response.status >= 200 && response.status < 300, status: response.status, json: async () => JSON.parse(response.body) };
 }
 
 const q = (sel: string): HTMLElement | null => document.querySelector(sel);
@@ -100,6 +100,7 @@ describe('#842 seam: Revisions tab against the real catalog route and index_disp
   });
 
   afterAll(() => {
+    window.close();
     for (const k of ENV_KEYS) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
     reloadRuntimeConfig();
     resetAuditLogCache();
@@ -175,7 +176,7 @@ describe('#842 seam: Revisions tab against the real catalog route and index_disp
   it('preview lists the real dry run; a confirmed prune deletes exactly that through the real handler', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 2 * 366 * 86_400_000 });
     mount();
-    await until(() => expect(q('[data-revtab-pending] .value')!.textContent).toBe('3'));
+    await until(() => expect(q('[data-revtab-pending] .value')?.textContent, q('#revisions-section')?.textContent ?? '').toBe('3'));
     click('[data-revtab-preview]');
     await until(() => expect(q('[data-revtab-would="seam-gone"]')).not.toBeNull());
     expect(q('[data-revtab-would="seam-live"]')!.textContent).toBe('seam-liver1');

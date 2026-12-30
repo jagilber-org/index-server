@@ -17,7 +17,8 @@
  *               BD-2 (no hardcoded secrets), TS-9 (test real code)
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { execFileSync, execSync, ExecSyncOptions } from 'child_process';
+import { exec, execFile, execFileSync, execSync, ExecSyncOptions } from 'child_process';
+import { promisify } from 'util';
 import fs from 'fs';
 import path from 'path';
 
@@ -25,6 +26,12 @@ const IMAGE_NAME = 'index-server:test';
 const CONTAINER_NAME = 'index-server-security-test';
 const TEST_PORT = 18787;
 const EXEC_OPTS: ExecSyncOptions = { stdio: 'pipe', timeout: 60_000 };
+// The image build and container start run asynchronously. Run with execSync they held this worker's event loop
+// for the whole build, longer than vitest's fixed 60 s worker RPC timeout, and a run with every test passing
+// ended in `Timeout calling "onTaskUpdate"` (#614). Measured: the timeout came from this file's worker.
+const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+const sleep = (ms: number): Promise<void> => new Promise(resolve => { setTimeout(resolve, ms); });
 
 function dockerAvailable(): boolean {
   try {
@@ -43,10 +50,17 @@ describe.skipIf(!dockerAvailable())('Docker Image Security', () => { // SKIP_OK:
   let containerReady = false;
   let startupError: Error | null = null;
 
-  beforeAll(() => {
+  beforeAll(async () => {
     // Build the image
     try {
-      execSync(`docker build -t ${IMAGE_NAME} .`, { ...EXEC_OPTS, timeout: 300_000, cwd: path.resolve(__dirname, '../..') });
+      const registry = process.env.NPM_CONFIG_REGISTRY || process.env.npm_config_registry;
+      const registryArgs = registry ? ['--build-arg', 'NPM_CONFIG_REGISTRY'] : [];
+      await execFileAsync('docker', ['build', ...registryArgs, '-t', IMAGE_NAME, '.'], {
+        timeout: 300_000,
+        cwd: path.resolve(__dirname, '../..'),
+        maxBuffer: 64 * 1024 * 1024,
+        env: registry ? { ...process.env, NPM_CONFIG_REGISTRY: registry } : process.env,
+      });
     } catch (e) {
       startupError = e as Error;
       console.error('Docker build failed:', startupError.message);
@@ -54,24 +68,24 @@ describe.skipIf(!dockerAvailable())('Docker Image Security', () => { // SKIP_OK:
     }
     // Start container for inspection
     try {
-      execSync(`docker rm -f ${CONTAINER_NAME}`, { stdio: 'pipe' }).toString();
+      await execAsync(`docker rm -f ${CONTAINER_NAME}`);
     } catch { /* container might not exist */ }
     try {
-      execSync(
+      await execAsync(
         `docker run -d --name ${CONTAINER_NAME} -p ${TEST_PORT}:8787 ` +
         `-e INDEX_SERVER_DASHBOARD=1 -e INDEX_SERVER_DASHBOARD_HOST=0.0.0.0 ` +
         `${IMAGE_NAME}`,
-        EXEC_OPTS
+        { timeout: 60_000 }
       );
       // Wait for startup
       for (let i = 0; i < 10; i++) {
         try {
-          execSync(`docker exec ${CONTAINER_NAME} node -e "process.exit(0)"`, { stdio: 'pipe', timeout: 5_000 });
+          await execAsync(`docker exec ${CONTAINER_NAME} node -e "process.exit(0)"`, { timeout: 5_000 });
           containerReady = true;
           startupError = null;
           break;
         } catch { /* retry */ }
-        execSync('sleep 2 || timeout /t 2 >nul', { stdio: 'pipe', shell: process.platform === 'win32' ? 'cmd' : '/bin/sh' });
+        await sleep(2000);
       }
       if (!containerReady) {
         startupError = new Error(`Container ${CONTAINER_NAME} did not become ready within the startup window`);

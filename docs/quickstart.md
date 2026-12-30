@@ -426,8 +426,8 @@ agents that read it:
 ## Index Server
 
 - Use index-server for validated cross-repo knowledge, not for reading current file contents.
-- Start with `index_search`, then `index_dispatch` action="get" for the entries that look relevant.
+- Before a non-trivial task, check it first, like a cache: `index_search`, then `index_dispatch` action="get" for the top 3-5 hits that could apply, not only the first. If nothing fits, search once more with different words.
 - Record entries that helped with `usage_track`; flag wrong ones as "outdated".
-- After learning something reusable, search first, then `index_dispatch` action="patch" or action="add".
-- Order of sources: repo files → .instructions/ → index-server → external docs.
+- After learning something reusable and verified, write it back in the same session: search first, then `index_dispatch` action="patch" or action="add".
+- When sources disagree: repo files → .instructions/ → index-server → external docs.
 ```

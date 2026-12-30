@@ -43,10 +43,11 @@ export async function startDashboardServer(extraEnv: NodeJS.ProcessEnv = {}, tim
     const tail = (s: string) => s.length > 2000 ? '...' + s.slice(-2000) : s;
     throw new Error(`dashboard start timeout (exitCode=${proc.exitCode})\n--stdout--\n${tail(stdoutBuf)}\n--stderr--\n${tail(stderrBuf)}`);
   }
+  const statusUrl = new URL('/api/status', url);
   const readyStart = Date.now();
   while (Date.now() - readyStart < timeoutMs) {
     try {
-      const resp = await fetch(url + 'api/status');
+      const resp = await fetch(statusUrl);
       if (resp.ok) {
         const normalizedUrl = url.replace(/\/+$/, '');
         return { proc, url: normalizedUrl, kill: () => { try { proc.kill(); } catch { /* ignore */ } } };

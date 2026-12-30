@@ -16,7 +16,7 @@ let capturedVerifyClient: ((
 
 vi.mock('ws', () => ({
   WebSocket: { OPEN: 1, CLOSED: 3 },
-  WebSocketServer: vi.fn().mockImplementation((opts: Record<string, unknown>) => {
+  WebSocketServer: vi.fn().mockImplementation(function (opts: Record<string, unknown>) {
     capturedVerifyClient = opts.verifyClient as typeof capturedVerifyClient;
     return { on: vi.fn(), close: vi.fn(), clients: new Set() };
   }),
@@ -36,10 +36,12 @@ vi.mock('../../dashboard/server/MetricsCollector.js', () => ({
 }));
 
 vi.mock('../../dashboard/server/SessionPersistenceManager', () => ({
-  SessionPersistenceManager: vi.fn().mockImplementation(() => ({
-    saveConnectionState: vi.fn(),
-    loadConnectionState: vi.fn(),
-  })),
+  SessionPersistenceManager: vi.fn().mockImplementation(function () {
+    return {
+      saveConnectionState: vi.fn(),
+      loadConnectionState: vi.fn(),
+    };
+  }),
 }));
 
 vi.mock('../../models/SessionPersistence', () => ({}));
